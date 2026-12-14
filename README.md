@@ -1,8 +1,7 @@
 # abdec: Arkts Bytecode DECompiler
 
-`abdec` 是一个**纯 Go** 实现的鸿蒙 ArkTS 字节码（`.abc`）反编译工具。它可以读取单个 ABC 文件或 HAP/HSP 包，解析 ArkCompiler 方舟字节码、类/方法/字段/字面量等元数据，重建控制流和表达式，并按原工程的源码路径输出一个类似 ArkTS 工程的目录树。
+`abdec` 是一个鸿蒙 ArkTS 字节码（`.abc`）反编译工具。它可以读取单个 ABC 文件或 HAP/HSP 包，解析 ArkCompiler 方舟字节码、类/方法/字段/字面量等元数据，重建控制流和表达式，并按原工程的源码路径输出一个类似 ArkTS 工程的目录树。
 
-- 无 CGO、无 JDK、无外部反编译服务，`go build` 即可得到单文件可执行程序。
 - 支持 Linux / macOS / Windows 交叉编译。
 - 解析失败或遇到未实现指令时不会中断整个文件：会跳过坏方法、在输出中留注释并写入报告。
 
@@ -30,12 +29,6 @@ https://raw.gitcode.com/openharmony/arkcompiler_runtime_core/raw/master/isa/isa.
 ```
 
 下载 `isa.yaml` 到 `tmp/isa.yaml`，用 `tools/genisa.py` 生成 `internal/isa/table_gen.go`。该步骤需要 `curl` 和 `python3`；生成的表已提交，程序运行和普通构建不依赖 Python。
-
-手工构建：
-
-```bash
-CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o abdec ./cmd/abdec
-```
 
 ## 使用
 
@@ -245,27 +238,6 @@ python3 tools/genisa.py /path/to/arkcompiler/runtime_core/isa/isa.yaml > interna
 - **NAPI/native**：只恢复 ArkTS 侧的 import 与调用边界；native 函数体、参数类型和返回值语义在 `.so` 中，不在 ABC 内。
 - **控制流**：不可归约控制流、生成器/异步状态机会输出 `unstructured ...` 注释和保守代码。
 - **不是可编译工程**：类型、可见性、装饰器、泛型、import 关系等元数据在字节码中不完整，输出主要用于阅读、审计和二次分析。
-
-## 开发
-
-```text
-cmd/abdec/           CLI
-internal/abc/        ABC 解析
-internal/isa/        ISA 表与指令解码
-internal/disasm/     pandasm 风格文本输出（调试/注解用）
-internal/decomp/     基本块、控制流、表达式、源码渲染
-internal/hap/        HAP/HSP 解包
-internal/native/     ELF/NAPI 模块探测
-internal/project/    输出目录管理
-tools/genisa.py      ISA 生成器
-```
-
-```bash
-make fmt
-make vet
-make test
-make dist
-```
 
 ## 致谢
 
