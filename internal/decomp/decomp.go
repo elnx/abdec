@@ -85,6 +85,7 @@ func Method(f *abc.File, m *abc.Method) (res *Result, err error) {
 	}
 	d.emitRange(0, len(d.cfg.blocks), nil)
 	d.stmts = cleanup(d.stmts)
+	d.stmts = d.recoverShortCircuit(d.stmts)
 	res = &Result{Stmts: d.stmts, Notes: d.notes}
 	var decls []string
 	// Argument registers (r >= NumVRegs) are bound by the renderer from the
@@ -389,6 +390,9 @@ func (d *dctx) emitRange(lo, hi int, lp *loop) {
 }
 
 func (d *dctx) emitConditional(b *block, i, hi int, lp *loop, last isa.Inst) int {
+	if next, ok := d.recoverShortCircuitCond(i, hi, lp, last); ok {
+		return next
+	}
 	d.emitBlock(b, true)
 	d.emitted[i] = true
 	cond := d.branchCond(&last)
