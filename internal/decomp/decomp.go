@@ -1287,6 +1287,9 @@ func (d *dctx) generic(in *isa.Inst, kind string) {
 	if strings.HasPrefix(m, "j") || isReturn(m) {
 		return
 	}
+	if d.execValueOp(in) || d.execGeneratorOp(in) || d.execProtocolOp(in) {
+		return
+	}
 	// Unknown but harmless instruction: keep a comment and approximate acc.
 	if in.Insn.Acc == isa.AccOut || in.Insn.Acc == isa.AccInOut {
 		var parts []string
