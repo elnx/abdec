@@ -626,3 +626,30 @@ func TestDebugSourceComment(t *testing.T) {
 		})
 	}
 }
+
+func TestRenameStmtsTraversesDoWhileAndTry(t *testing.T) {
+	stmts := []Stmt{
+		&DoWhile{
+			Cond: varExpr("a0"),
+			Body: []Stmt{
+				&Assign{Target: &Prop{Obj: varExpr("a1"), Name: "value"}, Value: varExpr("a0")},
+			},
+		},
+		&Try{
+			Body: []Stmt{&ExprStmt{Value: varExpr("a0")}},
+			Catches: []Catch{{Body: []Stmt{
+				&Assign{Target: &Prop{Obj: varExpr("a1"), Name: "error"}, Value: varExpr("a0")},
+			}}},
+		},
+	}
+	out := renameStmts(stmts, map[string]string{"a0": "this", "a1": "this"})
+	got := StmtsToString(out)
+	for _, want := range []string{"while (this)", "this.value = this", "this.error = this"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %q in:\n%s", want, got)
+		}
+	}
+	if counts := argPropertyUses(stmts, 2); counts[0] != 0 || counts[1] != 2 {
+		t.Fatalf("argPropertyUses = %v, want a1 counted twice", counts)
+	}
+}

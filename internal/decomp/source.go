@@ -788,6 +788,13 @@ func collectThisFields(stmts []Stmt, add func(string, string)) {
 			collectThisFields(x.Else, add)
 		case *While:
 			collectThisFields(x.Body, add)
+		case *DoWhile:
+			collectThisFields(x.Body, add)
+		case *Try:
+			collectThisFields(x.Body, add)
+			for _, c := range x.Catches {
+				collectThisFields(c.Body, add)
+			}
 		}
 	}
 }

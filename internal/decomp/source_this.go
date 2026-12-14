@@ -277,7 +277,19 @@ func isReservedWord(s string) bool { return reservedWords[s] }
 // debugSourceComment renders the method's debug source location as a compact
 // comment. It returns "" when the debug info has no usable file or line.
 func debugSourceComment(di *abc.DebugInfo) string {
-	if di == nil || di.SourceFile == "" || di.LineStart <= 0 {
+	if di == nil || di.SourceFile == "" {
+		return ""
+	}
+	line := di.LineStart
+	if line <= 0 {
+		for _, entry := range di.Lines {
+			if entry.Line > 0 {
+				line = entry.Line
+				break
+			}
+		}
+	}
+	if line <= 0 {
 		return ""
 	}
 	name := strings.ReplaceAll(di.SourceFile, "\\", "/")
@@ -295,7 +307,7 @@ func debugSourceComment(di *abc.DebugInfo) string {
 		}
 		return r
 	}, name)
-	return fmt.Sprintf("// source: %s:%d", name, di.LineStart)
+	return fmt.Sprintf("// source: %s:%d", name, line)
 }
 
 // walkBody visits every expression of a statement list, and every raw text
@@ -364,6 +376,9 @@ func walkBody(stmts []Stmt, exprFn func(Expr), rawFn func(string)) {
 			case *While:
 				walkExpr(x.Cond)
 				walkStmts(x.Body)
+			case *DoWhile:
+				walkStmts(x.Body)
+				walkExpr(x.Cond)
 			case *Throw:
 				walkExpr(x.Value)
 			case *Try:
@@ -464,6 +479,13 @@ func renameStmt(s Stmt, renames map[string]string) Stmt {
 			return x
 		}
 		return &While{Cond: cond, Body: body}
+	case *DoWhile:
+		cond := renameExpr(x.Cond, renames)
+		body := renameStmtList(x.Body, renames)
+		if cond == x.Cond && sameStmtSlice(body, x.Body) {
+			return x
+		}
+		return &DoWhile{Cond: cond, Body: body}
 	case *Throw:
 		val := renameExpr(x.Value, renames)
 		if val == x.Value {

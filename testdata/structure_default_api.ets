@@ -58,6 +58,7 @@ export class _GLOBAL {
 }
 
 function $moduleMain(...args: any[]): any {
+    // source: structure_beta.ts:6
     let a0 = args[0], a1 = args[1], a2 = args[2];
     let $module: any;
     $module[1] = betaHelper;
