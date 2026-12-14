@@ -223,7 +223,11 @@ func buildGroup(f *abc.File, g *sourceGroup, abcName string, sem chan struct{}, 
 				name = fmt.Sprintf("$moduleMain%d", mainCount)
 			}
 			st.methods++
-			fmt.Fprintf(&body, "function %s(...args: any[]): any {\n", name)
+			async := ""
+			if methodHasAwait(f, m, cache) {
+				async = "async "
+			}
+			fmt.Fprintf(&body, "%sfunction %s(...args: any[]): any {\n", async, name)
 			renderMethodBody(&body, f, m, cache)
 			body.WriteString("}\n\n")
 		}
@@ -672,7 +676,7 @@ func renderClass(b *strings.Builder, f *abc.File, c *abc.Class, seen map[string]
 			b.WriteString("  }\n\n")
 			continue
 		}
-		mods := methodModifiers(m)
+		mods := methodModifiers(m, methodHasAwait(f, m, cache))
 		if m.Code == nil && m.AccessFlags&accessAbstract != 0 {
 			fmt.Fprintf(b, "  %s%s(...args: any[]): any;\n\n", mods, mn)
 			continue
@@ -706,9 +710,12 @@ func accessModifier(flags uint32) string {
 	return ""
 }
 
-func methodModifiers(m *abc.Method) string {
+func methodModifiers(m *abc.Method, async bool) string {
 	var b strings.Builder
 	b.WriteString(accessModifier(m.AccessFlags))
+	if async {
+		b.WriteString("async ")
+	}
 	// ArkTS compilers emit class methods as static bytecode functions even for
 	// source instance methods, so the static flag is not a reliable source
 	// modifier here. Do not render it for methods.
@@ -716,6 +723,18 @@ func methodModifiers(m *abc.Method) string {
 		b.WriteString("abstract ")
 	}
 	return b.String()
+}
+
+// methodHasAwait reports whether the decompiled body of m contains an await.
+func methodHasAwait(f *abc.File, m *abc.Method, cache *methodCache) bool {
+	if m.Code == nil {
+		return false
+	}
+	e := cache.get(f, m)
+	if e.err != nil || e.res == nil {
+		return false
+	}
+	return stmtsHaveAwait(e.res.Stmts)
 }
 
 func fieldModifiers(flags uint32) string {

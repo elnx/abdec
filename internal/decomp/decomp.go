@@ -66,6 +66,10 @@ type dctx struct {
 	moduleName    map[uint8]string
 	localNames    map[uint8]string
 	exportNames   map[uint8]string
+	// Generator/async lowering state; see generator_ops.go.
+	generatorPending string
+	generatorAwaitN  int
+	generatorVars    map[string]bool
 }
 
 // Method decompiles one method body.
