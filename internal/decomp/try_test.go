@@ -182,3 +182,146 @@ func TestUnstructuredCatchKeepsHandler(t *testing.T) {
 		t.Fatal("$exception was not requested as a local")
 	}
 }
+
+func openAbcMethod(t *testing.T, path, name string) (*abc.File, *abc.Method) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := abc.Open(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range f.Classes {
+		for _, m := range c.Methods {
+			if m.Name == name {
+				return f, m
+			}
+		}
+	}
+	t.Fatalf("method %s not found in %s", name, path)
+	return nil, nil
+}
+
+// walkTry walks every statement, descending into structured control flow.
+func walkTry(stmts []Stmt, fn func(*Try)) {
+	for _, s := range stmts {
+		switch x := s.(type) {
+		case *Try:
+			fn(x)
+			walkTry(x.Body, fn)
+			for _, c := range x.Catches {
+				walkTry(c.Body, fn)
+			}
+		case *If:
+			walkTry(x.Then, fn)
+			walkTry(x.Else, fn)
+		case *While:
+			walkTry(x.Body, fn)
+		case *DoWhile:
+			walkTry(x.Body, fn)
+		case *For:
+			walkTry(x.Body, fn)
+		case *ForOf:
+			walkTry(x.Body, fn)
+		case *Switch:
+			for _, c := range x.Cases {
+				walkTry(c.Body, fn)
+			}
+		}
+	}
+}
+
+func decompileTryMethod(t *testing.T, path, name string) string {
+	t.Helper()
+	f, m := openAbcMethod(t, path, name)
+	res, err := Method(f, m)
+	if err != nil {
+		t.Fatalf("%s: %v", name, err)
+	}
+	walkTry(res.Stmts, func(tr *Try) {
+		if len(tr.Body) == 0 {
+			t.Fatalf("%s emitted an empty try:\n%s", name, StmtsToString(res.Stmts))
+		}
+		if len(tr.Catches) == 0 {
+			t.Fatalf("%s emitted a try without catch clauses", name)
+		}
+	})
+	return StmtsToString(res.Stmts)
+}
+
+func TestEmptyTryProtectedRangeIsElided(t *testing.T) {
+	src := decompileTryMethod(t, "../../testdata/structure_default_api.abc", "func_main_0")
+	if strings.Contains(src, "try {") {
+		t.Fatalf("empty protected range still emitted a try:\n%s", src)
+	}
+	marker := strings.Index(src, "// catch (any) elided")
+	cont := strings.Index(src, "$module[0] = BetaModel;")
+	if marker < 0 {
+		t.Fatalf("elided catch is not marked:\n%s", src)
+	}
+	if cont < 0 || cont < marker {
+		t.Fatalf("normal continuation is missing after the elided handler:\n%s", src)
+	}
+	if !strings.Contains(src, "$module[1] = betaHelper;") {
+		t.Fatalf("protected code before the try is missing:\n%s", src)
+	}
+}
+
+func TestNestedTryKeepsInnerHandler(t *testing.T) {
+	src := decompileTryMethod(t, "../../testdata/try_nested.abc", "#*#nested")
+	if strings.Contains(src, "unstructured catch") {
+		t.Fatalf("handler leaked into the protected body:\n%s", src)
+	}
+	for _, want := range []string{
+		"return a3.a();", // protected
+		"return a3.b();", // inner catch
+		"return a3.c();", // outer catch
+	} {
+		if !strings.Contains(src, want) {
+			t.Fatalf("missing %q in:\n%s", want, src)
+		}
+	}
+	if got := strings.Count(src, "} catch ($exception: any) {"); got != 2 {
+		t.Fatalf("catch clauses = %d, want 2:\n%s", got, src)
+	}
+	if strings.Count(src, "try {") != 2 {
+		t.Fatalf("expected exactly two nested try blocks:\n%s", src)
+	}
+}
+
+func TestCatchAllFinallyKeepsHandlerAndContinuation(t *testing.T) {
+	src := decompileTryMethod(t, "../../testdata/try_nested.abc", "#*#risky")
+	if strings.Contains(src, "unstructured catch") {
+		t.Fatalf("catchall handler leaked into the protected body:\n%s", src)
+	}
+	for _, want := range []string{
+		`throw "neg";`,      // protected branch
+		"return -1;",        // catch handler
+		"throw $exception;", // catch-all finally rethrow
+		"return;",           // finally continuation
+	} {
+		if !strings.Contains(src, want) {
+			t.Fatalf("missing %q in:\n%s", want, src)
+		}
+	}
+	if got := strings.Count(src, "} catch ($exception: any) {"); got != 2 {
+		t.Fatalf("catch clauses = %d, want 2:\n%s", got, src)
+	}
+}
+
+func TestElidedHandlerDoesNotBecomeUnconditionalCode(t *testing.T) {
+	src := decompileTryMethod(t, "../../testdata/try_nested.abc", "#*#cont")
+	if strings.Contains(src, "try {") {
+		t.Fatalf("empty protected range still emitted a try:\n%s", src)
+	}
+	if strings.Contains(src, "return -1;") {
+		t.Fatalf("dead handler was emitted as unconditional code:\n%s", src)
+	}
+	marker := strings.Index(src, "// catch (any) elided")
+	cont := strings.Index(src, "return 2 * (1 + a3);")
+	if marker < 0 || cont < 0 || cont < marker {
+		t.Fatalf("normal continuation is missing after the elided handler:\n%s", src)
+	}
+}
