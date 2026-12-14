@@ -192,6 +192,12 @@ type File struct {
 	literals    sync.Map // map[uint32][]LiteralValue
 	literalErr  sync.Map // map[uint32]error
 	moduleCache sync.Map // map[uint32]*ModuleData
+
+	// parsing holds classes whose parseClass call is still on the stack. Field
+	// types may refer back to such a class, including the class itself, so
+	// ClassAt returns the partial class instead of parsing it again. Only used
+	// before Frozen is set, while Open is single-threaded.
+	parsing map[uint32]*Class
 }
 
 // Open parses an ABC file from memory.
@@ -564,6 +570,9 @@ func (f *File) MethodAt(id uint32) *Method {
 // ClassAt returns a class by entity id, parsing it on demand.
 func (f *File) ClassAt(id uint32) *Class {
 	if c, ok := f.ClassByID[id]; ok {
+		return c
+	}
+	if c, ok := f.parsing[id]; ok {
 		return c
 	}
 	if f.Frozen || !f.IsValidEntity(id) || f.IsExternal(id) {

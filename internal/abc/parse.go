@@ -55,6 +55,11 @@ func (f *File) parseClass(id uint32) (c *Class, err error) {
 		return nil, fmt.Errorf("abc: empty class descriptor at 0x%x", id)
 	}
 	c.Name = ArkTSClassName(c.Descriptor)
+	if f.parsing == nil {
+		f.parsing = map[uint32]*Class{}
+	}
+	f.parsing[id] = c
+	defer delete(f.parsing, id)
 	c.SuperID = r.u32()
 	c.AccessFlags = r.uleb()
 	numFields := r.uleb()

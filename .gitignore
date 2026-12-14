@@ -3,3 +3,6 @@ dist/
 tmp/
 *.abc
 *.hap
+
+# Test fixtures (see testdata/README.md)
+!testdata/*.abc

@@ -45,8 +45,10 @@ func (w *Writer) Add(files []decomp.SourceFile, source string) error {
 		if err := os.WriteFile(dst, f.Content, 0644); err != nil {
 			return err
 		}
-		w.written[p] = true
-		w.Files = append(w.Files, p)
+		if !w.written[p] {
+			w.written[p] = true
+			w.Files = append(w.Files, p)
+		}
 	}
 	return nil
 }
@@ -82,7 +84,7 @@ func safeJoin(p string) (string, bool) {
 	p = strings.ReplaceAll(p, "\\", "/")
 	p = strings.TrimPrefix(p, "/")
 	clean := filepath.ToSlash(filepath.Clean(p))
-	if clean == "." || clean == "" || strings.HasPrefix(clean, "../") || strings.Contains(clean, "/../") {
+	if clean == "." || clean == ".." || clean == "" || strings.HasPrefix(clean, "../") || strings.Contains(clean, "/../") {
 		return "", false
 	}
 	return clean, true
