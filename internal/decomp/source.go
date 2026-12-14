@@ -857,22 +857,39 @@ func renderMethodBody(b *strings.Builder, f *abc.File, m *abc.Method, cache *met
 	if r == nil {
 		return
 	}
+	// Source-level adjustments (hidden receiver, debug parameter names) are
+	// applied to a copy-on-write tree so the cached Result stays pristine and
+	// repeated rendering produces identical output.
+	rewrite := planBodyRewrite(m, r)
+	stmts := renameStmts(r.Stmts, rewrite.renames)
+	if comment := debugSourceComment(m.DebugInfo); comment != "" {
+		b.WriteString("    ")
+		b.WriteString(comment)
+		b.WriteByte('\n')
+	}
 	// ArkTS passes arguments in the argument registers a0..a(N-1), so bind
-	// every one of them to the variadic parameter list. Decls may already
-	// contain some aN names; those are skipped to avoid duplicate lets.
+	// every one of them to the variadic parameter list. The inferred receiver
+	// is rendered as this instead of being bound. Decls may already contain
+	// some aN names; those are skipped to avoid duplicate lets.
 	argNames := map[string]bool{}
 	if m.Code != nil {
 		n := int(m.Code.NumArgs)
-		if n > 0 {
-			b.WriteString("    let ")
-			for i := range n {
-				if i > 0 {
-					b.WriteString(", ")
-				}
-				name := fmt.Sprintf("a%d", i)
-				argNames[name] = true
-				fmt.Fprintf(b, "%s = args[%d]", name, i)
+		var binds []string
+		for i := range n {
+			orig := fmt.Sprintf("a%d", i)
+			argNames[orig] = true
+			if i == rewrite.skipArg {
+				continue
 			}
+			name := orig
+			if renamed, ok := rewrite.renames[orig]; ok {
+				name = renamed
+			}
+			binds = append(binds, fmt.Sprintf("%s = args[%d]", name, i))
+		}
+		if len(binds) > 0 {
+			b.WriteString("    let ")
+			b.WriteString(strings.Join(binds, ", "))
 			b.WriteString(";\n")
 		}
 	}
@@ -893,7 +910,7 @@ func renderMethodBody(b *strings.Builder, f *abc.File, m *abc.Method, cache *met
 		}
 		b.WriteString(";\n")
 	}
-	for _, s := range r.Stmts {
+	for _, s := range stmts {
 		s.writeStmt(b, 2)
 	}
 }

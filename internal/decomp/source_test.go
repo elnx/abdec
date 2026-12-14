@@ -347,3 +347,282 @@ func TestRenderClassModifiers(t *testing.T) {
 		t.Fatalf("got:\n%s\nwant:\n%s", b.String(), want)
 	}
 }
+
+// propExpr builds obj.name for receiver-inference tests.
+func propExpr(obj, name string) Expr { return &Prop{Obj: varExpr(obj), Name: name} }
+
+func TestInferReceiverPropertyAccessBeatsOperands(t *testing.T) {
+	m := &abc.Method{Name: "run", Code: &abc.Code{NumArgs: 4}}
+	stmts := []Stmt{
+		&ExprStmt{Value: &Bin{Op: "+", L: varExpr("a1"), R: varExpr("a0")}},
+		&ExprStmt{Value: &Bin{Op: "+", L: varExpr("a1"), R: varExpr("a2")}},
+		&Assign{Target: propExpr("a3", "title"), Value: varExpr("a1")},
+	}
+	recv, ok := inferReceiver(m, stmts, 4, rawIdentRefs(stmts))
+	if !ok || recv != 3 {
+		t.Fatalf("receiver = %d, %v; want 3, true", recv, ok)
+	}
+}
+
+func TestInferReceiverTiePrefersHigherIndex(t *testing.T) {
+	m := &abc.Method{Name: "run", Code: &abc.Code{NumArgs: 3}}
+	stmts := []Stmt{
+		&ExprStmt{Value: propExpr("a1", "x")},
+		&ExprStmt{Value: propExpr("a2", "y")},
+	}
+	recv, ok := inferReceiver(m, stmts, 3, rawIdentRefs(stmts))
+	if !ok || recv != 2 {
+		t.Fatalf("receiver = %d, %v; want 2, true", recv, ok)
+	}
+}
+
+func TestInferReceiverCountsIndexAccess(t *testing.T) {
+	m := &abc.Method{Name: "run", Code: &abc.Code{NumArgs: 2}}
+	stmts := []Stmt{&ExprStmt{Value: &Index{Obj: varExpr("a1"), Idx: intExpr(0)}}}
+	recv, ok := inferReceiver(m, stmts, 2, rawIdentRefs(stmts))
+	if !ok || recv != 1 {
+		t.Fatalf("receiver = %d, %v; want 1, true", recv, ok)
+	}
+}
+
+func TestInferReceiverNoCandidate(t *testing.T) {
+	m := &abc.Method{Name: "run", Code: &abc.Code{NumArgs: 3}}
+	stmts := []Stmt{
+		&Return{Value: &Bin{Op: "*", L: intExpr(7), R: varExpr("a2")}},
+		&ExprStmt{Value: &Call{Callee: varExpr("a1"), Args: []Expr{varExpr("a0")}}},
+	}
+	if recv, ok := inferReceiver(m, stmts, 3, rawIdentRefs(stmts)); ok {
+		t.Fatalf("receiver = %d; want none", recv)
+	}
+}
+
+func TestInferReceiverSkipsModuleMain(t *testing.T) {
+	m := &abc.Method{Name: "func_main_0", Code: &abc.Code{NumArgs: 3}}
+	stmts := []Stmt{&ExprStmt{Value: propExpr("a2", "running")}}
+	if recv, ok := inferReceiver(m, stmts, 3, rawIdentRefs(stmts)); ok {
+		t.Fatalf("receiver = %d; want none for module main", recv)
+	}
+}
+
+func TestInferReceiverSkipsConstructorUsingThis(t *testing.T) {
+	m := &abc.Method{Name: "#~@0=#Widget", Code: &abc.Code{NumArgs: 3}}
+	stmts := []Stmt{
+		&Assign{Target: propExpr("this", "ready"), Value: boolExpr(true)},
+		&ExprStmt{Value: propExpr("a2", "other")},
+	}
+	if recv, ok := inferReceiver(m, stmts, 3, rawIdentRefs(stmts)); ok {
+		t.Fatalf("receiver = %d; want none for constructor using this", recv)
+	}
+}
+
+func TestInferReceiverUsesDebugThisLocal(t *testing.T) {
+	// No property access names a receiver, but the local table does.
+	m := &abc.Method{
+		Name: "run",
+		Code: &abc.Code{NumArgs: 3},
+		DebugInfo: &abc.DebugInfo{Locals: []abc.LocalVariable{
+			{Name: "funcObj", Register: 0},
+			{Name: "newTarget", Register: 1},
+			{Name: "this", Register: 2},
+		}},
+	}
+	stmts := []Stmt{&ExprStmt{Value: &Call{Callee: varExpr("a1"), Args: []Expr{varExpr("a2")}}}}
+	recv, ok := inferReceiver(m, stmts, 3, rawIdentRefs(stmts))
+	if !ok || recv != 2 {
+		t.Fatalf("receiver = %d, %v; want 2, true", recv, ok)
+	}
+}
+
+func TestInferReceiverIgnoresAmbiguousDebugThis(t *testing.T) {
+	m := &abc.Method{
+		Name: "run",
+		Code: &abc.Code{NumArgs: 4},
+		DebugInfo: &abc.DebugInfo{Locals: []abc.LocalVariable{
+			{Name: "this", Register: 2},
+			{Name: "this", Register: 3},
+		}},
+	}
+	stmts := []Stmt{&ExprStmt{Value: &Bin{Op: "+", L: varExpr("a0"), R: varExpr("a1")}}}
+	if recv, ok := inferReceiver(m, stmts, 4, rawIdentRefs(stmts)); ok {
+		t.Fatalf("receiver = %d; want none for ambiguous this local", recv)
+	}
+}
+
+func TestInferReceiverVetoedByRawText(t *testing.T) {
+	m := &abc.Method{Name: "run", Code: &abc.Code{NumArgs: 3}}
+	stmts := []Stmt{
+		&ExprStmt{Value: propExpr("a2", "running")},
+		&ExprStmt{Value: &Raw{Text: "callrest(a2, 0)"}},
+	}
+	if recv, ok := inferReceiver(m, stmts, 3, rawIdentRefs(stmts)); ok {
+		t.Fatalf("receiver = %d; want none when raw text mentions a2", recv)
+	}
+}
+
+func TestRenderMethodBodyRewritesReceiver(t *testing.T) {
+	m := &abc.Method{Name: "run", Code: &abc.Code{NumArgs: 3}}
+	res := &Result{
+		Decls: []string{"$t0"},
+		Stmts: []Stmt{
+			&If{Cond: propExpr("a2", "running"), Then: []Stmt{&Return{}}},
+			&Assign{Target: propExpr("a2", "running"), Value: boolExpr(true)},
+			&Let{Name: "$t1", Decl: true, Value: &Call{Callee: propExpr("a1", "info"), Args: []Expr{varExpr("a1")}}},
+		},
+	}
+	cache := newMethodCache()
+	cache.m[m] = &methodEntry{res: res}
+	var b strings.Builder
+	renderMethodBody(&b, nil, m, cache)
+	got := b.String()
+	want := "    let a0 = args[0], a1 = args[1];\n" +
+		"    let $t0: any;\n" +
+		"    if (this.running) {\n" +
+		"      return;\n" +
+		"    }\n" +
+		"    this.running = true;\n" +
+		"    let $t1 = a1.info(a1);\n"
+	if got != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+	}
+	if orig := StmtsToString(res.Stmts); !strings.Contains(orig, "a2.running") {
+		t.Fatalf("cached statements were mutated:\n%s", orig)
+	}
+	// Rendering again must not bind a2 or rewrite twice.
+	b.Reset()
+	renderMethodBody(&b, nil, m, cache)
+	if b.String() != got {
+		t.Fatalf("second render differs:\n%s\nfirst:\n%s", b.String(), got)
+	}
+}
+
+func TestRenderMethodBodyModuleMainKeepsArgs(t *testing.T) {
+	m := &abc.Method{Name: "func_main_0", Code: &abc.Code{NumArgs: 3}}
+	res := &Result{Stmts: []Stmt{&ExprStmt{Value: propExpr("a2", "running")}}}
+	cache := newMethodCache()
+	cache.m[m] = &methodEntry{res: res}
+	var b strings.Builder
+	renderMethodBody(&b, nil, m, cache)
+	want := "    let a0 = args[0], a1 = args[1], a2 = args[2];\n    a2.running;\n"
+	if b.String() != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", b.String(), want)
+	}
+}
+
+func TestRenderMethodBodyUsesDebugParamNames(t *testing.T) {
+	m := &abc.Method{
+		Name: "measure",
+		Code: &abc.Code{NumArgs: 2},
+		DebugInfo: &abc.DebugInfo{
+			SourceFile: "demo.ets",
+			LineStart:  12,
+			Params:     []string{"count", "name"},
+		},
+	}
+	res := &Result{
+		Decls: []string{"v0"},
+		Stmts: []Stmt{&Return{Value: &Bin{Op: "+", L: varExpr("a0"), R: varExpr("a1")}}},
+	}
+	cache := newMethodCache()
+	cache.m[m] = &methodEntry{res: res}
+	var b strings.Builder
+	renderMethodBody(&b, nil, m, cache)
+	want := "    // source: demo.ets:12\n" +
+		"    let count = args[0], name = args[1];\n" +
+		"    let v0: any;\n" +
+		"    return count + name;\n"
+	if b.String() != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", b.String(), want)
+	}
+}
+
+func TestRenderMethodBodyRejectsUnsafeParamNames(t *testing.T) {
+	cases := []struct {
+		name   string
+		params []string
+	}{
+		{"duplicate", []string{"x", "x"}},
+		{"reserved", []string{"class", "name"}},
+		{"empty", []string{"", "name"}},
+		{"shadows args", []string{"args", "name"}},
+		{"placeholder", []string{"###", "name"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			m := &abc.Method{
+				Name:      "measure",
+				Code:      &abc.Code{NumArgs: 2},
+				DebugInfo: &abc.DebugInfo{Params: c.params},
+			}
+			res := &Result{Stmts: []Stmt{&Return{Value: varExpr("a0")}}}
+			cache := newMethodCache()
+			cache.m[m] = &methodEntry{res: res}
+			var b strings.Builder
+			renderMethodBody(&b, nil, m, cache)
+			want := "    let a0 = args[0], a1 = args[1];\n    return a0;\n"
+			if b.String() != want {
+				t.Fatalf("got:\n%s\nwant:\n%s", b.String(), want)
+			}
+		})
+	}
+}
+
+func TestRenderMethodBodySanitizesParamNames(t *testing.T) {
+	m := &abc.Method{
+		Name:      "measure",
+		Code:      &abc.Code{NumArgs: 2},
+		DebugInfo: &abc.DebugInfo{Params: []string{"a-b", "c.d"}},
+	}
+	res := &Result{Stmts: []Stmt{&Return{Value: &Bin{Op: "+", L: varExpr("a0"), R: varExpr("a1")}}}}
+	cache := newMethodCache()
+	cache.m[m] = &methodEntry{res: res}
+	var b strings.Builder
+	renderMethodBody(&b, nil, m, cache)
+	want := "    let a_b = args[0], c_d = args[1];\n    return a_b + c_d;\n"
+	if b.String() != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", b.String(), want)
+	}
+}
+
+func TestRenderMethodBodySkipsParamRenameMentionedByRaw(t *testing.T) {
+	m := &abc.Method{
+		Name:      "measure",
+		Code:      &abc.Code{NumArgs: 2},
+		DebugInfo: &abc.DebugInfo{Params: []string{"count", "name"}},
+	}
+	res := &Result{Stmts: []Stmt{
+		&ExprStmt{Value: &Raw{Text: "helper(a0)"}},
+		&Return{Value: varExpr("a1")},
+	}}
+	cache := newMethodCache()
+	cache.m[m] = &methodEntry{res: res}
+	var b strings.Builder
+	renderMethodBody(&b, nil, m, cache)
+	want := "    let a0 = args[0], a1 = args[1];\n    helper(a0);\n    return a1;\n"
+	if b.String() != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", b.String(), want)
+	}
+}
+
+func TestDebugSourceComment(t *testing.T) {
+	cases := []struct {
+		name string
+		di   *abc.DebugInfo
+		want string
+	}{
+		{"none", nil, ""},
+		{"no file", &abc.DebugInfo{LineStart: 12}, ""},
+		{"negative line", &abc.DebugInfo{SourceFile: "demo.ets", LineStart: -1}, ""},
+		{"zero line", &abc.DebugInfo{SourceFile: "demo.ets"}, ""},
+		{"simple", &abc.DebugInfo{SourceFile: "demo.ets", LineStart: 12}, "// source: demo.ets:12"},
+		{"record path", &abc.DebugInfo{SourceFile: "entry|entry|1.0.0|src/main/ets/pages/Index.ts", LineStart: 27}, "// source: Index.ts:27"},
+		{"windows path", &abc.DebugInfo{SourceFile: `src\pages\Demo.ets`, LineStart: 3}, "// source: Demo.ets:3"},
+		{"control chars", &abc.DebugInfo{SourceFile: "a\nb.ets", LineStart: 1}, "// source: a b.ets:1"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := debugSourceComment(c.di); got != c.want {
+				t.Fatalf("got %q, want %q", got, c.want)
+			}
+		})
+	}
+}

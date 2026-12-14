@@ -1,0 +1,625 @@
+package decomp
+
+import (
+	"fmt"
+	"path"
+	"strconv"
+	"strings"
+
+	"github.com/elnx/abdec/internal/abc"
+)
+
+// bodyRewrite describes the source-level adjustments applied to one method's
+// cached decompilation right before rendering. The cached Result is never
+// mutated: renames are applied to a copy-on-write statement tree.
+type bodyRewrite struct {
+	// renames maps an argument variable (a0, a1, ...) to the name used in the
+	// rendered source, e.g. "this" for the receiver or a debug-info parameter.
+	renames map[string]string
+	// skipArg is the argument index bound to "this", or -1 when the receiver
+	// was not inferred.
+	skipArg int
+}
+
+// planBodyRewrite infers the hidden receiver and resolves source parameter
+// names for one method. It returns an empty rewrite when nothing applies.
+func planBodyRewrite(m *abc.Method, r *Result) bodyRewrite {
+	w := bodyRewrite{skipArg: -1}
+	if m == nil || m.Code == nil || r == nil {
+		return w
+	}
+	n := int(m.Code.NumArgs)
+	if n <= 0 {
+		return w
+	}
+	raw := rawIdentRefs(r.Stmts)
+	recv := -1
+	if idx, ok := inferReceiver(m, r.Stmts, n, raw); ok {
+		recv = idx
+	}
+	names, hasParams := sourceParamNames(m, n, r.Decls)
+	if hasParams {
+		for i := range names {
+			if i == recv {
+				continue
+			}
+			if raw[argVarName(i)] {
+				// Raw text is rendered verbatim, so an argument mentioned
+				// there cannot be renamed safely.
+				hasParams = false
+				break
+			}
+		}
+	}
+	if recv < 0 && !hasParams {
+		return w
+	}
+	w.renames = map[string]string{}
+	if recv >= 0 {
+		w.renames[argVarName(recv)] = "this"
+		w.skipArg = recv
+	}
+	if hasParams {
+		for i, name := range names {
+			if i == recv {
+				// The receiver's binding is dropped and rendered as this.
+				continue
+			}
+			w.renames[argVarName(i)] = name
+		}
+	}
+	return w
+}
+
+func argVarName(i int) string { return fmt.Sprintf("a%d", i) }
+
+// inferReceiver picks the hidden receiver argument of a class method.
+//
+// Class methods receive compiler-generated arguments first (function object,
+// new target, then this), so `this` is usually one of a0..aN-1. Debug info
+// names the receiver register when available; otherwise the argument used most
+// often as the object of a property/index access or assignment wins, with a
+// higher argument index breaking ties.
+func inferReceiver(m *abc.Method, stmts []Stmt, n int, raw map[string]bool) (int, bool) {
+	if n <= 0 || m.Name == "func_main_0" {
+		return 0, false
+	}
+	// Constructors that already use this have the receiver in canonical form.
+	if m.IsConstructor() && stmtsUseThis(stmts) {
+		return 0, false
+	}
+	if idx, ok := debugThisArg(m, n); ok {
+		if !raw[argVarName(idx)] {
+			return idx, true
+		}
+		return 0, false
+	}
+	counts := argPropertyUses(stmts, n)
+	best := -1
+	for i := range n {
+		if counts[i] == 0 {
+			continue
+		}
+		if best < 0 || counts[i] >= counts[best] {
+			best = i
+		}
+	}
+	if best < 0 || raw[argVarName(best)] {
+		return 0, false
+	}
+	return best, true
+}
+
+// debugThisArg returns the argument index of the debug-info local named
+// "this". Argument registers are numbered from zero in the debug data (the
+// function object, new target and this precede declared parameters), so a
+// local with register R < NumArgs names argument aR. The result is rejected
+// when the local table names different registers for this.
+func debugThisArg(m *abc.Method, n int) (int, bool) {
+	di := m.DebugInfo
+	if di == nil {
+		return 0, false
+	}
+	idx := -1
+	for _, lv := range di.Locals {
+		if lv.Name != "this" || lv.Register < 0 || int(lv.Register) >= n {
+			continue
+		}
+		r := int(lv.Register)
+		if idx >= 0 && idx != r {
+			return 0, false
+		}
+		idx = r
+	}
+	return idx, idx >= 0
+}
+
+// argPropertyUses counts how often each argument is the direct object of a
+// property or index access. Assignments are covered because their target is
+// visited too. Plain operand uses do not count.
+func argPropertyUses(stmts []Stmt, n int) []int {
+	counts := make([]int, n)
+	walkBody(stmts, func(e Expr) {
+		var obj Expr
+		switch x := e.(type) {
+		case *Prop:
+			obj = x.Obj
+		case *Index:
+			obj = x.Obj
+		default:
+			return
+		}
+		v, ok := obj.(*Var)
+		if !ok {
+			return
+		}
+		if i, ok := argIndex(v.Name, n); ok {
+			counts[i]++
+		}
+	}, nil)
+	return counts
+}
+
+func argIndex(name string, n int) (int, bool) {
+	if len(name) < 2 || name[0] != 'a' {
+		return 0, false
+	}
+	i, err := strconv.Atoi(name[1:])
+	if err != nil || i < 0 || i >= n || argVarName(i) != name {
+		return 0, false
+	}
+	return i, true
+}
+
+func stmtsUseThis(stmts []Stmt) bool {
+	found := false
+	walkBody(stmts, func(e Expr) {
+		if v, ok := e.(*Var); ok && v.Name == "this" {
+			found = true
+		}
+	}, nil)
+	return found
+}
+
+// rawIdentRefs collects identifier tokens that appear in raw expression and
+// raw statement text. Raw text is rendered verbatim, so a variable mentioned
+// there cannot be renamed safely.
+func rawIdentRefs(stmts []Stmt) map[string]bool {
+	refs := map[string]bool{}
+	collect := func(text string) {
+		for _, tok := range identTokens(text) {
+			refs[tok] = true
+		}
+	}
+	walkBody(stmts, func(e Expr) {
+		if r, ok := e.(*Raw); ok {
+			collect(r.Text)
+		}
+	}, collect)
+	return refs
+}
+
+func identTokens(s string) []string {
+	var out []string
+	start := -1
+	for i := 0; i <= len(s); i++ {
+		var ident bool
+		if i < len(s) {
+			c := s[i]
+			ident = c == '_' || c == '$' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+		}
+		if ident {
+			if start < 0 {
+				start = i
+			}
+			continue
+		}
+		if start >= 0 {
+			out = append(out, s[start:i])
+			start = -1
+		}
+	}
+	return out
+}
+
+// sourceParamNames returns source parameter names when the debug-info parameter
+// list covers exactly the method's argument registers. It returns false when
+// names are missing, invalid, reserved or not unique, in which case the aN
+// bindings are kept.
+func sourceParamNames(m *abc.Method, n int, decls []string) ([]string, bool) {
+	params := m.ParamNames()
+	if n <= 0 || len(params) != n {
+		return nil, false
+	}
+	reserved := map[string]bool{"this": true, "args": true, "arguments": true}
+	for _, d := range decls {
+		reserved[d] = true
+	}
+	used := make(map[string]bool, n)
+	names := make([]string, n)
+	for i, p := range params {
+		if strings.TrimSpace(p) == "" {
+			return nil, false
+		}
+		name := sanitizeMember(p)
+		if name == "$" && strings.TrimSpace(p) != "$" {
+			// Unusable name that sanitizes to the bare placeholder.
+			return nil, false
+		}
+		if !validIdent(name) || isReservedWord(name) || reserved[name] || used[name] {
+			return nil, false
+		}
+		used[name] = true
+		names[i] = name
+	}
+	return names, true
+}
+
+// reservedWords are ECMAScript/ArkTS keywords that cannot name a binding.
+var reservedWords = map[string]bool{
+	"as": true, "any": true, "async": true, "await": true, "boolean": true,
+	"break": true, "case": true, "catch": true, "class": true, "const": true,
+	"continue": true, "debugger": true, "declare": true, "default": true,
+	"delete": true, "do": true, "else": true, "enum": true, "export": true,
+	"extends": true, "false": true, "finally": true, "for": true,
+	"function": true, "if": true, "implements": true, "import": true,
+	"in": true, "instanceof": true, "interface": true, "let": true,
+	"never": true, "new": true, "null": true, "number": true, "package": true,
+	"private": true, "protected": true, "public": true, "readonly": true,
+	"return": true, "static": true, "string": true, "super": true,
+	"switch": true, "symbol": true, "this": true, "throw": true, "true": true,
+	"try": true, "typeof": true, "undefined": true, "unknown": true,
+	"var": true, "void": true, "while": true, "with": true, "yield": true,
+}
+
+func isReservedWord(s string) bool { return reservedWords[s] }
+
+// debugSourceComment renders the method's debug source location as a compact
+// comment. It returns "" when the debug info has no usable file or line.
+func debugSourceComment(di *abc.DebugInfo) string {
+	if di == nil || di.SourceFile == "" || di.LineStart <= 0 {
+		return ""
+	}
+	name := strings.ReplaceAll(di.SourceFile, "\\", "/")
+	if i := strings.LastIndexByte(name, '|'); i >= 0 {
+		name = name[i+1:]
+	}
+	name = path.Base(name)
+	if name == "" || name == "." || name == "/" {
+		return ""
+	}
+	// Keep the comment on one line even for malformed debug strings.
+	name = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, name)
+	return fmt.Sprintf("// source: %s:%d", name, di.LineStart)
+}
+
+// walkBody visits every expression of a statement list, and every raw text
+// (raw expressions and RawStmt) when rawFn is non-nil.
+func walkBody(stmts []Stmt, exprFn func(Expr), rawFn func(string)) {
+	var walkExpr func(Expr)
+	walkExpr = func(e Expr) {
+		if e == nil {
+			return
+		}
+		exprFn(e)
+		switch x := e.(type) {
+		case *Prop:
+			walkExpr(x.Obj)
+		case *Index:
+			walkExpr(x.Obj)
+			walkExpr(x.Idx)
+		case *Call:
+			walkExpr(x.Callee)
+			for _, a := range x.Args {
+				walkExpr(a)
+			}
+		case *New:
+			walkExpr(x.Callee)
+			for _, a := range x.Args {
+				walkExpr(a)
+			}
+		case *Bin:
+			walkExpr(x.L)
+			walkExpr(x.R)
+		case *Un:
+			walkExpr(x.X)
+		case *Ternary:
+			walkExpr(x.Cond)
+			walkExpr(x.Then)
+			walkExpr(x.Else)
+		case *ObjectLit:
+			for _, f := range x.Fields {
+				walkExpr(f.Value)
+			}
+		case *ArrayLit:
+			for _, el := range x.Elems {
+				walkExpr(el)
+			}
+		case *Await:
+			walkExpr(x.X)
+		}
+	}
+	var walkStmts func([]Stmt)
+	walkStmts = func(list []Stmt) {
+		for _, s := range list {
+			switch x := s.(type) {
+			case *Let:
+				walkExpr(x.Value)
+			case *Assign:
+				walkExpr(x.Target)
+				walkExpr(x.Value)
+			case *ExprStmt:
+				walkExpr(x.Value)
+			case *Return:
+				walkExpr(x.Value)
+			case *If:
+				walkExpr(x.Cond)
+				walkStmts(x.Then)
+				walkStmts(x.Else)
+			case *While:
+				walkExpr(x.Cond)
+				walkStmts(x.Body)
+			case *Throw:
+				walkExpr(x.Value)
+			case *Try:
+				walkStmts(x.Body)
+				for _, c := range x.Catches {
+					walkStmts(c.Body)
+				}
+			case *RawStmt:
+				if rawFn != nil {
+					rawFn(x.Text)
+				}
+			}
+		}
+	}
+	walkStmts(stmts)
+}
+
+// renameStmts applies the body rewrite to a statement list. It copies only the
+// nodes that change, so unmodified methods share their cached tree.
+func renameStmts(stmts []Stmt, renames map[string]string) []Stmt {
+	if len(renames) == 0 || len(stmts) == 0 {
+		return stmts
+	}
+	return renameStmtList(stmts, renames)
+}
+
+func renameStmtList(stmts []Stmt, renames map[string]string) []Stmt {
+	var out []Stmt
+	for i, s := range stmts {
+		ns := renameStmt(s, renames)
+		if ns != s && out == nil {
+			out = make([]Stmt, len(stmts))
+			copy(out, stmts[:i])
+		}
+		if out != nil {
+			out[i] = ns
+		}
+	}
+	if out == nil {
+		return stmts
+	}
+	return out
+}
+
+func sameStmtSlice(a, b []Stmt) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	if len(a) == 0 {
+		return true
+	}
+	return &a[0] == &b[0]
+}
+
+func renameStmt(s Stmt, renames map[string]string) Stmt {
+	switch x := s.(type) {
+	case *Let:
+		name := x.Name
+		if n, ok := renames[name]; ok {
+			name = n
+		}
+		val := renameExpr(x.Value, renames)
+		if name == x.Name && val == x.Value {
+			return x
+		}
+		return &Let{Name: name, Type: x.Type, Value: val, Decl: x.Decl}
+	case *Assign:
+		target := renameExpr(x.Target, renames)
+		val := renameExpr(x.Value, renames)
+		if target == x.Target && val == x.Value {
+			return x
+		}
+		return &Assign{Target: target, Value: val}
+	case *ExprStmt:
+		val := renameExpr(x.Value, renames)
+		if val == x.Value {
+			return x
+		}
+		return &ExprStmt{Value: val}
+	case *Return:
+		val := renameExpr(x.Value, renames)
+		if val == x.Value {
+			return x
+		}
+		return &Return{Value: val}
+	case *If:
+		cond := renameExpr(x.Cond, renames)
+		then := renameStmtList(x.Then, renames)
+		els := renameStmtList(x.Else, renames)
+		if cond == x.Cond && sameStmtSlice(then, x.Then) && sameStmtSlice(els, x.Else) {
+			return x
+		}
+		return &If{Cond: cond, Then: then, Else: els}
+	case *While:
+		cond := renameExpr(x.Cond, renames)
+		body := renameStmtList(x.Body, renames)
+		if cond == x.Cond && sameStmtSlice(body, x.Body) {
+			return x
+		}
+		return &While{Cond: cond, Body: body}
+	case *Throw:
+		val := renameExpr(x.Value, renames)
+		if val == x.Value {
+			return x
+		}
+		return &Throw{Value: val}
+	case *Try:
+		body := renameStmtList(x.Body, renames)
+		changed := !sameStmtSlice(body, x.Body)
+		catches := make([]Catch, len(x.Catches))
+		for i, c := range x.Catches {
+			nb := renameStmtList(c.Body, renames)
+			if !sameStmtSlice(nb, c.Body) {
+				changed = true
+			}
+			catches[i] = Catch{Type: c.Type, Param: c.Param, Body: nb}
+		}
+		if !changed {
+			return x
+		}
+		return &Try{Body: body, Catches: catches}
+	}
+	return s
+}
+
+func renameExpr(e Expr, renames map[string]string) Expr {
+	switch x := e.(type) {
+	case nil:
+		return nil
+	case *Var:
+		if n, ok := renames[x.Name]; ok {
+			return &Var{Name: n}
+		}
+		return x
+	case *Prop:
+		obj := renameExpr(x.Obj, renames)
+		if obj == x.Obj {
+			return x
+		}
+		return &Prop{Obj: obj, Name: x.Name}
+	case *Index:
+		obj := renameExpr(x.Obj, renames)
+		idx := renameExpr(x.Idx, renames)
+		if obj == x.Obj && idx == x.Idx {
+			return x
+		}
+		return &Index{Obj: obj, Idx: idx}
+	case *Call:
+		callee := renameExpr(x.Callee, renames)
+		args := renameExprs(x.Args, renames)
+		if callee == x.Callee && sameExprSlice(args, x.Args) {
+			return x
+		}
+		return &Call{Callee: callee, Args: args}
+	case *New:
+		callee := renameExpr(x.Callee, renames)
+		args := renameExprs(x.Args, renames)
+		if callee == x.Callee && sameExprSlice(args, x.Args) {
+			return x
+		}
+		return &New{Callee: callee, Args: args}
+	case *Bin:
+		l := renameExpr(x.L, renames)
+		r := renameExpr(x.R, renames)
+		if l == x.L && r == x.R {
+			return x
+		}
+		return &Bin{Op: x.Op, L: l, R: r}
+	case *Un:
+		inner := renameExpr(x.X, renames)
+		if inner == x.X {
+			return x
+		}
+		return &Un{Op: x.Op, X: inner}
+	case *Ternary:
+		cond := renameExpr(x.Cond, renames)
+		then := renameExpr(x.Then, renames)
+		els := renameExpr(x.Else, renames)
+		if cond == x.Cond && then == x.Then && els == x.Else {
+			return x
+		}
+		return &Ternary{Cond: cond, Then: then, Else: els}
+	case *ObjectLit:
+		fields := renameObjectFields(x.Fields, renames)
+		if sameFieldSlice(fields, x.Fields) {
+			return x
+		}
+		return &ObjectLit{Fields: fields}
+	case *ArrayLit:
+		elems := renameExprs(x.Elems, renames)
+		if sameExprSlice(elems, x.Elems) {
+			return x
+		}
+		return &ArrayLit{Elems: elems, Spread: x.Spread}
+	case *Await:
+		inner := renameExpr(x.X, renames)
+		if inner == x.X {
+			return x
+		}
+		return &Await{X: inner}
+	}
+	return e
+}
+
+func renameExprs(in []Expr, renames map[string]string) []Expr {
+	var out []Expr
+	for i, e := range in {
+		ne := renameExpr(e, renames)
+		if ne != e && out == nil {
+			out = make([]Expr, len(in))
+			copy(out, in[:i])
+		}
+		if out != nil {
+			out[i] = ne
+		}
+	}
+	if out == nil {
+		return in
+	}
+	return out
+}
+
+func renameObjectFields(in []ObjectField, renames map[string]string) []ObjectField {
+	var out []ObjectField
+	for i, f := range in {
+		nf := ObjectField{Key: f.Key, Value: renameExpr(f.Value, renames)}
+		if nf.Value != f.Value && out == nil {
+			out = make([]ObjectField, len(in))
+			copy(out, in[:i])
+		}
+		if out != nil {
+			out[i] = nf
+		}
+	}
+	if out == nil {
+		return in
+	}
+	return out
+}
+
+func sameExprSlice(a, b []Expr) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	if len(a) == 0 {
+		return true
+	}
+	return &a[0] == &b[0]
+}
+
+func sameFieldSlice(a, b []ObjectField) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	if len(a) == 0 {
+		return true
+	}
+	return &a[0] == &b[0]
+}

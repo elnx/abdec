@@ -4,46 +4,54 @@
 
 // record: L_GLOBAL; (0x1e8)
 export class _GLOBAL {
-  static create(...args: any[]): any {
+  create(...args: any[]): any {
+    // source: structure_beta.ts:14
     let a0 = args[0], a1 = args[1], a2 = args[2];
     let $lex0_0: any;
     return new $lex0_0();
   }
 
-  static format(...args: any[]): any {
-    let a0 = args[0], a1 = args[1], a2 = args[2];
-    return a2.title;
+  format(...args: any[]): any {
+    // source: structure_beta.ts:10
+    let a0 = args[0], a1 = args[1];
+    return this.title;
   }
 
-  static summary(...args: any[]): any {
-    let a0 = args[0], a1 = args[1], a2 = args[2];
-    return a2.title;
+  summary(...args: any[]): any {
+    // source: structure_beta.ts:26
+    let a0 = args[0], a1 = args[1];
+    return this.title;
   }
 
-  static category(...args: any[]): any {
+  category(...args: any[]): any {
+    // source: structure_beta.ts:30
     let a0 = args[0], a1 = args[1], a2 = args[2];
     return "model";
   }
 
-  static nickname(...args: any[]): any {
-    let a0 = args[0], a1 = args[1], a2 = args[2];
-    return a2.title;
+  nickname(...args: any[]): any {
+    // source: structure_beta.ts:18
+    let a0 = args[0], a1 = args[1];
+    return this.title;
   }
 
-  static BetaModel(...args: any[]): any {
-    let a0 = args[0], a1 = args[1], a2 = args[2];
-    a2.title = "beta";
-    return a2;
+  BetaModel(...args: any[]): any {
+    // source: structure_beta.ts:7
+    let a0 = args[0], a1 = args[1];
+    this.title = "beta";
+    return this;
   }
 
-  static betaHelper(...args: any[]): any {
+  betaHelper(...args: any[]): any {
+    // source: structure_beta.ts:3
     let a0 = args[0], a1 = args[1], a2 = args[2], a3 = args[3];
     return 7 * a3;
   }
 
-  static nickname_2(...args: any[]): any {
-    let a0 = args[0], a1 = args[1], a2 = args[2], a3 = args[3];
-    a2.title = a3;
+  nickname_2(...args: any[]): any {
+    // source: structure_beta.ts:22
+    let a0 = args[0], a1 = args[1], a3 = args[3];
+    this.title = a3;
     return;
   }
 
@@ -54,6 +62,10 @@ function $moduleMain(...args: any[]): any {
     let $module: any;
     $module[1] = betaHelper;
     $module[2] = 7;
+    try {
+    } catch ($exception: any) {
+      throw $exception;
+    }
     $module[0] = BetaModel;
     return;
 }
