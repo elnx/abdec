@@ -281,7 +281,7 @@ func buildGroup(f *abc.File, g *sourceGroup, abcName string, sem chan struct{}, 
 			b.WriteByte('\n')
 		}
 	}
-	st.file = SourceFile{Path: g.path, Content: []byte(b.String())}
+	st.file = SourceFile{Path: g.path, Content: []byte(strings.TrimRight(b.String(), "\n") + "\n")}
 	return st
 }
 

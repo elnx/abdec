@@ -70,4 +70,3 @@ function $moduleMain(...args: any[]): any {
     $module[0] = BetaModel;
     return;
 }
-
