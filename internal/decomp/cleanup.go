@@ -15,9 +15,16 @@ func cleanup(stmts []Stmt) []Stmt {
 			s.Body = cleanup(s.Body)
 		}
 	}
+	// Raw statements are emitted verbatim, so their operands cannot be
+	// rewritten. Treat every name mentioned there as used to stay sound.
+	raw := rawText(stmts)
 	for i := 0; i+1 < len(stmts); {
 		l, ok := stmts[i].(*Let)
 		if !ok || l.Value == nil || !strings.HasPrefix(l.Name, "$t") {
+			i++
+			continue
+		}
+		if strings.Contains(raw, l.Name) {
 			i++
 			continue
 		}
@@ -29,11 +36,22 @@ func cleanup(stmts []Stmt) []Stmt {
 			}
 		}
 		okInline := false
-		switch next.(type) {
-		case *Assign, *ExprStmt, *Return, *Let:
-			okInline = total == 1 && countUses(next, l.Name) == 1
+		switch n := next.(type) {
+		case *Assign:
+			okInline = total == 1 && countUses(n, l.Name) == 1 &&
+				!conditionalUse(n.Target, l.Name) && !conditionalUse(n.Value, l.Name)
+		case *ExprStmt:
+			okInline = total == 1 && countUses(n, l.Name) == 1 && !conditionalUse(n.Value, l.Name)
+		case *Return:
+			okInline = total == 1 && countUses(n, l.Name) == 1 && !conditionalUse(n.Value, l.Name)
+		case *Let:
+			okInline = total == 1 && countUses(n, l.Name) == 1 && !conditionalUse(n.Value, l.Name)
 		case *If:
-			okInline = total == 1 && countUsesInCond(next.(*If).Cond, l.Name) == 1
+			// Only the condition itself is evaluated exactly once. A temp used
+			// in a short-circuit operand would make the inlined expression
+			// conditional.
+			okInline = total == 1 && countUsesInCond(n.Cond, l.Name) == 1 &&
+				!conditionalUse(n.Cond, l.Name)
 		}
 		if !okInline {
 			i++
@@ -58,7 +76,8 @@ func cleanup(stmts []Stmt) []Stmt {
 			i++
 			continue
 		}
-		if usesAll[l.Name] == 0 && (l.Value == nil || pureExpr(l.Value)) {
+		if usesAll[l.Name] == 0 && !strings.Contains(raw, l.Name) &&
+			(l.Value == nil || pureExpr(l.Value)) {
 			delete(usesAll, l.Name)
 			stmts = append(stmts[:i], stmts[i+1:]...)
 			continue
@@ -78,13 +97,100 @@ func cleanup(stmts []Stmt) []Stmt {
 				uses += countUses(s, l.Name)
 			}
 		}
-		if uses == 0 {
+		if uses == 0 && !strings.Contains(raw, l.Name) {
 			stmts = append(stmts[:i], stmts[i+1:]...)
 			continue
 		}
 		i++
 	}
 	return stmts
+}
+
+// rawText concatenates the verbatim text of every RawStmt in the list.
+func rawText(stmts []Stmt) string {
+	var b strings.Builder
+	var walk func([]Stmt)
+	walk = func(list []Stmt) {
+		for _, s := range list {
+			switch x := s.(type) {
+			case *RawStmt:
+				b.WriteString(x.Text)
+				b.WriteByte('\n')
+			case *If:
+				walk(x.Then)
+				walk(x.Else)
+			case *While:
+				walk(x.Body)
+			}
+		}
+	}
+	walk(stmts)
+	return b.String()
+}
+
+// conditionalUse reports whether name is used in a position that is only
+// evaluated for some values of an enclosing expression: the right-hand side of
+// &&, || or ??, or a ternary arm. Inlining a call there would make the call
+// conditional.
+func conditionalUse(e Expr, name string) bool {
+	switch x := e.(type) {
+	case nil:
+		return false
+	case *Var:
+		return false
+	case *Prop:
+		return conditionalUse(x.Obj, name)
+	case *Index:
+		return conditionalUse(x.Obj, name) || conditionalUse(x.Idx, name)
+	case *Call:
+		if conditionalUse(x.Callee, name) {
+			return true
+		}
+		for _, a := range x.Args {
+			if conditionalUse(a, name) {
+				return true
+			}
+		}
+	case *New:
+		if conditionalUse(x.Callee, name) {
+			return true
+		}
+		for _, a := range x.Args {
+			if conditionalUse(a, name) {
+				return true
+			}
+		}
+	case *Bin:
+		if conditionalUse(x.L, name) {
+			return true
+		}
+		if x.Op == "&&" || x.Op == "||" || x.Op == "??" {
+			return countUsesInExpr(x.R, name) > 0
+		}
+		return conditionalUse(x.R, name)
+	case *Un:
+		return conditionalUse(x.X, name)
+	case *Ternary:
+		if conditionalUse(x.Cond, name) {
+			return true
+		}
+		return countUsesInExpr(x.Then, name) > 0 || countUsesInExpr(x.Else, name) > 0
+	case *ObjectLit:
+		for _, f := range x.Fields {
+			if conditionalUse(f.Value, name) {
+				return true
+			}
+		}
+	case *ArrayLit:
+		for _, el := range x.Elems {
+			if conditionalUse(el, name) {
+				return true
+			}
+		}
+	case *Await:
+		return conditionalUse(x.X, name)
+	}
+	return false
 }
 
 func collectUses(s Stmt, out map[string]int) {
@@ -310,7 +416,7 @@ func substExpr(e Expr, name string, repl Expr) Expr {
 
 func pureExpr(e Expr) bool {
 	switch x := e.(type) {
-	case nil, *Const, *Var, *Raw:
+	case nil, *Const, *Var:
 		return true
 	case *Prop:
 		return pureExpr(x.Obj)

@@ -87,12 +87,8 @@ func Method(f *abc.File, m *abc.Method) (res *Result, err error) {
 	d.stmts = cleanup(d.stmts)
 	res = &Result{Stmts: d.stmts, Notes: d.notes}
 	var decls []string
-	// Arguments referenced by the body.
-	for r := m.Code.NumVRegs; r < m.Code.NumVRegs+m.Code.NumArgs; r++ {
-		if _, ok := d.env.reg[r]; ok || d.used[r] {
-			decls = appendUnique(decls, regName(m, r))
-		}
-	}
+	// Argument registers (r >= NumVRegs) are bound by the renderer from the
+	// method signature; only locals need declarations here.
 	var regs []int
 	for r := range d.used {
 		if r < m.Code.NumVRegs {
@@ -135,7 +131,7 @@ func collectModuleNames(f *abc.File, m *abc.Method) map[uint8]string {
 		if insts[i].Insn == nil {
 			continue
 		}
-		name := insts[i].Insn.Mnemonic
+		name := baseMnemonic(insts[i].Insn.Mnemonic)
 		if name != "ldexternalmodulevar" && name != "ldlocalmodulevar" {
 			continue
 		}
@@ -356,24 +352,25 @@ func (d *dctx) emitRange(lo, hi int, lp *loop) {
 		}
 		if last.Insn != nil && last.Insn.Jump && !last.Insn.Cond {
 			// Unconditional jump.
-			t := d.cfg.byOffset[last.Target]
-			if lp != nil && t == lp.header {
-				d.emitBlock(b, true)
-				d.emitted[i] = true
-				i++
-				continue
-			}
-			if t > i && t <= hi {
-				d.emitBlock(b, true)
-				d.emitted[i] = true
-				// Fall through blocks between i+1 and t are unreachable via
-				// this edge; emit them later only if reached otherwise.
-				i++
-				continue
-			}
-			d.emitBlock(b, false)
+			d.emitBlock(b, true)
 			d.emitted[i] = true
-			d.emit(&Comment{Text: fmt.Sprintf("unstructured jump to block %d", t)})
+			t := d.cfg.blockAtOffset(last.Target)
+			switch {
+			case t < 0:
+				d.emit(&Comment{Text: fmt.Sprintf("bad jump target %d", last.Target)})
+			case lp != nil && t == lp.header:
+				d.emit(&Continue{})
+			case lp != nil && !lp.body.has(t):
+				// The jump leaves the loop body.
+				d.emit(&Break{})
+			case t == i+1:
+				// Normal fall-through; nothing to emit.
+			case t > i && t <= hi:
+				// Blocks between i+1 and t are unreachable via this edge;
+				// emit them later only if another edge reaches them.
+			default:
+				d.emit(&Comment{Text: fmt.Sprintf("unstructured jump to block %d", t)})
+			}
 			i++
 			continue
 		}
@@ -387,10 +384,10 @@ func (d *dctx) emitConditional(b *block, i, hi int, lp *loop, last isa.Inst) int
 	d.emitBlock(b, true)
 	d.emitted[i] = true
 	cond := d.branchCond(&last)
-	t := d.cfg.byOffset[last.Target]
+	t := d.cfg.blockAtOffset(last.Target)
 	f := i + 1
 	if t < 0 {
-		d.emit(&Comment{Text: "bad jump target"})
+		d.emit(&Comment{Text: fmt.Sprintf("bad jump target %d", last.Target)})
 		return -1
 	}
 	// Loop exit / break handling.
@@ -584,6 +581,12 @@ func (d *dctx) emitLoop(l *loop) {
 		d.emitRange(l.header, l.end, l)
 	})
 	d.loop = old
+	// Reaching the end of a while(true) body already continues the loop.
+	if n := len(body); n > 0 {
+		if _, ok := body[n-1].(*Continue); ok {
+			body = body[:n-1]
+		}
+	}
 	d.emit(&While{Cond: nil, Body: body})
 	// After a while(true), the environment is whatever the body left in
 	// materialized variables.
@@ -638,8 +641,21 @@ func negate(e Expr) Expr {
 	return &Un{Op: "!", X: e}
 }
 
+// baseMnemonic strips the extended-encoding prefixes so the decompiler can
+// handle wide.* and deprecated.* forms through their base instruction. The
+// callruntime.* namespace names runtime helpers and is left untouched.
+func baseMnemonic(m string) string {
+	if after, ok := strings.CutPrefix(m, "wide."); ok {
+		return after
+	}
+	if after, ok := strings.CutPrefix(m, "deprecated."); ok {
+		return after
+	}
+	return m
+}
+
 func (d *dctx) branchCond(in *isa.Inst) Expr {
-	m := in.Insn.Mnemonic
+	m := baseMnemonic(in.Insn.Mnemonic)
 	a := d.acc()
 	switch m {
 	case "jnez":
@@ -714,7 +730,7 @@ func (d *dctx) exec(in *isa.Inst) {
 		d.emit(&Comment{Text: fmt.Sprintf("unknown opcode 0x%x", in.Opcode)})
 		return
 	}
-	m := in.Insn.Mnemonic
+	m := baseMnemonic(in.Insn.Mnemonic)
 	regs := regsOf(in)
 	imms := immsOf(in)
 
@@ -787,17 +803,23 @@ func (d *dctx) exec(in *isa.Inst) {
 		}
 	case "stlexvar":
 		if len(imms) >= 2 {
-			slot, level := int(imms[0].U), int(imms[1].U)
+			// imm1 is the environment level (0 = innermost), imm2 the slot.
+			level, slot := int(imms[0].U), int(imms[1].U)
+			value := d.acc()
+			if len(regs) > 0 {
+				// deprecated.stlexvar carries the value in a register.
+				value = d.reg(regs[0])
+			}
 			if idx := len(d.env.lex) - 1 - level; idx >= 0 && idx < len(d.env.lex) {
 				for len(d.env.lex[idx]) <= slot {
 					d.env.lex[idx] = append(d.env.lex[idx], nil)
 				}
-				d.env.lex[idx][slot] = d.acc()
+				d.env.lex[idx][slot] = value
 			}
 		}
 	case "ldlexvar":
 		if len(imms) >= 2 {
-			slot, level := int(imms[0].U), int(imms[1].U)
+			level, slot := int(imms[0].U), int(imms[1].U)
 			idx := len(d.env.lex) - 1 - level
 			if idx >= 0 && idx < len(d.env.lex) && slot < len(d.env.lex[idx]) && d.env.lex[idx][slot] != nil {
 				d.setAcc(d.env.lex[idx][slot])
@@ -845,27 +867,46 @@ func (d *dctx) exec(in *isa.Inst) {
 		d.assign(globalName(name), d.acc())
 
 	case "ldobjbyname":
-		d.setAcc(&Prop{Obj: d.acc(), Name: d.stringID(in)})
+		obj := d.acc()
+		if len(regs) > 0 {
+			// deprecated.ldobjbyname carries the receiver in a register.
+			obj = d.reg(regs[0])
+		}
+		d.setAcc(&Prop{Obj: obj, Name: d.stringID(in)})
 	case "ldsuperbyname":
 		d.setAcc(&Prop{Obj: varExpr("super"), Name: d.stringID(in)})
-	case "stobjbyname", "stownbyname", "stsuperbyname":
+	case "stobjbyname", "stownbyname":
 		if len(regs) > 0 {
 			d.assign(&Prop{Obj: d.reg(regs[0]), Name: d.stringID(in)}, d.acc())
 		}
-	case "definepropertybyname":
+	case "stsuperbyname":
+		// The register operand is only the receiver binding (this); the store
+		// goes to the superclass property.
+		d.assign(&Prop{Obj: varExpr("super"), Name: d.stringID(in)}, d.acc())
+	case "definepropertybyname", "definefieldbyname":
 		if len(regs) > 0 {
 			d.assign(&Prop{Obj: d.reg(regs[0]), Name: d.stringID(in)}, d.acc())
 		}
 	case "ldobjbyvalue":
-		if len(regs) > 0 {
-			d.setAcc(&Index{Obj: d.acc(), Idx: d.reg(regs[0])})
+		// The object is the register operand and the key is the accumulator.
+		// The deprecated encoding takes both object and key from registers.
+		switch {
+		case len(regs) >= 2:
+			d.setAcc(&Index{Obj: d.reg(regs[0]), Idx: d.reg(regs[1])})
+		case len(regs) == 1:
+			d.setAcc(&Index{Obj: d.reg(regs[0]), Idx: d.acc()})
 		}
 	case "stobjbyvalue", "stownbyvalue":
 		if len(regs) >= 2 {
 			d.assign(&Index{Obj: d.reg(regs[0]), Idx: d.reg(regs[1])}, d.acc())
 		}
 	case "ldobjbyindex":
-		d.setAcc(&Index{Obj: d.acc(), Idx: intExpr(lastImm(in))})
+		obj := d.acc()
+		if len(regs) > 0 {
+			// deprecated.ldobjbyindex carries the receiver in a register.
+			obj = d.reg(regs[0])
+		}
+		d.setAcc(&Index{Obj: obj, Idx: intExpr(lastImm(in))})
 	case "stobjbyindex":
 		if len(regs) > 0 {
 			d.assign(&Index{Obj: d.reg(regs[0]), Idx: intExpr(lastImm(in))}, d.acc())
@@ -891,9 +932,6 @@ func (d *dctx) exec(in *isa.Inst) {
 		if len(regs) >= 2 {
 			d.assign(&Index{Obj: d.reg(regs[0]), Idx: d.reg(regs[1])}, d.acc())
 		}
-
-	case "ldobjbynamewithnameset", "definefieldbyname":
-		d.setAcc(&Prop{Obj: d.acc(), Name: d.stringID(in)})
 
 	case "callarg0", "callarg1", "callarg2", "callarg3",
 		"callargs0", "callargs1", "callargs2", "callargs3":
@@ -1017,8 +1055,17 @@ func (d *dctx) exec(in *isa.Inst) {
 	}
 }
 
+// unaryOperand returns the operand of a unary instruction: the register in
+// deprecated encodings, the accumulator otherwise.
+func (d *dctx) unaryOperand(in *isa.Inst) Expr {
+	if regs := regsOf(in); len(regs) > 0 {
+		return d.reg(regs[0])
+	}
+	return d.acc()
+}
+
 func (d *dctx) generic(in *isa.Inst, kind string) {
-	m := in.Insn.Mnemonic
+	m := baseMnemonic(in.Insn.Mnemonic)
 	// Arithmetic and comparisons.
 	if op, ok := binaryOps[m]; ok {
 		var rhs Expr
@@ -1037,11 +1084,11 @@ func (d *dctx) generic(in *isa.Inst, kind string) {
 		if m == "dec" {
 			op = "-"
 		}
-		d.setAcc(&Bin{Op: op, L: d.acc(), R: intExpr(1)})
+		d.setAcc(&Bin{Op: op, L: d.unaryOperand(in), R: intExpr(1)})
 		return
 	}
 	if op, ok := unaryOps[m]; ok {
-		d.setAcc(&Un{Op: op, X: d.acc()})
+		d.setAcc(&Un{Op: op, X: d.unaryOperand(in)})
 		return
 	}
 	switch m {
@@ -1059,10 +1106,10 @@ func (d *dctx) generic(in *isa.Inst, kind string) {
 		d.setAcc(&Un{Op: "typeof", X: d.acc()})
 		return
 	case "tonumber":
-		d.setAcc(&Call{Callee: varExpr("Number"), Args: []Expr{d.acc()}})
+		d.setAcc(&Call{Callee: varExpr("Number"), Args: []Expr{d.unaryOperand(in)}})
 		return
 	case "tonumeric":
-		d.setAcc(&Call{Callee: varExpr("Number"), Args: []Expr{d.acc()}})
+		d.setAcc(&Call{Callee: varExpr("Number"), Args: []Expr{d.unaryOperand(in)}})
 		return
 	case "tostring":
 		d.setAcc(&Call{Callee: varExpr("String"), Args: []Expr{d.acc()}})

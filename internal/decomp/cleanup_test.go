@@ -53,3 +53,74 @@ func TestUnusedMaterializedLocalRemoved(t *testing.T) {
 		t.Fatalf("unused local was not removed: %s", StmtsToString(out))
 	}
 }
+
+func TestCleanupDoesNotInlineIntoShortCircuit(t *testing.T) {
+	// Inlining the call into the right-hand side of && would make it
+	// conditional; the temp must stay unconditionally evaluated.
+	stmts := []Stmt{
+		&Let{Name: "$t0", Decl: true, Value: &Call{Callee: varExpr("f")}},
+		&If{
+			Cond: &Bin{Op: "&&", L: varExpr("a"), R: varExpr("$t0")},
+			Then: []Stmt{&ExprStmt{Value: varExpr("g")}},
+		},
+	}
+	out := cleanup(stmts)
+	if len(out) != 2 {
+		t.Fatalf("call was inlined into a short-circuit operand: %s", StmtsToString(out))
+	}
+	got := StmtsToString(out)
+	if !strings.Contains(got, "let $t0 = f();") || !strings.Contains(got, "if (a && $t0)") {
+		t.Fatalf("unexpected output:\n%s", got)
+	}
+}
+
+func TestCleanupDoesNotInlineIntoTernaryArm(t *testing.T) {
+	stmts := []Stmt{
+		&Let{Name: "$t0", Decl: true, Value: &Call{Callee: varExpr("f")}},
+		&Return{Value: &Ternary{Cond: varExpr("a"), Then: varExpr("$t0"), Else: intExpr(0)}},
+	}
+	out := cleanup(stmts)
+	if len(out) != 2 {
+		t.Fatalf("call was inlined into a ternary arm: %s", StmtsToString(out))
+	}
+}
+
+func TestCleanupInlinesIntoIfCondition(t *testing.T) {
+	stmts := []Stmt{
+		&Let{Name: "$t0", Decl: true, Value: &Call{Callee: varExpr("f")}},
+		&If{Cond: varExpr("$t0"), Then: []Stmt{&ExprStmt{Value: varExpr("g")}}},
+	}
+	out := cleanup(stmts)
+	if len(out) != 1 {
+		t.Fatalf("condition temp was not inlined: %s", StmtsToString(out))
+	}
+	if got := StmtsToString(out); !strings.Contains(got, "if (f())") {
+		t.Fatalf("unexpected output:\n%s", got)
+	}
+}
+
+func TestCleanupKeepsLocalsUsedByRawStatements(t *testing.T) {
+	stmts := []Stmt{
+		&Let{Name: "v1", Decl: true, Value: &Const{Text: "1"}},
+		&Let{Name: "$t0", Decl: true, Value: &Const{Text: "2"}},
+		&RawStmt{Text: "throw v1 + $t0;"},
+	}
+	out := cleanup(stmts)
+	if len(out) != 3 {
+		t.Fatalf("locals referenced by a raw statement were dropped: %s", StmtsToString(out))
+	}
+}
+
+func TestRawExprIsNotPure(t *testing.T) {
+	if pureExpr(&Raw{Text: "f()"}) {
+		t.Fatal("Raw treated as pure")
+	}
+	stmts := []Stmt{
+		&Let{Name: "$t0", Decl: true, Value: &Raw{Text: "f()"}},
+		&Return{},
+	}
+	out := cleanup(stmts)
+	if len(out) != 2 {
+		t.Fatalf("raw-valued temp was dropped: %s", StmtsToString(out))
+	}
+}
