@@ -4,37 +4,45 @@
 
 // record: L_GLOBAL; (0x1e8)
 export class _GLOBAL {
-  create(...args: any[]): any {
+  static create(...args: any[]): any {
+    let a0 = args[0], a1 = args[1], a2 = args[2];
     let $lex0_0: any;
     return new $lex0_0();
   }
 
-  format(...args: any[]): any {
+  static format(...args: any[]): any {
+    let a0 = args[0], a1 = args[1], a2 = args[2];
     return a2.title;
   }
 
-  summary(...args: any[]): any {
+  static summary(...args: any[]): any {
+    let a0 = args[0], a1 = args[1], a2 = args[2];
     return a2.title;
   }
 
-  category(...args: any[]): any {
+  static category(...args: any[]): any {
+    let a0 = args[0], a1 = args[1], a2 = args[2];
     return "model";
   }
 
-  nickname(...args: any[]): any {
+  static nickname(...args: any[]): any {
+    let a0 = args[0], a1 = args[1], a2 = args[2];
     return a2.title;
   }
 
-  BetaModel(...args: any[]): any {
+  static BetaModel(...args: any[]): any {
+    let a0 = args[0], a1 = args[1], a2 = args[2];
     a2.title = "beta";
     return a2;
   }
 
-  betaHelper(...args: any[]): any {
+  static betaHelper(...args: any[]): any {
+    let a0 = args[0], a1 = args[1], a2 = args[2], a3 = args[3];
     return 7 * a3;
   }
 
-  nickname_2(...args: any[]): any {
+  static nickname_2(...args: any[]): any {
+    let a0 = args[0], a1 = args[1], a2 = args[2], a3 = args[3];
     a2.title = a3;
     return;
   }
@@ -42,13 +50,10 @@ export class _GLOBAL {
 }
 
 function $moduleMain(...args: any[]): any {
+    let a0 = args[0], a1 = args[1], a2 = args[2];
     let $module: any;
     $module[1] = betaHelper;
     $module[2] = 7;
-    try {
-    } catch ($exception: any) {
-      throw $exception;
-    }
     $module[0] = BetaModel;
     return;
 }

@@ -109,6 +109,8 @@ type groupBuild struct {
 	classes  int
 	methods  int
 	native   []NativeImport
+	imports  []abc.ModuleImport
+	exports  []abc.ModuleExport
 	warnings []string
 }
 
@@ -197,9 +199,10 @@ func buildGroup(f *abc.File, g *sourceGroup, abcName string, sem chan struct{}, 
 	cache := newMethodCache()
 	prewarmMethods(f, g.classes, cache, sem, workers)
 	nativeImports := collectNativeImports(f, g.classes)
+	imports, exports := collectModuleData(f, g.classes)
 	var body strings.Builder
 	seen := map[string]int{}
-	st := groupBuild{native: nativeImports}
+	st := groupBuild{native: nativeImports, imports: imports, exports: exports}
 	for _, c := range g.classes {
 		if len(c.Methods) == 0 && len(c.Fields) == 0 {
 			continue
@@ -234,6 +237,19 @@ func buildGroup(f *abc.File, g *sourceGroup, abcName string, sem chan struct{}, 
 		b.WriteString("// Their implementations live in the linked .so files and are not part of the ABC.\n")
 	}
 	b.WriteByte('\n')
+	renderedImports := 0
+	for _, imp := range imports {
+		line := moduleImportLine(imp)
+		if line == "" {
+			continue
+		}
+		b.WriteString(line)
+		b.WriteByte('\n')
+		renderedImports++
+	}
+	if renderedImports > 0 {
+		b.WriteByte('\n')
+	}
 	for _, imp := range nativeImports {
 		if len(imp.Used) > 0 {
 			fmt.Fprintf(&b, "// NAPI native module: %s (used: %s)\n", imp.Request, strings.Join(imp.Used, ", "))
@@ -255,6 +271,16 @@ func buildGroup(f *abc.File, g *sourceGroup, abcName string, sem chan struct{}, 
 		b.WriteByte('\n')
 	}
 	b.WriteString(body.String())
+	if len(exports) > 0 {
+		for _, ex := range exports {
+			line := moduleExportLine(ex)
+			if line == "" {
+				continue
+			}
+			b.WriteString(line)
+			b.WriteByte('\n')
+		}
+	}
 	st.file = SourceFile{Path: g.path, Content: []byte(b.String())}
 	return st
 }
@@ -299,6 +325,133 @@ func collectNativeImports(f *abc.File, classes []*abc.Class) []NativeImport {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Local < out[j].Local })
 	return out
+}
+
+// collectModuleData gathers the regular (non-native) imports and module
+// exports of a source group's records. Classes in one source file usually
+// share a module record, so the result is deduplicated across classes.
+func collectModuleData(f *abc.File, classes []*abc.Class) ([]abc.ModuleImport, []abc.ModuleExport) {
+	var imports []abc.ModuleImport
+	var exports []abc.ModuleExport
+	for _, c := range classes {
+		md := f.ModuleDataForClass(c)
+		if md == nil {
+			continue
+		}
+		imports = appendUniqueModuleImports(imports, regularModuleImports(md))
+		exports = appendUniqueModuleExports(exports, md.Exports)
+	}
+	return imports, exports
+}
+
+// regularModuleImports filters out imports of native shared libraries, which
+// are rendered with the NAPI comments emitted by collectNativeImports.
+func regularModuleImports(md *abc.ModuleData) []abc.ModuleImport {
+	if md == nil {
+		return nil
+	}
+	out := make([]abc.ModuleImport, 0, len(md.Imports))
+	for _, imp := range md.Imports {
+		if isNativeRequest(imp.Request) {
+			continue
+		}
+		out = append(out, imp)
+	}
+	return out
+}
+
+func isNativeRequest(request string) bool {
+	low := strings.ToLower(request)
+	return strings.HasSuffix(low, ".so") || strings.HasSuffix(low, ".dylib") || strings.HasSuffix(low, ".dll")
+}
+
+func appendUniqueModuleImports(dst, src []abc.ModuleImport) []abc.ModuleImport {
+	seen := make(map[string]bool, len(dst)+len(src))
+	for _, imp := range dst {
+		seen[moduleImportLine(imp)] = true
+	}
+	for _, imp := range src {
+		line := moduleImportLine(imp)
+		if line == "" || seen[line] {
+			continue
+		}
+		seen[line] = true
+		dst = append(dst, imp)
+	}
+	return dst
+}
+
+func appendUniqueModuleExports(dst, src []abc.ModuleExport) []abc.ModuleExport {
+	seen := make(map[string]bool, len(dst)+len(src))
+	for _, ex := range dst {
+		seen[moduleExportLine(ex)] = true
+	}
+	for _, ex := range src {
+		line := moduleExportLine(ex)
+		if line == "" || seen[line] {
+			continue
+		}
+		seen[line] = true
+		dst = append(dst, ex)
+	}
+	return dst
+}
+
+// moduleImportLine renders one module-record import. It returns "" when the
+// record has no usable local name.
+func moduleImportLine(imp abc.ModuleImport) string {
+	if imp.LocalName == "" {
+		return ""
+	}
+	switch {
+	case imp.Namespace:
+		return fmt.Sprintf("import * as %s from '%s';", imp.LocalName, imp.Request)
+	case imp.ImportName == "" || imp.ImportName == "default":
+		return fmt.Sprintf("import %s from '%s';", imp.LocalName, imp.Request)
+	case imp.ImportName == imp.LocalName:
+		return fmt.Sprintf("import { %s } from '%s';", imp.LocalName, imp.Request)
+	default:
+		return fmt.Sprintf("import { %s as %s } from '%s';", imp.ImportName, imp.LocalName, imp.Request)
+	}
+}
+
+// moduleExportLine renders one module-record export (local, indirect or star).
+// It returns "" when the record lacks the names needed for a statement.
+func moduleExportLine(ex abc.ModuleExport) string {
+	switch ex.Kind {
+	case "star":
+		if ex.Request == "" {
+			return ""
+		}
+		return fmt.Sprintf("export * from '%s';", ex.Request)
+	case "indirect":
+		name := ex.ImportName
+		if name == "" {
+			name = ex.ExportName
+		}
+		if name == "" {
+			return ""
+		}
+		if ex.Request == "" {
+			return localExportLine(name, ex.ExportName)
+		}
+		if ex.ExportName == "" || ex.ExportName == name {
+			return fmt.Sprintf("export { %s } from '%s';", name, ex.Request)
+		}
+		return fmt.Sprintf("export { %s as %s } from '%s';", name, ex.ExportName, ex.Request)
+	default:
+		return localExportLine(ex.LocalName, ex.ExportName)
+	}
+}
+
+func localExportLine(local, exported string) string {
+	if local == "" {
+		return ""
+	}
+	if exported == "" || exported == local {
+		return fmt.Sprintf("export { %s };", local)
+	}
+	return fmt.Sprintf("export { %s as %s };", local, exported)
 }
 
 func nativeUsedNames(f *abc.File, c *abc.Class, md *abc.ModuleData, nativeLocals map[string]bool) map[string][]string {
@@ -469,7 +622,11 @@ func renderClass(b *strings.Builder, f *abc.File, c *abc.Class, seen map[string]
 		name = fmt.Sprintf("%s_%d", name, n)
 	}
 	fmt.Fprintf(b, "// record: %s (0x%x)\n", c.Descriptor, c.ID)
-	b.WriteString("export class ")
+	b.WriteString("export ")
+	if c.AccessFlags&accessAbstract != 0 {
+		b.WriteString("abstract ")
+	}
+	b.WriteString("class ")
 	b.WriteString(name)
 	if super := f.ClassAt(c.SuperID); super != nil && super.Name != "" && super.Name != "Object" {
 		b.WriteString(" extends ")
@@ -489,7 +646,7 @@ func renderClass(b *strings.Builder, f *abc.File, c *abc.Class, seen map[string]
 
 	fields := inferFields(f, c, cache)
 	for _, fl := range fields {
-		fmt.Fprintf(b, "  %s: %s;\n", fl.name, fl.typ)
+		fmt.Fprintf(b, "  %s%s: %s;\n", fieldModifiers(fl.flags), fl.name, fl.typ)
 	}
 	if len(fields) > 0 {
 		b.WriteByte('\n')
@@ -510,23 +667,73 @@ func renderClass(b *strings.Builder, f *abc.File, c *abc.Class, seen map[string]
 		stats.methods++
 		ctor := m.IsConstructor() || mn == "constructor"
 		if ctor {
-			b.WriteString("  constructor(...args: any[]) {\n")
-		} else {
-			fmt.Fprintf(b, "  %s(...args: any[]): any {\n", mn)
+			fmt.Fprintf(b, "  %sconstructor(...args: any[]) {\n", accessModifier(m.AccessFlags))
+			renderMethodBody(b, f, m, cache)
+			b.WriteString("  }\n\n")
+			continue
 		}
+		mods := methodModifiers(m)
+		if m.Code == nil && m.AccessFlags&accessAbstract != 0 {
+			fmt.Fprintf(b, "  %s%s(...args: any[]): any;\n\n", mods, mn)
+			continue
+		}
+		fmt.Fprintf(b, "  %s%s(...args: any[]): any {\n", mods, mn)
 		renderMethodBody(b, f, m, cache)
-		if ctor {
-			b.WriteString("  }\n\n")
-		} else {
-			b.WriteString("  }\n\n")
-		}
+		b.WriteString("  }\n\n")
 	}
 	b.WriteString("}\n\n")
 }
 
+// Access flag bits from the ABC/ArkTS file format. The abc package does not
+// export them; only the bits used for rendering modifiers are repeated here.
+const (
+	accessPrivate   = 0x0002
+	accessProtected = 0x0004
+	accessStatic    = 0x0008
+	accessFinal     = 0x0010 // field cannot be reassigned, i.e. readonly
+	accessAbstract  = 0x0400
+)
+
+// accessModifier renders explicit non-public accessibility. Public is the
+// ArkTS default and is therefore omitted.
+func accessModifier(flags uint32) string {
+	switch {
+	case flags&accessPrivate != 0:
+		return "private "
+	case flags&accessProtected != 0:
+		return "protected "
+	}
+	return ""
+}
+
+func methodModifiers(m *abc.Method) string {
+	var b strings.Builder
+	b.WriteString(accessModifier(m.AccessFlags))
+	if m.IsStatic() {
+		b.WriteString("static ")
+	}
+	if m.Code == nil && m.AccessFlags&accessAbstract != 0 {
+		b.WriteString("abstract ")
+	}
+	return b.String()
+}
+
+func fieldModifiers(flags uint32) string {
+	var b strings.Builder
+	b.WriteString(accessModifier(flags))
+	if flags&accessStatic != 0 {
+		b.WriteString("static ")
+	}
+	if flags&accessFinal != 0 {
+		b.WriteString("readonly ")
+	}
+	return b.String()
+}
+
 type fieldInfo struct {
-	name string
-	typ  string
+	name  string
+	typ   string
+	flags uint32
 }
 
 func inferFields(f *abc.File, c *abc.Class, cache *methodCache) []fieldInfo {
@@ -537,7 +744,7 @@ func inferFields(f *abc.File, c *abc.Class, cache *methodCache) []fieldInfo {
 	}
 	seen := map[string]bool{}
 	var out []fieldInfo
-	add := func(name, typ string) {
+	add := func(name, typ string, flags uint32) {
 		if seen[name] || name == "" || strings.HasPrefix(name, "$") || strings.HasPrefix(name, "__") || strings.Contains(name, "@") {
 			return
 		}
@@ -545,13 +752,15 @@ func inferFields(f *abc.File, c *abc.Class, cache *methodCache) []fieldInfo {
 			return
 		}
 		seen[name] = true
-		out = append(out, fieldInfo{name: name, typ: typ})
+		out = append(out, fieldInfo{name: name, typ: typ, flags: flags})
 	}
 	for _, fl := range c.Fields {
-		add(fl.Name, fl.TypeText)
+		add(fl.Name, fl.TypeText, fl.AccessFlags)
 	}
 	// Recover source fields from this.x assignments in constructors and other
-	// methods. Compiler-generated state fields use a leading __.
+	// methods. Compiler-generated state fields use a leading __. Fields that
+	// only appear in code have no access flags to render.
+	addInferred := func(name, typ string) { add(name, typ, 0) }
 	for _, m := range c.Methods {
 		if m.Code == nil {
 			continue
@@ -560,7 +769,7 @@ func inferFields(f *abc.File, c *abc.Class, cache *methodCache) []fieldInfo {
 		if e.err != nil || e.res == nil {
 			continue
 		}
-		collectThisFields(e.res.Stmts, add)
+		collectThisFields(e.res.Stmts, addInferred)
 	}
 	return out
 }
@@ -648,9 +857,34 @@ func renderMethodBody(b *strings.Builder, f *abc.File, m *abc.Method, cache *met
 	if r == nil {
 		return
 	}
-	if len(r.Decls) > 0 {
+	// ArkTS passes arguments in the argument registers a0..a(N-1), so bind
+	// every one of them to the variadic parameter list. Decls may already
+	// contain some aN names; those are skipped to avoid duplicate lets.
+	argNames := map[string]bool{}
+	if m.Code != nil {
+		n := int(m.Code.NumArgs)
+		if n > 0 {
+			b.WriteString("    let ")
+			for i := range n {
+				if i > 0 {
+					b.WriteString(", ")
+				}
+				name := fmt.Sprintf("a%d", i)
+				argNames[name] = true
+				fmt.Fprintf(b, "%s = args[%d]", name, i)
+			}
+			b.WriteString(";\n")
+		}
+	}
+	var locals []string
+	for _, d := range r.Decls {
+		if !argNames[d] {
+			locals = append(locals, d)
+		}
+	}
+	if len(locals) > 0 {
 		b.WriteString("    let ")
-		for i, d := range r.Decls {
+		for i, d := range locals {
 			if i > 0 {
 				b.WriteString(", ")
 			}
