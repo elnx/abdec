@@ -3,9 +3,28 @@ LDFLAGS := -s -w -X main.version=$(VERSION)
 BIN := abdec
 PKG := ./cmd/abdec
 
-.PHONY: all build test vet fmt dist clean linux darwin windows
+ISA_URL ?= https://raw.gitcode.com/openharmony/arkcompiler_runtime_core/raw/master/isa/isa.yaml
+ISA_YAML ?= tmp/isa.yaml
+ISA_TABLE ?= internal/isa/table_gen.go
+ISA_TMP ?= tmp/table_gen.go
+UPDATE ?= 1
+
+.PHONY: all update build test vet fmt dist clean linux darwin windows
 
 all: build
+
+update:
+	@mkdir -p tmp
+	curl -fsSL --retry 3 "$(ISA_URL)" -o "$(ISA_YAML)"
+	python3 tools/genisa.py "$(ISA_YAML)" > "$(ISA_TMP)"
+	gofmt -w "$(ISA_TMP)"
+	mv "$(ISA_TMP)" "$(ISA_TABLE)"
+	@echo "updated $(ISA_TABLE) from $(ISA_URL)"
+
+ifeq ($(UPDATE),1)
+build: update
+linux darwin windows: update
+endif
 
 build:
 	CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/$(BIN) $(PKG)

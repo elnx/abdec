@@ -11,10 +11,25 @@
 ## 构建
 
 ```bash
-make build          # 输出 bin/abdec
+make update         # 从 GitCode 拉取最新 isa.yaml 并重新生成 ISA 表
+make build          # 自动先执行 update，输出 bin/abdec
 make test           # 单元测试
-make dist           # 输出 dist/ 下 Linux/macOS/Windows 多平台二进制
+make dist           # 自动先执行 update，输出 dist/ 下多平台二进制
+
+# 离线构建（跳过 update）
+UPDATE=0 make build
+
+# 覆盖 ISA 来源 / 输出
+ISA_URL=/path/to/isa.yaml make update
 ```
+
+`make update` 默认从：
+
+```text
+https://raw.gitcode.com/openharmony/arkcompiler_runtime_core/raw/master/isa/isa.yaml
+```
+
+下载 `isa.yaml` 到 `tmp/isa.yaml`，用 `tools/genisa.py` 生成 `internal/isa/table_gen.go`。该步骤需要 `curl` 和 `python3`；生成的表已提交，程序运行和普通构建不依赖 Python。
 
 手工构建：
 
