@@ -1,4 +1,4 @@
-# abdec
+# abdec: Arkts Bytecode DECompiler
 
 `abdec` 是一个**纯 Go** 实现的鸿蒙 ArkTS 字节码（`.abc`）反编译工具。它可以读取单个 ABC 文件或 HAP/HSP 包，解析 ArkCompiler 方舟字节码、类/方法/字段/字面量等元数据，重建控制流和表达式，并按原工程的源码路径输出一个类似 ArkTS 工程的目录树。
 
