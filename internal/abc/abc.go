@@ -53,7 +53,13 @@ func (h Header) VersionString() string {
 
 // IsStatic reports whether this is a statically-typed libarkfile, whose format
 // differs from the dynamic ArkTS ABC format.
-func (h Header) IsStatic() bool { return h.Version[fileTypeOffset]&fileTypeStatic != 0 }
+func (h Header) IsStatic() bool {
+	if h.Version[fileTypeOffset]&fileTypeStatic != 0 {
+		return true
+	}
+	// Legacy static files used version 0.0.0.6.
+	return h.Version == [4]byte{0, 0, 0, 6}
+}
 
 // IndexHeader describes one index-section entry: the entity range it applies
 // to and the four 16-bit index arrays it owns.

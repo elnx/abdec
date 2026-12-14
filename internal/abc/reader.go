@@ -119,42 +119,5 @@ func (r *reader) cstring() string {
 	return s
 }
 
-func (r *reader) ulebAt(at uint32) uint32 {
-	old := r.off
-	r.off = at
-	v := r.uleb()
-	r.off = old
-	return v
-}
-
-// readBits reads a little-endian bit field from data at bitOffset with the
-// given width. It mirrors BytecodeInst::ReadHelper from libpandafile.
-func readBits(data []byte, bitOffset, width uint8) uint64 {
-	if width == 0 {
-		return 0
-	}
-	var v uint64
-	for i := uint8(0); i < width; i++ {
-		bit := bitOffset + i
-		byteIdx := bit / 8
-		if int(byteIdx) >= len(data) {
-			return v
-		}
-		if data[byteIdx]>>(bit%8)&1 != 0 {
-			v |= 1 << i
-		}
-	}
-	return v
-}
-
-// signExtend sign-extends an unsigned value of the given bit width.
-func signExtend(v uint64, width uint8) int64 {
-	if width == 0 || width >= 64 {
-		return int64(v)
-	}
-	shift := 64 - uint(width)
-	return int64(v<<shift) >> shift
-}
-
 func float32FromBits(v uint64) float32 { return math.Float32frombits(uint32(v)) }
 func float64FromBits(v uint64) float64 { return math.Float64frombits(v) }
