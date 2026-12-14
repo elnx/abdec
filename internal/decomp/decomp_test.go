@@ -319,3 +319,169 @@ func TestSplitLoopCondition(t *testing.T) {
 		t.Fatal("non-break guard must not be removed")
 	}
 }
+
+func TestDoWhileRendersTrailingCondition(t *testing.T) {
+	got := StmtsToString([]Stmt{
+		&DoWhile{Cond: varExpr("keep"), Body: []Stmt{&ExprStmt{Value: varExpr("step")}}},
+	})
+	if want := "do {\n  step;\n} while (keep);\n"; got != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestNestedDoWhileRenders(t *testing.T) {
+	inner := &DoWhile{Cond: varExpr("inner"), Body: []Stmt{&ExprStmt{Value: varExpr("step")}}}
+	got := StmtsToString([]Stmt{&While{Cond: varExpr("outer"), Body: []Stmt{inner}}})
+	want := "while (outer) {\n  do {\n    step;\n  } while (inner);\n}\n"
+	if got != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestLoopStatementTrailingGuardBecomesDoWhile(t *testing.T) {
+	body := []Stmt{
+		&ExprStmt{Value: varExpr("step")},
+		&If{Cond: varExpr("done"), Then: []Stmt{&Break{}}},
+	}
+	got := StmtsToString([]Stmt{loopStatement(body)})
+	if want := "do {\n  step;\n} while (!done);\n"; got != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestLoopStatementPrefersLeadingGuard(t *testing.T) {
+	body := []Stmt{
+		&If{Cond: varExpr("first"), Then: []Stmt{&Break{}}},
+		&ExprStmt{Value: varExpr("step")},
+		&If{Cond: varExpr("done"), Then: []Stmt{&Break{}}},
+	}
+	got := StmtsToString([]Stmt{loopStatement(body)})
+	want := "while (!first) {\n  step;\n  if (done) {\n    break;\n  }\n}\n"
+	if got != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestLoopStatementSingleGuardUsesWhile(t *testing.T) {
+	// The only statement is both the leading and the trailing guard; the
+	// leading form is preferred.
+	body := []Stmt{&If{Cond: varExpr("done"), Then: []Stmt{&Break{}}}}
+	stmt := loopStatement(body)
+	w, ok := stmt.(*While)
+	if !ok {
+		t.Fatalf("got %T, want *While", stmt)
+	}
+	if w.Cond == nil {
+		t.Fatal("leading guard was not recovered")
+	}
+	if got, want := StmtsToString([]Stmt{stmt}), "while (!done) {\n}\n"; got != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestLoopStatementRequiresExactTrailingBreakGuard(t *testing.T) {
+	cases := []struct {
+		name  string
+		guard *If
+	}{
+		{"non-break then", &If{Cond: varExpr("done"), Then: []Stmt{&ExprStmt{Value: varExpr("other")}}}},
+		{"else branch", &If{Cond: varExpr("done"), Then: []Stmt{&Break{}}, Else: []Stmt{&ExprStmt{Value: varExpr("other")}}}},
+		{"extra then statement", &If{Cond: varExpr("done"), Then: []Stmt{&Break{}, &ExprStmt{Value: varExpr("other")}}}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			body := []Stmt{&ExprStmt{Value: varExpr("step")}, c.guard}
+			stmt := loopStatement(body)
+			if _, ok := stmt.(*DoWhile); ok {
+				t.Fatalf("non-break trailing if was converted:\n%s", StmtsToString([]Stmt{stmt}))
+			}
+			w, ok := stmt.(*While)
+			if !ok || w.Cond != nil {
+				t.Fatalf("loop shape changed:\n%s", StmtsToString([]Stmt{stmt}))
+			}
+		})
+	}
+}
+
+func TestLoopStatementTrailingGuardRejectsLoopLevelContinue(t *testing.T) {
+	conts := map[string]Stmt{
+		"plain": &Continue{},
+		"if":    &If{Cond: varExpr("c"), Then: []Stmt{&Continue{}}},
+		"else":  &If{Cond: varExpr("c"), Then: []Stmt{&ExprStmt{Value: varExpr("s")}}, Else: []Stmt{&Continue{}}},
+		"try":   &Try{Body: []Stmt{&Continue{}}},
+		"catch": &Try{Body: []Stmt{&ExprStmt{Value: varExpr("s")}}, Catches: []Catch{{Body: []Stmt{&Continue{}}}}},
+	}
+	for name, cont := range conts {
+		t.Run(name, func(t *testing.T) {
+			body := []Stmt{cont, &If{Cond: varExpr("done"), Then: []Stmt{&Break{}}}}
+			stmt := loopStatement(body)
+			if _, ok := stmt.(*DoWhile); ok {
+				t.Fatalf("continue bypassing the latch was converted:\n%s", StmtsToString([]Stmt{stmt}))
+			}
+		})
+	}
+}
+
+func TestLoopStatementTrailingGuardIgnoresNestedLoopContinue(t *testing.T) {
+	body := []Stmt{
+		&While{Cond: varExpr("x"), Body: []Stmt{
+			&If{Cond: varExpr("c"), Then: []Stmt{&Continue{}}},
+		}},
+		&DoWhile{Cond: varExpr("y"), Body: []Stmt{&Continue{}}},
+		&ExprStmt{Value: varExpr("step")},
+		&If{Cond: varExpr("done"), Then: []Stmt{&Break{}}},
+	}
+	stmt := loopStatement(body)
+	dw, ok := stmt.(*DoWhile)
+	if !ok {
+		t.Fatalf("nested-loop continues blocked the rewrite: %T", stmt)
+	}
+	if got, want := StmtsToString([]Stmt{dw}), "do {\n  while (x) {\n    if (c) {\n      continue;\n    }\n  }\n  do {\n    continue;\n  } while (y);\n  step;\n} while (!done);\n"; got != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestLoopStatementEmptyBodyStaysWhileTrue(t *testing.T) {
+	got := StmtsToString([]Stmt{loopStatement(nil)})
+	if want := "while (true) {\n}\n"; got != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestEmitLoopRecoversTrailingGuard(t *testing.T) {
+	// while (true) { body; if (done) break; } built from CFG blocks: the
+	// header falls through to the body, and the latch jumps back to the
+	// header so its fallthrough is the loop exit.
+	jnez := testInst(0x0051).Insn
+	blocks := []*block{
+		jumpBlock(0, 1),
+		{index: 1, start: 1, insts: []isa.Inst{{Offset: 1, Unknown: true, Opcode: 0xff}}},
+		{index: 2, start: 2, insts: []isa.Inst{{Offset: 2, Insn: jnez, Target: 0}}},
+	}
+	d := loopTestCtx(blocks)
+	body := newBitset(len(blocks))
+	body.set(0)
+	body.set(1)
+	body.set(2)
+	l := &loop{header: 0, latch: 2, end: 3, body: body}
+	d.cfg.loops[0] = l
+	d.env.acc = varExpr("done")
+	d.emitLoop(l)
+	got := StmtsToString(d.stmts)
+	if want := "do {\n  // unknown opcode 0xff\n} while (done);\n"; got != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestLoopStatementLeadingGuardKeepsContinue(t *testing.T) {
+	body := []Stmt{
+		&If{Cond: varExpr("done"), Then: []Stmt{&Break{}}},
+		&If{Cond: varExpr("skip"), Then: []Stmt{&Continue{}}},
+		&ExprStmt{Value: varExpr("step")},
+	}
+	got := StmtsToString([]Stmt{loopStatement(body)})
+	want := "while (!done) {\n  if (skip) {\n    continue;\n  }\n  step;\n}\n"
+	if got != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+	}
+}

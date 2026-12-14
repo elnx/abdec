@@ -144,3 +144,59 @@ func TestCleanupTraversesTryAndThrowUses(t *testing.T) {
 		t.Fatalf("throw operands were dropped:\n%s", got)
 	}
 }
+
+func TestCleanupTraversesDoWhile(t *testing.T) {
+	// A temp used in the do-while condition and body has two uses, so it must
+	// not be inlined or dropped.
+	stmts := []Stmt{
+		&Let{Name: "$t0", Decl: true, Value: &Call{Callee: varExpr("f")}},
+		&DoWhile{
+			Cond: &Bin{Op: "<", L: varExpr("i"), R: varExpr("$t0")},
+			Body: []Stmt{
+				&Let{Name: "v1", Decl: true, Value: varExpr("$t0")},
+			},
+		},
+	}
+	out := cleanup(stmts)
+	got := StmtsToString(out)
+	if strings.Contains(got, "let v1 = f();") || strings.Contains(got, "} while (i < f());") {
+		t.Fatalf("multi-use temp was inlined:\n%s", got)
+	}
+	if !strings.Contains(got, "let $t0 = f();") || !strings.Contains(got, "} while (i < $t0);") {
+		t.Fatalf("do-while operands were lost:\n%s", got)
+	}
+}
+
+func TestCleanupKeepsLocalsUsedByRawStatementsInDoWhile(t *testing.T) {
+	stmts := []Stmt{
+		&Let{Name: "v1", Decl: true, Value: &Const{Text: "1"}},
+		&DoWhile{Cond: varExpr("c"), Body: []Stmt{&RawStmt{Text: "throw v1;"}}},
+	}
+	out := cleanup(stmts)
+	if len(out) != 2 {
+		t.Fatalf("local referenced by a raw statement in a do-while was dropped: %s", StmtsToString(out))
+	}
+}
+
+func TestDoWhileUseCounting(t *testing.T) {
+	s := &DoWhile{Cond: varExpr("x"), Body: []Stmt{&ExprStmt{Value: varExpr("y")}}}
+	uses := map[string]int{}
+	collectUses(s, uses)
+	if uses["x"] != 1 || uses["y"] != 1 {
+		t.Fatalf("uses = %v, want x=1 y=1", uses)
+	}
+	if got := countUses(s, "x"); got != 1 {
+		t.Fatalf("countUses(x) = %d, want 1", got)
+	}
+}
+
+func TestSubstStmtDescendsIntoDoWhile(t *testing.T) {
+	s := &DoWhile{Cond: varExpr("$t0"), Body: []Stmt{&Return{Value: varExpr("$t0")}}}
+	out, ok := substStmt(s, "$t0", intExpr(1)).(*DoWhile)
+	if !ok {
+		t.Fatalf("substStmt changed the statement type")
+	}
+	if got, want := StmtsToString([]Stmt{out}), "do {\n  return 1;\n} while (1);\n"; got != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+	}
+}

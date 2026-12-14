@@ -593,6 +593,74 @@ func splitLoopCondition(body []Stmt) (Expr, []Stmt) {
 	return negate(guard.Cond), body[1:]
 }
 
+// hasLoopContinue reports whether stmts contain a continue for the loop that
+// owns them. Continuations bound to a nested loop are not part of the owning
+// loop's level, so nested loop bodies are not descended into.
+func hasLoopContinue(stmts []Stmt) bool {
+	for _, s := range stmts {
+		switch x := s.(type) {
+		case *Continue:
+			return true
+		case *If:
+			if hasLoopContinue(x.Then) || hasLoopContinue(x.Else) {
+				return true
+			}
+		case *Try:
+			if hasLoopContinue(x.Body) {
+				return true
+			}
+			for _, c := range x.Catches {
+				if hasLoopContinue(c.Body) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// splitTrailingLoopCondition turns the while(true) shape
+//
+//	body
+//	if (exitCond) break;
+//
+// into do { body } while (!exitCond). The guard must be the last statement and
+// must be the only loop-level exit test: a continue would skip the guard under
+// while (true) but evaluate it under do-while, so any loop-level continue keeps
+// the original form.
+func splitTrailingLoopCondition(body []Stmt) (Expr, []Stmt) {
+	if len(body) == 0 {
+		return nil, body
+	}
+	guard, ok := body[len(body)-1].(*If)
+	if !ok || len(guard.Else) != 0 || len(guard.Then) != 1 {
+		return nil, body
+	}
+	if _, ok := guard.Then[0].(*Break); !ok {
+		return nil, body
+	}
+	if hasLoopContinue(body[:len(body)-1]) {
+		return nil, body
+	}
+	return negate(guard.Cond), body[:len(body)-1]
+}
+
+// loopStatement rebuilds the loop header from the statements emitted for a
+// loop body. A leading break guard becomes a while condition; otherwise a
+// trailing break guard becomes a do-while condition. Unrecognized shapes stay
+// while (true) so the emitted code keeps the original behavior. A for header is
+// never recovered: hoisting an update into the header would change whether a
+// continue evaluates it.
+func loopStatement(body []Stmt) Stmt {
+	if cond, rest := splitLoopCondition(body); cond != nil {
+		return &While{Cond: cond, Body: rest}
+	}
+	if cond, rest := splitTrailingLoopCondition(body); cond != nil {
+		return &DoWhile{Cond: cond, Body: rest}
+	}
+	return &While{Body: body}
+}
+
 func (d *dctx) emitLoop(l *loop) {
 	regs := d.cfg.writtenRegs(l.header, l.end)
 	d.materialize(regs)
@@ -608,8 +676,7 @@ func (d *dctx) emitLoop(l *loop) {
 			body = body[:n-1]
 		}
 	}
-	cond, body := splitLoopCondition(body)
-	d.emit(&While{Cond: cond, Body: body})
+	d.emit(loopStatement(body))
 	// After a while(true), the environment is whatever the body left in
 	// materialized variables.
 	for _, r := range scope(regs) {

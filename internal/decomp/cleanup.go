@@ -13,6 +13,13 @@ func cleanup(stmts []Stmt) []Stmt {
 			s.Else = cleanup(s.Else)
 		case *While:
 			s.Body = cleanup(s.Body)
+		case *DoWhile:
+			s.Body = cleanup(s.Body)
+		case *Try:
+			s.Body = cleanup(s.Body)
+			for i := range s.Catches {
+				s.Catches[i].Body = cleanup(s.Catches[i].Body)
+			}
 		}
 	}
 	// Raw statements are emitted verbatim, so their operands cannot be
@@ -121,6 +128,13 @@ func rawText(stmts []Stmt) string {
 				walk(x.Else)
 			case *While:
 				walk(x.Body)
+			case *DoWhile:
+				walk(x.Body)
+			case *Try:
+				walk(x.Body)
+				for _, c := range x.Catches {
+					walk(c.Body)
+				}
 			}
 		}
 	}
@@ -217,6 +231,22 @@ func collectUses(s Stmt, out map[string]int) {
 		for _, st := range x.Body {
 			collectUses(st, out)
 		}
+	case *DoWhile:
+		addUses(x.Cond, out)
+		for _, st := range x.Body {
+			collectUses(st, out)
+		}
+	case *Throw:
+		addUses(x.Value, out)
+	case *Try:
+		for _, st := range x.Body {
+			collectUses(st, out)
+		}
+		for _, c := range x.Catches {
+			for _, st := range c.Body {
+				collectUses(st, out)
+			}
+		}
 	}
 }
 
@@ -284,6 +314,25 @@ func countUses(s Stmt, name string) int {
 		n := countUsesInExpr(x.Cond, name)
 		for _, st := range x.Body {
 			n += countUses(st, name)
+		}
+		return n
+	case *DoWhile:
+		n := countUsesInExpr(x.Cond, name)
+		for _, st := range x.Body {
+			n += countUses(st, name)
+		}
+		return n
+	case *Throw:
+		return countUsesInExpr(x.Value, name)
+	case *Try:
+		n := 0
+		for _, st := range x.Body {
+			n += countUses(st, name)
+		}
+		for _, c := range x.Catches {
+			for _, st := range c.Body {
+				n += countUses(st, name)
+			}
 		}
 		return n
 	}
@@ -363,6 +412,22 @@ func substStmt(s Stmt, name string, repl Expr) Stmt {
 		x.Cond = substExpr(x.Cond, name, repl)
 		for i := range x.Body {
 			x.Body[i] = substStmt(x.Body[i], name, repl)
+		}
+	case *DoWhile:
+		x.Cond = substExpr(x.Cond, name, repl)
+		for i := range x.Body {
+			x.Body[i] = substStmt(x.Body[i], name, repl)
+		}
+	case *Throw:
+		x.Value = substExpr(x.Value, name, repl)
+	case *Try:
+		for i := range x.Body {
+			x.Body[i] = substStmt(x.Body[i], name, repl)
+		}
+		for i := range x.Catches {
+			for j := range x.Catches[i].Body {
+				x.Catches[i].Body[j] = substStmt(x.Catches[i].Body[j], name, repl)
+			}
 		}
 	}
 	return s

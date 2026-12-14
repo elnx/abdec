@@ -435,6 +435,27 @@ func (s *While) writeStmt(b *strings.Builder, indent int) {
 	b.WriteString("}\n")
 }
 
+// DoWhile is do { body } while (cond); a nil condition renders as
+// while (true).
+type DoWhile struct {
+	Cond Expr
+	Body []Stmt
+}
+
+func (s *DoWhile) writeStmt(b *strings.Builder, indent int) {
+	writeIndent(b, indent)
+	b.WriteString("do {\n")
+	b.WriteString(stmtsString(s.Body, indent+1))
+	writeIndent(b, indent)
+	b.WriteString("} while (")
+	if s.Cond == nil {
+		b.WriteString("true")
+	} else {
+		writeChild(b, s.Cond, 0)
+	}
+	b.WriteString(");\n")
+}
+
 // Break and Continue.
 type Break struct{}
 
