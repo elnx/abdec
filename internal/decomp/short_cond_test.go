@@ -1,0 +1,239 @@
+package decomp
+
+import (
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/elnx/abdec/internal/abc"
+	"github.com/elnx/abdec/internal/isa"
+)
+
+// decompileShortCircuitMethod decompiles one method from the short-circuit
+// fixture.
+func decompileShortCircuitMethod(t *testing.T, name string) string {
+	t.Helper()
+	data, err := os.ReadFile("../../testdata/short_circuit.abc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := abc.Open(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range f.Classes {
+		for _, m := range c.Methods {
+			if m.Name != name {
+				continue
+			}
+			res, err := Method(f, m)
+			if err != nil {
+				t.Fatalf("decompile %s: %v", name, err)
+			}
+			return StmtsToString(res.Stmts)
+		}
+	}
+	t.Fatalf("method %s not found", name)
+	return ""
+}
+
+func TestShortCondAndIf(t *testing.T) {
+	got := decompileShortCircuitMethod(t, "#*#andIf")
+	want := "if (a3 && a4) {\n  return 1;\n} else {\n  return 0;\n}\n"
+	if got != want {
+		t.Fatalf("unexpected condition output:\n%s\nwant:\n%s", got, want)
+	}
+	if strings.Contains(got, "unstructured conditional jump") {
+		t.Fatalf("condition was not recovered:\n%s", got)
+	}
+}
+
+func TestShortCondOrIf(t *testing.T) {
+	got := decompileShortCircuitMethod(t, "#*#orIf")
+	want := "if (a3 || a4) {\n  return 1;\n} else {\n  return 0;\n}\n"
+	if got != want {
+		t.Fatalf("unexpected condition output:\n%s\nwant:\n%s", got, want)
+	}
+	if strings.Contains(got, "unstructured conditional jump") {
+		t.Fatalf("condition was not recovered:\n%s", got)
+	}
+}
+
+func TestShortCondSingleConditionStaysNormal(t *testing.T) {
+	// if (v3) return 1; return 0;
+	insts := [][]isa.Inst{
+		{shortCondLda(3), shortCondTruth("callruntime.isfalse"), shortCondJump("jnez", 2)},
+		{shortCondLdai(1), shortCondReturn()},
+		{shortCondLdai(0), shortCondReturn()},
+	}
+	d := shortCondTestContext(t, insts, [][]int{{2, 1}, {}, {}})
+	d.emitRange(0, len(insts), nil)
+
+	got := StmtsToString(d.stmts)
+	if want := "if (v3) {\n  return 1;\n}\nreturn 0;\n"; got != want {
+		t.Fatalf("single condition changed:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestShortCondThreeTestChainStaysNormal(t *testing.T) {
+	// A third test after the pair must not be folded into the condition.
+	blocks := [][]isa.Inst{
+		{shortCondLda(0), shortCondTruth("callruntime.isfalse"), shortCondJump("jnez", 4)},
+		{shortCondLda(1), shortCondTruth("callruntime.isfalse"), shortCondJump("jnez", 4)},
+		{shortCondLda(2), shortCondTruth("callruntime.isfalse"), shortCondJump("jnez", 4)},
+		{shortCondLdai(1), shortCondReturn()},
+		{shortCondLdai(0), shortCondReturn()},
+	}
+	d := shortCondTestContext(t, blocks, [][]int{{4, 1}, {4, 2}, {4, 3}, {}, {}})
+	d.emitRange(0, len(blocks), nil)
+
+	got := StmtsToString(d.stmts)
+	if strings.Contains(got, "&&") || strings.Contains(got, "||") {
+		t.Fatalf("three-test chain was folded into a condition:\n%s", got)
+	}
+	if !strings.Contains(got, "return 1;") || !strings.Contains(got, "return 0;") {
+		t.Fatalf("return values were lost:\n%s", got)
+	}
+}
+
+func TestShortCondJoinIfElse(t *testing.T) {
+	// if (v0 && v1) { v3 = 1; } else { v3 = 2; } return v3;
+	insts := [][]isa.Inst{
+		{shortCondLda(0), shortCondTruth("callruntime.isfalse"), shortCondJump("jnez", 3)},
+		{shortCondLda(1), shortCondTruth("callruntime.isfalse"), shortCondJump("jnez", 3)},
+		{shortCondLdai(1), shortCondSta(3), shortCondJmp(4)},
+		{shortCondLdai(2), shortCondSta(3), shortCondJmp(4)},
+		{shortCondLda(3), shortCondReturn()},
+	}
+	d := shortCondTestContext(t, insts, [][]int{{3, 1}, {3, 2}, {4}, {4}, {}})
+	d.emitRange(0, len(insts), nil)
+
+	got := StmtsToString(d.stmts)
+	want := "let v3;\nlet $acc0 = undefined;\n" +
+		"if (v0 && v1) {\n  v3 = 1;\n  $acc0 = 1;\n} else {\n  v3 = 2;\n  $acc0 = 2;\n}\n" +
+		"return v3;\n"
+	if got != want {
+		t.Fatalf("joined condition output:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestShortCondEarlyExit(t *testing.T) {
+	cases := []struct {
+		name  string
+		insts [][]isa.Inst
+		succ  [][]int
+		want  string
+	}{
+		{
+			name: "true side returns",
+			insts: [][]isa.Inst{
+				{shortCondLda(0), shortCondTruth("callruntime.isfalse"), shortCondJump("jnez", 3)},
+				{shortCondLda(1), shortCondTruth("callruntime.isfalse"), shortCondJump("jnez", 3)},
+				{shortCondLdai(1), shortCondReturn()},
+				{shortCondLdai(0), shortCondSta(2), shortCondJmp(4)},
+				{shortCondLda(2), shortCondReturn()},
+			},
+			succ: [][]int{{3, 1}, {3, 2}, {}, {4}, {}},
+			want: "if (v0 && v1) {\n  return 1;\n}\nreturn 0;\n",
+		},
+		{
+			name: "false side returns",
+			insts: [][]isa.Inst{
+				{shortCondLda(0), shortCondTruth("callruntime.isfalse"), shortCondJump("jnez", 4)},
+				{shortCondLda(1), shortCondTruth("callruntime.isfalse"), shortCondJump("jnez", 4)},
+				{shortCondLdai(0), shortCondSta(2), shortCondJmp(3)},
+				{shortCondLda(2), shortCondReturn()},
+				{shortCondLdai(0), shortCondReturn()},
+			},
+			succ: [][]int{{4, 1}, {4, 2}, {3}, {}, {}},
+			want: "if (!(v0 && v1)) {\n  return 0;\n}\nreturn 0;\n",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := shortCondTestContext(t, tc.insts, tc.succ)
+			d.emitRange(0, len(tc.insts), nil)
+			if got := StmtsToString(d.stmts); got != tc.want {
+				t.Fatalf("early-exit output:\n%s\nwant:\n%s", got, tc.want)
+			}
+		})
+	}
+}
+
+// shortCondTestContext builds a synthetic CFG whose targets are block indexes.
+func shortCondTestContext(t *testing.T, insts [][]isa.Inst, succ [][]int) *dctx {
+	t.Helper()
+	blocks := make([]*block, len(insts))
+	for i := range insts {
+		blocks[i] = shortCondBlock(i, insts[i]...)
+	}
+	c := &cfg{
+		blocks:    blocks,
+		byOffset:  map[int]int{},
+		reachable: make([]bool, len(blocks)),
+		loops:     map[int]*loop{},
+	}
+	for i, b := range blocks {
+		b.index = i
+		b.start = i
+		if i < len(succ) {
+			b.succ = succ[i]
+		}
+		c.byOffset[b.start] = i
+		c.reachable[i] = true
+	}
+	for i := range blocks {
+		for _, s := range blocks[i].succ {
+			blocks[s].pred = append(blocks[s].pred, i)
+		}
+	}
+	c.computePostDominators()
+	d := newTestDctx()
+	d.cfg = c
+	return d
+}
+
+func shortCondBlock(index int, insts ...isa.Inst) *block {
+	return &block{index: index, start: index, insts: insts}
+}
+
+func shortCondLda(r uint32) isa.Inst {
+	return isa.Inst{Insn: shortCondTable["lda"], Values: []isa.Value{{Kind: isa.Reg, Reg: r}}}
+}
+
+func shortCondSta(r uint32) isa.Inst {
+	return isa.Inst{Insn: shortCondTable["sta"], Values: []isa.Value{{Kind: isa.Reg, Reg: r}}}
+}
+
+func shortCondTruth(mnemonic string) isa.Inst {
+	return isa.Inst{Insn: shortCondTable[mnemonic]}
+}
+
+func shortCondJump(mnemonic string, target int) isa.Inst {
+	return isa.Inst{Insn: shortCondTable[mnemonic], Target: target}
+}
+
+func shortCondJmp(target int) isa.Inst {
+	return isa.Inst{Insn: shortCondTable["jmp"], Target: target}
+}
+
+func shortCondLdai(v int64) isa.Inst {
+	return isa.Inst{Insn: shortCondTable["ldai"], Values: []isa.Value{{Kind: isa.Imm, Type: "i32", I: v}}}
+}
+
+func shortCondReturn() isa.Inst {
+	return isa.Inst{Insn: shortCondTable["return"]}
+}
+
+var shortCondTable = func() map[string]*isa.Insn {
+	out := map[string]*isa.Insn{}
+	for _, in := range isa.Table {
+		if in == nil {
+			continue
+		}
+		if _, ok := out[in.Mnemonic]; !ok {
+			out[in.Mnemonic] = in
+		}
+	}
+	return out
+}()
