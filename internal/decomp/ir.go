@@ -450,6 +450,65 @@ func (*Continue) writeStmt(b *strings.Builder, indent int) {
 	b.WriteString("continue;\n")
 }
 
+// Throw is a throw statement.
+type Throw struct{ Value Expr }
+
+func (t *Throw) writeStmt(b *strings.Builder, indent int) {
+	writeIndent(b, indent)
+	b.WriteString("throw ")
+	writeChild(b, t.Value, 0)
+	b.WriteString(";\n")
+}
+
+// Catch is one catch clause of a Try statement. Type is the source-level
+// exception type ("any" for a catch-all), Param is the bound variable.
+type Catch struct {
+	Type  string
+	Param string
+	Body  []Stmt
+}
+
+// Try is try/catch exception handling. Handlers are kept in source order.
+type Try struct {
+	Body    []Stmt
+	Catches []Catch
+}
+
+func (t *Try) writeStmt(b *strings.Builder, indent int) {
+	writeIndent(b, indent)
+	b.WriteString("try {\n")
+	b.WriteString(stmtsString(t.Body, indent+1))
+	if len(t.Catches) == 0 {
+		// A try statement always needs at least one catch clause.
+		writeIndent(b, indent)
+		b.WriteString("} catch ($exception: any) {\n")
+		writeIndent(b, indent+1)
+		b.WriteString("throw $exception;\n")
+		writeIndent(b, indent)
+		b.WriteString("}\n")
+		return
+	}
+	for _, c := range t.Catches {
+		param := c.Param
+		if param == "" {
+			param = "$exception"
+		}
+		typ := c.Type
+		if typ == "" {
+			typ = "any"
+		}
+		writeIndent(b, indent)
+		b.WriteString("} catch (")
+		b.WriteString(param)
+		b.WriteString(": ")
+		b.WriteString(typ)
+		b.WriteString(") {\n")
+		b.WriteString(stmtsString(c.Body, indent+1))
+	}
+	writeIndent(b, indent)
+	b.WriteString("}\n")
+}
+
 // Comment is a // comment line.
 type Comment struct{ Text string }
 

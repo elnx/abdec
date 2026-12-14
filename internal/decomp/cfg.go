@@ -4,6 +4,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/elnx/abdec/internal/abc"
 	"github.com/elnx/abdec/internal/isa"
 )
 
@@ -56,6 +57,29 @@ type loop struct {
 	body   bitset
 }
 
+// handlerSpan records one handler's estimated end offset. It is computed
+// while leaders are collected and consumed after blocks are built.
+type handlerSpan struct {
+	try, catch int
+	end        int
+}
+
+// tryCatch is one exception-table handler in block terms.
+type tryCatch struct {
+	typeID   uint32
+	typeName string
+	start    int // handler entry block
+	end      int // first block after the handler code
+}
+
+// tryRegion is one protected range and its handlers. Handler entry blocks are
+// reachable roots, but they are not normal fallthrough successors.
+type tryRegion struct {
+	blockStart int
+	blockEnd   int // first block after the protected range
+	catches    []tryCatch
+}
+
 type cfg struct {
 	blocks     []*block
 	byOffset   map[int]int
@@ -64,30 +88,51 @@ type cfg struct {
 	pdom       []bitset
 	ipdom      []int
 	loops      map[int]*loop // header -> innermost loop
+	tries      []tryRegion
+	tryAt      map[int]int // protected-start block -> tries index
+	handlers   []tryCatch  // all handlers in source order
+	handlerAt  map[int]int // handler-start block -> handlers index
 	terminated int
 }
 
-func buildCFG(code []byte) *cfg {
+func buildCFG(f *abc.File, code []byte, table []abc.TryBlock) *cfg {
 	insts := isa.Decode(code)
 	if len(insts) == 0 {
 		return &cfg{byOffset: map[int]int{}}
 	}
+	instAt := make(map[int]int, len(insts))
+	for i := range insts {
+		instAt[insts[i].Offset] = i
+	}
 	leaders := map[int]bool{0: true}
+	addLeader := func(off int) {
+		if off >= 0 && off < len(code) {
+			leaders[off] = true
+		}
+	}
 	for _, in := range insts {
 		if in.Insn != nil && in.Insn.Jump {
-			if in.Target >= 0 && in.Target < len(code) {
-				leaders[in.Target] = true
-			}
-			next := in.Offset + int(in.Insn.Size)
-			if next < len(code) {
-				leaders[next] = true
-			}
+			addLeader(in.Target)
+			addLeader(in.Offset + int(in.Insn.Size))
 		}
 		if isTerminator(in) {
-			next := in.Offset + int(in.Insn.Size)
-			if next < len(code) {
-				leaders[next] = true
-			}
+			addLeader(in.Offset + int(in.Insn.Size))
+		}
+	}
+	// Exception-table boundaries are leaders even though no branch targets
+	// them. This splits protected code, handler code, and normal continuation
+	// into distinct blocks.
+	var spans []handlerSpan
+	for ti := range table {
+		tb := &table[ti]
+		addLeader(int(tb.StartPC))
+		addLeader(int(tb.StartPC + tb.Length))
+		for ci := range tb.Catches {
+			cb := &tb.Catches[ci]
+			addLeader(int(cb.HandlerPC))
+			end := catchEnd(insts, instAt, cb, tb)
+			addLeader(end)
+			spans = append(spans, handlerSpan{try: ti, catch: ci, end: end})
 		}
 	}
 	offs := make([]int, 0, len(leaders))
@@ -96,10 +141,6 @@ func buildCFG(code []byte) *cfg {
 	}
 	sort.Ints(offs)
 	c := &cfg{byOffset: map[int]int{}}
-	instAt := make(map[int]int, len(insts))
-	for i := range insts {
-		instAt[insts[i].Offset] = i
-	}
 	for i, off := range offs {
 		startIdx, ok := instAt[off]
 		if !ok {
@@ -146,24 +187,120 @@ func buildCFG(code []byte) *cfg {
 			c.blocks[s].pred = append(c.blocks[s].pred, b.index)
 		}
 	}
+	c.buildTryRegions(f, table, spans)
 	c.reachable = make([]bool, n)
-	if n > 0 {
-		var dfs func(int)
-		dfs = func(i int) {
-			if c.reachable[i] {
-				return
-			}
-			c.reachable[i] = true
-			for _, s := range c.blocks[i].succ {
-				dfs(s)
-			}
+	var dfs func(int)
+	dfs = func(i int) {
+		if i < 0 || i >= n || c.reachable[i] {
+			return
 		}
+		c.reachable[i] = true
+		for _, s := range c.blocks[i].succ {
+			dfs(s)
+		}
+	}
+	if n > 0 {
 		dfs(0)
+	}
+	// Handler entry blocks are roots: control reaches them through the
+	// exception table, not through a normal successor edge.
+	for _, tr := range c.tries {
+		for _, h := range tr.catches {
+			dfs(h.start)
+		}
 	}
 	c.computeDominators()
 	c.computePostDominators()
 	c.computeLoops()
 	return c
+}
+
+// catchEnd estimates where a handler's code ends. ArkTS writers store the
+// handler size when known; otherwise the handler runs to its terminating
+// throw/return, or to the next handler.
+func catchEnd(insts []isa.Inst, instAt map[int]int, cb *abc.CatchBlock, tb *abc.TryBlock) int {
+	start := int(cb.HandlerPC)
+	if cb.CodeSize > 0 {
+		return start + int(cb.CodeSize)
+	}
+	if idx, ok := instAt[start]; ok {
+		for j := idx; j < len(insts); j++ {
+			in := insts[j]
+			if isTerminator(in) && in.Insn != nil {
+				return in.Offset + int(in.Insn.Size)
+			}
+		}
+	}
+	best := -1
+	for _, other := range tb.Catches {
+		o := int(other.HandlerPC)
+		if o > start && (best < 0 || o < best) {
+			best = o
+		}
+	}
+	if best >= 0 {
+		return best
+	}
+	if end := int(tb.StartPC + tb.Length); end > start {
+		return end
+	}
+	last := insts[len(insts)-1]
+	if last.Insn != nil {
+		return last.Offset + int(last.Insn.Size)
+	}
+	return last.Offset + 1
+}
+
+func (c *cfg) buildTryRegions(f *abc.File, table []abc.TryBlock, spans []handlerSpan) {
+	c.tryAt = map[int]int{}
+	c.handlerAt = map[int]int{}
+	for ti := range table {
+		tb := &table[ti]
+		start := c.blockAtOffset(int(tb.StartPC))
+		end := c.blockAtOrAfter(int(tb.StartPC + tb.Length))
+		reg := tryRegion{blockStart: start, blockEnd: end}
+		c.tries = append(c.tries, reg)
+		if start >= 0 && end > start {
+			c.tryAt[start] = ti
+		}
+	}
+	for _, sp := range spans {
+		tb := &table[sp.try]
+		cb := &tb.Catches[sp.catch]
+		hstart := c.blockAtOffset(int(cb.HandlerPC))
+		hend := c.blockAtOrAfter(sp.end)
+		if hstart >= 0 && hend <= hstart {
+			// Keep at least the handler entry block even for a degenerate
+			// code size; dropping the handler entirely is never acceptable.
+			hend = hstart + 1
+		}
+		h := tryCatch{
+			typeID:   cb.TypeID,
+			typeName: catchTypeName(f, cb.TypeID),
+			start:    hstart,
+			end:      hend,
+		}
+		c.tries[sp.try].catches = append(c.tries[sp.try].catches, h)
+		if hstart >= 0 {
+			c.handlerAt[hstart] = len(c.handlers)
+			c.handlers = append(c.handlers, h)
+		}
+	}
+}
+
+func catchTypeName(f *abc.File, id uint32) string {
+	if id == 0 || f == nil {
+		return "any"
+	}
+	if c := f.ClassAt(id); c != nil {
+		if c.Name != "" {
+			return c.Name
+		}
+		if c.Descriptor != "" {
+			return abc.ArkTSClassName(c.Descriptor)
+		}
+	}
+	return "any"
 }
 
 func isTerminator(in isa.Inst) bool {
@@ -358,6 +495,17 @@ func (c *cfg) blockAtOffset(off int) int {
 		return i
 	}
 	return -1
+}
+
+// blockAtOrAfter returns the first block starting at or after off, or the
+// block count when off is past the end.
+func (c *cfg) blockAtOrAfter(off int) int {
+	for i, b := range c.blocks {
+		if b.start >= off {
+			return i
+		}
+	}
+	return len(c.blocks)
 }
 
 // writtenRegs returns registers assigned in blocks [lo,hi).

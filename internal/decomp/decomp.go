@@ -48,6 +48,8 @@ type dctx struct {
 	tempN       int
 	loop        *loop
 	emitted     map[int]bool
+	tryEmitted  []bool
+	handled     map[int]bool
 	depth       int
 	notes       []string
 	moduleName  map[uint8]string
@@ -69,12 +71,14 @@ func Method(f *abc.File, m *abc.Method) (res *Result, err error) {
 	d := &dctx{
 		f:           f,
 		m:           m,
-		cfg:         buildCFG(m.Code.Bytes),
+		cfg:         buildCFG(f, m.Code.Bytes, m.Code.TryBlocks),
 		env:         &env{reg: map[uint32]Expr{}, lex: [][]Expr{{}}},
 		decls:       map[string]bool{},
 		need:        map[string]bool{},
 		used:        map[uint32]bool{},
 		emitted:     map[int]bool{},
+		tryEmitted:  make([]bool, len(m.Code.TryBlocks)),
+		handled:     map[int]bool{},
 		moduleName:  collectModuleNames(f, m),
 		localNames:  collectLocalModuleNames(f, m),
 		exportNames: collectExportNames(f, m),
@@ -316,6 +320,20 @@ func (d *dctx) emitRange(lo, hi int, lp *loop) {
 		if i < 0 || i >= len(d.cfg.blocks) {
 			break
 		}
+		if ti, ok := d.cfg.tryAt[i]; ok && !d.tryEmitted[ti] {
+			next := d.emitTry(i, ti, hi, lp)
+			if next > i {
+				i = next
+			} else {
+				i++
+			}
+			continue
+		}
+		if hidx, ok := d.cfg.handlerAt[i]; ok && !d.handled[i] {
+			d.emitUnstructuredCatch(d.cfg.handlers[hidx])
+			i++
+			continue
+		}
 		if d.emitted[i] || !d.cfg.reachable[i] {
 			i++
 			continue
@@ -512,7 +530,7 @@ func endsTerminal(stmts []Stmt) bool {
 		return false
 	}
 	switch stmts[len(stmts)-1].(type) {
-	case *Return, *Break, *Continue, *RawStmt:
+	case *Return, *Throw, *Break, *Continue, *RawStmt:
 		return true
 	}
 	return false
@@ -1065,11 +1083,13 @@ func (d *dctx) generic(in *isa.Inst, kind string) {
 		d.notes = append(d.notes, m)
 		return
 	case "throw":
-		d.emit(&RawStmt{Text: "throw " + exprString(d.acc()) + ";"})
+		d.emit(&Throw{Value: d.acc()})
 		d.setAcc(undefinedExpr())
 		return
 	case "rethrow":
-		d.emit(&RawStmt{Text: "throw $exception;"})
+		d.need["$exception"] = true
+		d.emit(&Throw{Value: varExpr("$exception")})
+		d.setAcc(undefinedExpr())
 		return
 	case "return":
 		d.emit(&Return{Value: d.acc()})

@@ -51,6 +51,10 @@ function $moduleMain(...args: any[]): any {
     let $module: any;
     $module[1] = betaHelper;
     $module[2] = 7;
+    try {
+    } catch ($exception: any) {
+      throw $exception;
+    }
     $module[0] = BetaModel;
     return;
 }
