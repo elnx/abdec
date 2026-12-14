@@ -66,6 +66,8 @@ type dctx struct {
 	moduleName    map[uint8]string
 	localNames    map[uint8]string
 	exportNames   map[uint8]string
+	// Shared method-level analysis derived from the decoded CFG.
+	features methodFeatures
 	// Generator/async lowering state; see generator_ops.go.
 	generatorPending string
 	generatorAwaitN  int
@@ -118,10 +120,12 @@ func Method(f *abc.File, m *abc.Method) (res *Result, err error) {
 // newDctx prepares a decompilation context for one emission pass. Each pass
 // gets its own maps, so a second pass with pre-seeded labels starts clean.
 func newDctx(f *abc.File, m *abc.Method) *dctx {
+	c := buildCFG(f, m.Code.Bytes, m.Code.TryBlocks)
 	return &dctx{
 		f:             f,
 		m:             m,
-		cfg:           buildCFG(f, m.Code.Bytes, m.Code.TryBlocks),
+		cfg:           c,
+		features:      classifyCFG(c),
 		env:           &env{reg: map[uint32]Expr{}, lex: [][]Expr{{}}},
 		decls:         map[string]bool{},
 		need:          map[string]bool{},
