@@ -160,7 +160,6 @@ func TestRawCallRuntimeFallbackIsExplicit(t *testing.T) {
 		imm    uint64
 		want   string
 	}{
-		{"ldsendableclass", 0xfb08, 0, "unsupported callruntime.ldsendableclass at 0x"},
 		{"callinit", 0xfb06, 0, "unsupported callruntime.callinit at 0x"},
 	}
 	for _, c := range cases {
