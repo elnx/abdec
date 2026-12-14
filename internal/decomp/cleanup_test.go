@@ -124,3 +124,23 @@ func TestRawExprIsNotPure(t *testing.T) {
 		t.Fatalf("raw-valued temp was dropped: %s", StmtsToString(out))
 	}
 }
+
+func TestCleanupTraversesTryAndThrowUses(t *testing.T) {
+	stmts := []Stmt{
+		&Try{
+			Body: []Stmt{
+				&Let{Name: "v1", Value: intExpr(1), Decl: true},
+				&Throw{Value: varExpr("v1")},
+			},
+			Catches: []Catch{{Param: "$exception", Body: []Stmt{
+				&Let{Name: "v2", Value: intExpr(2), Decl: true},
+				&Throw{Value: varExpr("v2")},
+			}}},
+		},
+	}
+	out := cleanup(stmts)
+	got := StmtsToString(out)
+	if !strings.Contains(got, "throw v1;") || !strings.Contains(got, "throw v2;") {
+		t.Fatalf("throw operands were dropped:\n%s", got)
+	}
+}

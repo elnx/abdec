@@ -305,3 +305,17 @@ func TestLoopFallthroughAndTrailingContinue(t *testing.T) {
 		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
 	}
 }
+
+func TestSplitLoopCondition(t *testing.T) {
+	body := []Stmt{
+		&If{Cond: varExpr("done"), Then: []Stmt{&Break{}}},
+		&ExprStmt{Value: varExpr("step")},
+	}
+	cond, rest := splitLoopCondition(body)
+	if got, want := StmtsToString([]Stmt{&While{Cond: cond, Body: rest}}), "while (!done) {\n  step;\n}\n"; got != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+	}
+	if _, rest := splitLoopCondition([]Stmt{&If{Cond: varExpr("x"), Then: []Stmt{&Continue{}}}}); rest == nil {
+		t.Fatal("non-break guard must not be removed")
+	}
+}

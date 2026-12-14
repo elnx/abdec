@@ -572,6 +572,27 @@ func (d *dctx) materialize(regs map[uint32]bool) {
 	}
 }
 
+// splitLoopCondition turns the common while(true) shape
+//
+//	if (exitCond) break;
+//	body
+//
+// into while (!exitCond) { body }. Only a leading unconditional break guard is
+// rewritten; more complex loop shapes keep while (true).
+func splitLoopCondition(body []Stmt) (Expr, []Stmt) {
+	if len(body) == 0 {
+		return nil, body
+	}
+	guard, ok := body[0].(*If)
+	if !ok || len(guard.Else) != 0 || len(guard.Then) != 1 {
+		return nil, body
+	}
+	if _, ok := guard.Then[0].(*Break); !ok {
+		return nil, body
+	}
+	return negate(guard.Cond), body[1:]
+}
+
 func (d *dctx) emitLoop(l *loop) {
 	regs := d.cfg.writtenRegs(l.header, l.end)
 	d.materialize(regs)
@@ -587,7 +608,8 @@ func (d *dctx) emitLoop(l *loop) {
 			body = body[:n-1]
 		}
 	}
-	d.emit(&While{Cond: nil, Body: body})
+	cond, body := splitLoopCondition(body)
+	d.emit(&While{Cond: cond, Body: body})
 	// After a while(true), the environment is whatever the body left in
 	// materialized variables.
 	for _, r := range scope(regs) {
