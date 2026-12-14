@@ -1,6 +1,7 @@
 package decomp
 
 import (
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -407,10 +408,8 @@ func forOfUndefinedTest(cond Expr, iterName, keyName string, guardNames []string
 		if v.Name == keyName {
 			return true
 		}
-		for _, n := range guardNames {
-			if v.Name == n {
-				return true
-			}
+		if slices.Contains(guardNames, v.Name) {
+			return true
 		}
 	}
 	args, ok := forOfRawArgs(other, "getnextpropname")
@@ -474,8 +473,7 @@ func (d *dctx) forOfResolveIterSetup(sh *forOfIterShape) ([]int, bool) {
 // the same iterable is never removed.
 func (d *dctx) forOfFindIterSetup(iterable Expr) (int, string, bool) {
 	want := strings.TrimSpace(exprString(iterable))
-	for i := len(d.stmts) - 1; i >= 0; i-- {
-		s := d.stmts[i]
+	for i, s := range slices.Backward(d.stmts) {
 		if name, value, ok := forOfBindStmt(s); ok {
 			if value == nil {
 				continue
@@ -559,14 +557,14 @@ func (d *dctx) forOfResolveKeysSetup(sh *forOfIterShape) ([]int, bool) {
 // noise; any other shape fails recognition. Scanning stops at the first
 // statement that binds the same name: using an older binding would be wrong.
 func (d *dctx) forOfFindBinding(name string, match func(Expr) bool) (int, Expr, bool) {
-	for i := len(d.stmts) - 1; i >= 0; i-- {
-		if n, value, ok := forOfBindStmt(d.stmts[i]); ok && n == name {
+	for i, v := range slices.Backward(d.stmts) {
+		if n, value, ok := forOfBindStmt(v); ok && n == name {
 			if !match(value) {
 				return 0, nil, false
 			}
 			return i, value, true
 		}
-		t, ok := d.stmts[i].(*Try)
+		t, ok := v.(*Try)
 		if !ok {
 			continue
 		}
@@ -773,12 +771,7 @@ func forOfCleanBody(stmts []Stmt) []Stmt {
 // forOfHasProtocolCall reports whether recovered body statements still
 // mention iterator helpers or .next/.call protocol calls.
 func forOfHasProtocolCall(stmts []Stmt) bool {
-	for _, s := range stmts {
-		if forOfHasProtocolCallStmt(s) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(stmts, forOfHasProtocolCallStmt)
 }
 
 func forOfHasProtocolCallStmt(st Stmt) bool {

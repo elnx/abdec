@@ -1,6 +1,9 @@
 package decomp
 
-import "strings"
+import (
+	"slices"
+	"strings"
+)
 
 // recoverFor recognizes a classic numeric for loop from a recovered while.
 //
@@ -92,8 +95,8 @@ func forCompareOp(op string) bool {
 // only be simple register-temporary assignments; any other statement before an
 // update is found means the body has a shape this recovery does not model.
 func forFindUpdate(body []Stmt, condVars map[string]int) (int, string, bool) {
-	for i := len(body) - 1; i >= 0; i-- {
-		a, ok := body[i].(*Assign)
+	for i, b := range slices.Backward(body) {
+		a, ok := b.(*Assign)
 		if !ok {
 			return 0, "", false
 		}
@@ -192,12 +195,7 @@ func forHasUpdate(stmts []Stmt, name string) bool {
 // forStmtsHaveRaw reports whether any statement contains an unresolved raw
 // operand that structured use counting cannot inspect.
 func forStmtsHaveRaw(stmts []Stmt) bool {
-	for _, s := range stmts {
-		if forStmtHasRaw(s) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(stmts, forStmtHasRaw)
 }
 
 func forStmtHasRaw(s Stmt) bool {
@@ -261,19 +259,15 @@ func forExprHasRaw(e Expr) bool {
 		if forExprHasRaw(x.Callee) {
 			return true
 		}
-		for _, a := range x.Args {
-			if forExprHasRaw(a) {
-				return true
-			}
+		if slices.ContainsFunc(x.Args, forExprHasRaw) {
+			return true
 		}
 	case *New:
 		if forExprHasRaw(x.Callee) {
 			return true
 		}
-		for _, a := range x.Args {
-			if forExprHasRaw(a) {
-				return true
-			}
+		if slices.ContainsFunc(x.Args, forExprHasRaw) {
+			return true
 		}
 	case *Bin:
 		return forExprHasRaw(x.L) || forExprHasRaw(x.R)
@@ -288,10 +282,8 @@ func forExprHasRaw(e Expr) bool {
 			}
 		}
 	case *ArrayLit:
-		for _, el := range x.Elems {
-			if forExprHasRaw(el) {
-				return true
-			}
+		if slices.ContainsFunc(x.Elems, forExprHasRaw) {
+			return true
 		}
 	case *Await:
 		return forExprHasRaw(x.X)

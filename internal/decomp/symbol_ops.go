@@ -2,6 +2,7 @@ package decomp
 
 import (
 	"fmt"
+	"maps"
 	"strings"
 	"sync"
 
@@ -627,9 +628,7 @@ func captureChain(stack []*lexFrame) *lexCaptureChain {
 
 func cloneLexFrame(frame map[int]string) map[int]string {
 	out := make(map[int]string, len(frame))
-	for slot, name := range frame {
-		out[slot] = name
-	}
+	maps.Copy(out, frame)
 	return out
 }
 

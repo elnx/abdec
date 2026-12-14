@@ -196,11 +196,11 @@ func TestUnstructuredConditionalKeepsBothBranches(t *testing.T) {
 	if !strings.Contains(got, "unstructured conditional jump: if (") {
 		t.Fatalf("tested condition is not visible:\n%s", got)
 	}
-	at := strings.Index(got, "// backward conditional jump\n")
-	if at < 0 {
+	_, after, ok := strings.Cut(got, "// backward conditional jump\n")
+	if !ok {
 		t.Fatalf("missing diagnostic:\n%s", got)
 	}
-	rest := got[at+len("// backward conditional jump\n"):]
+	rest := after
 	if !strings.HasPrefix(rest, "if (") {
 		t.Fatalf("tested condition is not visible:\n%s", got)
 	}

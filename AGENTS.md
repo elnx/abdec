@@ -9,6 +9,8 @@
 - 文档和提交信息中避免写入不必要的产品专名。
 - ISA 表通过 `make update` 从上游 `isa.yaml` 生成并提交；`make build` / `make dist` 默认会先更新（`UPDATE=0` 可跳过）。
 - 构建、测试、发布使用 `make build`、`make test`、`make dist`；格式化/静态检查使用 `make fmt`、`make vet`。
+- 完成小功能后，release 版本号（git tag）可按补丁位递增到 x.y.z+1，例如 v0.1.0 → v0.1.1。
+- 每次提交前运行 `go fix ./...`，并把修复结果一并提交。
 - 中间产物放在 `tmp/`，不要提交；生成的 `internal/isa/table_gen.go` 需要提交。
 
 ## 项目结构

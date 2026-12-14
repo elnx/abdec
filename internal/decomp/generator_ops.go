@@ -2,6 +2,7 @@ package decomp
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/elnx/abdec/internal/isa"
@@ -389,19 +390,15 @@ func exprHasAwait(e Expr) bool {
 		if exprHasAwait(x.Callee) {
 			return true
 		}
-		for _, a := range x.Args {
-			if exprHasAwait(a) {
-				return true
-			}
+		if slices.ContainsFunc(x.Args, exprHasAwait) {
+			return true
 		}
 	case *New:
 		if exprHasAwait(x.Callee) {
 			return true
 		}
-		for _, a := range x.Args {
-			if exprHasAwait(a) {
-				return true
-			}
+		if slices.ContainsFunc(x.Args, exprHasAwait) {
+			return true
 		}
 	case *Bin:
 		return exprHasAwait(x.L) || exprHasAwait(x.R)
@@ -416,10 +413,8 @@ func exprHasAwait(e Expr) bool {
 			}
 		}
 	case *ArrayLit:
-		for _, el := range x.Elems {
-			if exprHasAwait(el) {
-				return true
-			}
+		if slices.ContainsFunc(x.Elems, exprHasAwait) {
+			return true
 		}
 	}
 	return false

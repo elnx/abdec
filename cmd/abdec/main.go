@@ -135,10 +135,7 @@ func decompileHAP(p string, w *project.Writer, rep *report, module string, jobs 
 		return err
 	}
 	rep.Module = a.ModuleName
-	workers := min(jobs, 16)
-	if workers < 1 {
-		workers = 1
-	}
+	workers := max(min(jobs, 16), 1)
 	if err := a.ExtractWithWorkers(w.Root, workers); err != nil {
 		return err
 	}

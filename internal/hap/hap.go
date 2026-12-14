@@ -83,10 +83,7 @@ func Open(p string) (*Archive, error) {
 	if len(items) == 0 {
 		return a, nil
 	}
-	workers := min(runtime.GOMAXPROCS(0), 16)
-	if workers < 1 {
-		workers = 1
-	}
+	workers := max(min(runtime.GOMAXPROCS(0), 16), 1)
 	jobs := make(chan int)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
