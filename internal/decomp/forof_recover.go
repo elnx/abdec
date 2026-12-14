@@ -1,5 +1,1107 @@
 package decomp
 
-// recoverForOf recognizes ArkTS iterator/property-enumeration loops.
-// The default keeps the existing loop shape.
-func (d *dctx) recoverForOf(st Stmt) Stmt { return st }
+import (
+	"sort"
+	"strconv"
+	"strings"
+)
+
+// recoverForOf recognizes ArkTS iterator and property-enumeration loops. ArkTS
+// lowers `for (const v of xs)` to an explicit iterator protocol and
+// `for (const k in o)` to a property-enumeration protocol. Both appear as
+// while (true) loops surrounded by compiler temporaries:
+//
+//	let $t0 = getiterator(xs, 0);
+//	let n = $t0.next;
+//	while (true) {
+//	  let $t1 = n.call($t0);
+//	  if (!!$t1.done) break;
+//	  // iterator-close try/catch noise
+//	  body, using $t1.value
+//	}
+//
+// The recognizer only rewrites shapes it fully understands: the iterator setup
+// must be a single binding immediately preceding the loop (possibly wrapped in
+// a try whose body is exactly that binding), the loop prefix must match the
+// iterator protocol exactly, and the iterator-close handlers may only contain
+// the compiler's own close/rethrow protocol. Anything else keeps the original
+// loop untouched. Real statements found inside the close handlers therefore
+// never get silently dropped.
+//
+// Limits: only a single direct getiterator/getpropiterator setup binding is
+// recognized; async iterators, destructuring, and multi-binding headers keep
+// the raw loop. The for-of element name is synthesized (`v`, `v1`, ...) because
+// the compiler drops the source name; for-in reuses the key temporary. The
+// synthesized name never collides with a visible local.
+func (d *dctx) recoverForOf(st Stmt) Stmt {
+	lp, ok := st.(*While)
+	if !ok || lp.Cond != nil {
+		return st
+	}
+	if out, ok := d.recoverForOfIterator(lp); ok {
+		return out
+	}
+	if out, ok := d.recoverForOfKeys(lp); ok {
+		return out
+	}
+	return st
+}
+
+// forOfIterShape is the recovered iterator setup for a for-of loop.
+type forOfIterShape struct {
+	iterable   Expr     // getiterator argument, filled from the loop or the setup
+	iterName   string   // iterator object temp ($t0)
+	nextName   string   // temp holding iter.next (n)
+	resultName string   // temp receiving the next() result ($t1)
+	guardNames []string // extra copies feeding the for-in termination test
+}
+
+// recoverForOfIterator matches the explicit iterator protocol used for for-of.
+func (d *dctx) recoverForOfIterator(lp *While) (Stmt, bool) {
+	shape, body, ok := forOfParseIterBody(lp.Body)
+	if !ok {
+		return nil, false
+	}
+	remove, ok := d.forOfResolveIterSetup(&shape)
+	if !ok {
+		return nil, false
+	}
+	elem := forOfFreshName(d, body, "v")
+	newBody := make([]Stmt, 0, len(body))
+	for _, s := range body {
+		newBody = append(newBody, forOfSubstValueStmt(s, shape.resultName, elem))
+	}
+	newBody = forOfPruneDeadStores(d, newBody)
+	// Every reference to the protocol temporaries must be gone before the
+	// setup statements are removed, otherwise the output would name undefined
+	// variables.
+	for _, name := range []string{shape.iterName, shape.nextName, shape.resultName} {
+		if name != "" && forOfMentionsStmts(newBody, name) {
+			return nil, false
+		}
+	}
+	if shape.iterable == nil || forOfMentionsExpr(shape.iterable, shape.iterName) {
+		return nil, false
+	}
+	d.forOfApplyRemoval(remove)
+	return &ForOf{Decl: elem, Iterable: shape.iterable, Body: newBody}, true
+}
+
+// recoverForOfKeys matches for-in loops, which enumerate property names.
+func (d *dctx) recoverForOfKeys(lp *While) (Stmt, bool) {
+	shape, keyName, body, ok := forOfParseKeysBody(lp.Body)
+	if !ok {
+		return nil, false
+	}
+	remove, ok := d.forOfResolveKeysSetup(&shape)
+	if !ok {
+		return nil, false
+	}
+	newBody := forOfPruneDeadStores(d, body)
+	if forOfMentionsStmts(newBody, shape.iterName) {
+		return nil, false
+	}
+	for _, name := range shape.guardNames {
+		if forOfMentionsStmts(newBody, name) {
+			return nil, false
+		}
+	}
+	if forOfMentionsStmts(newBody, "getnextpropname") {
+		return nil, false
+	}
+	if shape.iterable == nil || forOfMentionsExpr(shape.iterable, shape.iterName) {
+		return nil, false
+	}
+	d.forOfApplyRemoval(remove)
+	return &ForOf{Decl: keyName, Key: true, Iterable: shape.iterable, Body: newBody}, true
+}
+
+// forOfParseIterBody splits the loop body into the iterator prefix and the
+// source-level body. The prefix is consumed in order: optional internal
+// bindings, the next() result, and the done guard. Iterator-close noise after
+// the guard is dropped; a try that is not pure protocol noise is kept in the
+// body so real user statements survive.
+func forOfParseIterBody(body []Stmt) (forOfIterShape, []Stmt, bool) {
+	var sh forOfIterShape
+	i := 0
+	for i < len(body) {
+		s := body[i]
+		switch x := s.(type) {
+		case *Comment:
+			if forOfNoiseComment(x.Text) {
+				i++
+				continue
+			}
+		case *Try:
+			if forOfNeutralTry(x) {
+				i++
+				continue
+			}
+		}
+		name, value, ok := forOfBindStmt(s)
+		if !ok {
+			break
+		}
+		if args, ok := forOfRawArgs(value, "getiterator"); ok {
+			if len(args) != 2 || args[1] != "0" || !validIdent(args[0]) || sh.iterable != nil {
+				return sh, nil, false
+			}
+			sh.iterable = &Raw{Text: args[0]}
+			sh.iterName = name
+			i++
+			continue
+		}
+		p, ok := value.(*Prop)
+		if !ok || p.Name != "next" {
+			break
+		}
+		obj, ok := p.Obj.(*Var)
+		if !ok {
+			return sh, nil, false
+		}
+		if sh.nextName != "" || sh.iterName != "" && sh.iterName != obj.Name {
+			return sh, nil, false
+		}
+		sh.nextName = name
+		sh.iterName = obj.Name
+		i++
+	}
+	if i >= len(body) {
+		return sh, nil, false
+	}
+	res, ok := forOfResultCall(body[i])
+	if !ok {
+		return sh, nil, false
+	}
+	if sh.iterName != "" && sh.iterName != res.iterName {
+		return sh, nil, false
+	}
+	if sh.nextName != "" && sh.nextName != res.nextName {
+		return sh, nil, false
+	}
+	sh.iterName, sh.nextName, sh.resultName = res.iterName, res.nextName, res.name
+	i++
+	if i >= len(body) || !forOfDoneGuard(body[i], sh.resultName) {
+		return sh, nil, false
+	}
+	i++
+	for i < len(body) {
+		if c, ok := body[i].(*Comment); ok && forOfNoiseComment(c.Text) {
+			i++
+			continue
+		}
+		if t, ok := body[i].(*Try); ok && forOfProtocolTry(t) {
+			i++
+			continue
+		}
+		break
+	}
+	return sh, body[i:], true
+}
+
+// forOfParseKeysBody splits a for-in loop into its enumeration prefix and body.
+func forOfParseKeysBody(body []Stmt) (forOfIterShape, string, []Stmt, bool) {
+	var sh forOfIterShape
+	i := 0
+	for i < len(body) {
+		s := body[i]
+		switch x := s.(type) {
+		case *Comment:
+			if forOfNoiseComment(x.Text) {
+				i++
+				continue
+			}
+		case *Try:
+			if forOfNeutralTry(x) {
+				i++
+				continue
+			}
+		}
+		name, value, ok := forOfBindStmt(s)
+		if !ok {
+			break
+		}
+		args, ok := forOfRawArgs(value, "getpropiterator")
+		if !ok {
+			break
+		}
+		if len(args) != 1 || !validIdent(args[0]) || sh.iterable != nil {
+			return sh, "", nil, false
+		}
+		sh.iterable = &Raw{Text: args[0]}
+		sh.iterName = name
+		i++
+	}
+	if i >= len(body) {
+		return sh, "", nil, false
+	}
+	keyName, keyValue, ok := forOfBindStmt(body[i])
+	if !ok {
+		return sh, "", nil, false
+	}
+	args, ok := forOfRawArgs(keyValue, "getnextpropname")
+	if !ok || len(args) != 1 || !validIdent(args[0]) {
+		return sh, "", nil, false
+	}
+	if sh.iterName != "" && sh.iterName != args[0] {
+		return sh, "", nil, false
+	}
+	sh.iterName = args[0]
+	if keyName == "" || keyName == sh.iterName {
+		return sh, "", nil, false
+	}
+	i++
+	// The decompiler may materialize another copy of getnextpropname and test
+	// that copy for undefined; consume and drop the extra bindings.
+	for i < len(body) {
+		name, value, ok := forOfBindStmt(body[i])
+		if !ok || name == "" || name == keyName {
+			break
+		}
+		args, ok := forOfRawArgs(value, "getnextpropname")
+		if !ok || len(args) != 1 || args[0] != sh.iterName {
+			break
+		}
+		sh.guardNames = append(sh.guardNames, name)
+		i++
+	}
+	if i >= len(body) {
+		return sh, "", nil, false
+	}
+	guard, ok := body[i].(*If)
+	if !ok || len(guard.Else) != 0 || len(guard.Then) != 1 {
+		return sh, "", nil, false
+	}
+	if _, ok := guard.Then[0].(*Break); !ok {
+		return sh, "", nil, false
+	}
+	if !forOfUndefinedTest(guard.Cond, sh.iterName, keyName, sh.guardNames) {
+		return sh, "", nil, false
+	}
+	i++
+	for i < len(body) {
+		if c, ok := body[i].(*Comment); ok && forOfNoiseComment(c.Text) {
+			i++
+			continue
+		}
+		if t, ok := body[i].(*Try); ok && forOfProtocolTry(t) {
+			i++
+			continue
+		}
+		break
+	}
+	return sh, keyName, body[i:], true
+}
+
+// forOfResultCall recognizes `let r = next.call(iter)`.
+type forOfCallInfo struct {
+	name, nextName, iterName string
+}
+
+func forOfResultCall(st Stmt) (forOfCallInfo, bool) {
+	name, value, ok := forOfBindStmt(st)
+	if !ok || name == "" {
+		return forOfCallInfo{}, false
+	}
+	call, ok := value.(*Call)
+	if !ok || len(call.Args) != 1 {
+		return forOfCallInfo{}, false
+	}
+	callee, ok := call.Callee.(*Prop)
+	if !ok || callee.Name != "call" {
+		return forOfCallInfo{}, false
+	}
+	next, ok := callee.Obj.(*Var)
+	if !ok || next.Name == "" {
+		return forOfCallInfo{}, false
+	}
+	iter, ok := call.Args[0].(*Var)
+	if !ok || iter.Name == "" || iter.Name == next.Name {
+		return forOfCallInfo{}, false
+	}
+	return forOfCallInfo{name: name, nextName: next.Name, iterName: iter.Name}, true
+}
+
+// forOfDoneGuard recognizes `if (result.done) break;` and its `!!` form.
+func forOfDoneGuard(st Stmt, resultName string) bool {
+	guard, ok := st.(*If)
+	if !ok || len(guard.Else) != 0 || len(guard.Then) != 1 {
+		return false
+	}
+	if _, ok := guard.Then[0].(*Break); !ok {
+		return false
+	}
+	e := guard.Cond
+	if u, ok := e.(*Un); ok && u.Op == "!!" {
+		e = u.X
+	}
+	p, ok := e.(*Prop)
+	return ok && p.Name == "done" && isVar(p.Obj, resultName)
+}
+
+// forOfUndefinedTest recognizes the for-in termination test
+// `undefined == getnextpropname(iter)` or one of the materialized copies of
+// the current key.
+func forOfUndefinedTest(cond Expr, iterName, keyName string, guardNames []string) bool {
+	b, ok := cond.(*Bin)
+	if !ok || b.Op != "==" {
+		return false
+	}
+	leftUndef, rightUndef := forOfIsUndefined(b.L), forOfIsUndefined(b.R)
+	if leftUndef == rightUndef {
+		return false
+	}
+	other := b.R
+	if rightUndef {
+		other = b.L
+	}
+	if v, ok := other.(*Var); ok {
+		if v.Name == keyName {
+			return true
+		}
+		for _, n := range guardNames {
+			if v.Name == n {
+				return true
+			}
+		}
+	}
+	args, ok := forOfRawArgs(other, "getnextpropname")
+	return ok && len(args) == 1 && args[0] == iterName
+}
+
+func forOfIsUndefined(e Expr) bool {
+	c, ok := e.(*Const)
+	return ok && c.Text == "undefined"
+}
+
+// forOfResolveIterSetup locates the iterator and iter.next bindings in d.stmts
+// and plans their removal. It fails rather than guess when a binding is shaped
+// differently.
+func (d *dctx) forOfResolveIterSetup(sh *forOfIterShape) ([]int, bool) {
+	var remove []int
+	if sh.iterName == "" {
+		return nil, false
+	}
+	if sh.iterable == nil {
+		idx, value, ok := d.forOfFindBinding(sh.iterName, func(e Expr) bool {
+			args, ok := forOfRawArgs(e, "getiterator")
+			return ok && len(args) == 2 && args[1] == "0" && validIdent(args[0])
+		})
+		if !ok {
+			return nil, false
+		}
+		args, _ := forOfRawArgs(value, "getiterator")
+		sh.iterable = &Raw{Text: args[0]}
+		remove = append(remove, idx)
+	}
+	if sh.nextName != "" {
+		idx, _, ok := d.forOfFindBinding(sh.nextName, func(e Expr) bool {
+			p, ok := e.(*Prop)
+			return ok && p.Name == "next" && isVar(p.Obj, sh.iterName)
+		})
+		if !ok {
+			return nil, false
+		}
+		remove = append(remove, idx)
+	}
+	return forOfPlanRemoval(d.stmts, remove), true
+}
+
+// forOfResolveKeysSetup finds the getpropiterator binding for a for-in loop.
+func (d *dctx) forOfResolveKeysSetup(sh *forOfIterShape) ([]int, bool) {
+	if sh.iterName == "" {
+		return nil, false
+	}
+	if sh.iterable != nil {
+		return nil, true
+	}
+	idx, value, ok := d.forOfFindBinding(sh.iterName, func(e Expr) bool {
+		args, ok := forOfRawArgs(e, "getpropiterator")
+		return ok && len(args) == 1 && validIdent(args[0])
+	})
+	if !ok {
+		return nil, false
+	}
+	args, _ := forOfRawArgs(value, "getpropiterator")
+	sh.iterable = &Raw{Text: args[0]}
+	return forOfPlanRemoval(d.stmts, []int{idx}), true
+}
+
+// forOfFindBinding scans the already emitted statements backwards for the
+// binding of name accepted by match. A try wrapper is accepted only when its
+// body is just that binding (plus comments) and its handlers are protocol
+// noise; any other shape fails recognition. Scanning stops at the first
+// statement that binds the same name: using an older binding would be wrong.
+func (d *dctx) forOfFindBinding(name string, match func(Expr) bool) (int, Expr, bool) {
+	for i := len(d.stmts) - 1; i >= 0; i-- {
+		if n, value, ok := forOfBindStmt(d.stmts[i]); ok && n == name {
+			if !match(value) {
+				return 0, nil, false
+			}
+			return i, value, true
+		}
+		t, ok := d.stmts[i].(*Try)
+		if !ok {
+			continue
+		}
+		value, found, safe := forOfTryBinding(t, name)
+		if !found {
+			continue
+		}
+		if !safe || !match(value) {
+			return 0, nil, false
+		}
+		return i, value, true
+	}
+	return 0, nil, false
+}
+
+// forOfTryBinding returns the binding of name inside a try body. safe is false
+// when the try contains anything besides that one binding and comments, or
+// when a handler holds non-protocol statements.
+func forOfTryBinding(t *Try, name string) (value Expr, found, safe bool) {
+	handlersOK := true
+	for _, h := range t.Catches {
+		for _, s := range h.Body {
+			if !forOfProtocolStmt(s) {
+				handlersOK = false
+			}
+		}
+	}
+	nonComment := 0
+	for _, s := range t.Body {
+		if _, ok := s.(*Comment); ok {
+			continue
+		}
+		nonComment++
+		if n, v, ok := forOfBindStmt(s); ok && n == name {
+			value = v
+			found = true
+		}
+	}
+	if !found {
+		return nil, false, false
+	}
+	return value, true, nonComment == 1 && handlersOK
+}
+
+// forOfBindStmt returns the name and value of a let or plain assignment.
+func forOfBindStmt(st Stmt) (string, Expr, bool) {
+	switch x := st.(type) {
+	case *Let:
+		if x.Name != "" {
+			return x.Name, x.Value, true
+		}
+	case *Assign:
+		if v, ok := x.Target.(*Var); ok {
+			return v.Name, x.Value, true
+		}
+	}
+	return "", nil, false
+}
+
+// forOfProtocolStmt reports whether a statement belongs to the compiler's
+// iterator close/rethrow protocol.
+func forOfProtocolStmt(st Stmt) bool {
+	switch x := st.(type) {
+	case *Comment:
+		return true
+	case *Throw:
+		if x.Value == nil {
+			return true
+		}
+		v, ok := x.Value.(*Var)
+		return ok && strings.HasPrefix(v.Name, "$")
+	case *Try:
+		return forOfProtocolTry(x)
+	case *Let:
+		return forOfProtocolValue(x.Value)
+	case *Assign:
+		if _, ok := x.Target.(*Var); !ok {
+			return false
+		}
+		return forOfProtocolValue(x.Value)
+	case *ExprStmt:
+		return forOfProtocolValue(x.Value)
+	}
+	return false
+}
+
+// forOfProtocolValue accepts the close/throw calls emitted by the protocol.
+// Receivers must be compiler temporaries; a user call on a named object inside
+// a surrounding try is not protocol noise and must be kept.
+func forOfProtocolValue(e Expr) bool {
+	switch x := e.(type) {
+	case *Call:
+		p, ok := x.Callee.(*Prop)
+		if !ok {
+			return false
+		}
+		obj, ok := p.Obj.(*Var)
+		if !ok || !strings.HasPrefix(obj.Name, "$") {
+			return false
+		}
+		switch p.Name {
+		case "return", "throw", "next", "call":
+			return true
+		}
+	case *Raw:
+		return forOfIsInventoryRaw(x)
+	}
+	return false
+}
+
+func forOfIsInventoryRaw(e Expr) bool {
+	for _, name := range []string{"getiterator", "getpropiterator", "getnextpropname"} {
+		if _, ok := forOfRawArgs(e, name); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// forOfProtocolTry reports whether a try consists only of protocol statements.
+func forOfProtocolTry(t *Try) bool {
+	for _, s := range t.Body {
+		if !forOfProtocolStmt(s) {
+			return false
+		}
+	}
+	for _, h := range t.Catches {
+		for _, s := range h.Body {
+			if !forOfProtocolStmt(s) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// forOfNeutralTry reports whether a try has only comments in its body and
+// protocol-only handlers, so dropping it cannot remove user code.
+func forOfNeutralTry(t *Try) bool {
+	for _, s := range t.Body {
+		if _, ok := s.(*Comment); !ok {
+			return false
+		}
+	}
+	for _, h := range t.Catches {
+		for _, s := range h.Body {
+			if !forOfProtocolStmt(s) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// forOfNoiseComment reports a decompiler diagnostic comment emitted for an
+// iterator-protocol instruction.
+func forOfNoiseComment(text string) bool {
+	return strings.Contains(text, "getiterator") ||
+		strings.Contains(text, "getpropiterator") ||
+		strings.Contains(text, "getnextpropname")
+}
+
+// forOfRawArgs parses an unresolved intrinsic call such as getiterator(a, 0).
+func forOfRawArgs(e Expr, name string) ([]string, bool) {
+	raw, ok := e.(*Raw)
+	if !ok {
+		return nil, false
+	}
+	prefix := name + "("
+	if !strings.HasPrefix(raw.Text, prefix) || !strings.HasSuffix(raw.Text, ")") {
+		return nil, false
+	}
+	inner := raw.Text[len(prefix) : len(raw.Text)-1]
+	if strings.TrimSpace(inner) == "" {
+		return nil, true
+	}
+	return forOfSplitArgs(inner), true
+}
+
+// forOfSplitArgs splits top-level call arguments, respecting nested brackets
+// and string literals.
+func forOfSplitArgs(s string) []string {
+	var out []string
+	depth := 0
+	start := 0
+	var quote byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if c == '\\' {
+				i++
+			} else if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '\'', '"', '`':
+			quote = c
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			if depth > 0 {
+				depth--
+			}
+		case ',':
+			if depth == 0 {
+				out = append(out, strings.TrimSpace(s[start:i]))
+				start = i + 1
+			}
+		}
+	}
+	out = append(out, strings.TrimSpace(s[start:]))
+	return out
+}
+
+// forOfPlanRemoval expands the setup indices with the diagnostic comment and
+// neutral try that precede a setup binding, then returns the sorted indices to
+// drop. Nothing is changed until recognition has fully succeeded.
+func forOfPlanRemoval(stmts []Stmt, idxs []int) []int {
+	set := map[int]bool{}
+	for _, idx := range idxs {
+		if idx < 0 || idx >= len(stmts) {
+			continue
+		}
+		set[idx] = true
+		j := idx - 1
+		for j >= 0 {
+			c, ok := stmts[j].(*Comment)
+			if !ok || !forOfNoiseComment(c.Text) {
+				break
+			}
+			set[j] = true
+			j--
+		}
+		if j >= 0 {
+			if t, ok := stmts[j].(*Try); ok && forOfNeutralTry(t) {
+				set[j] = true
+			}
+		}
+	}
+	out := make([]int, 0, len(set))
+	for idx := range set {
+		out = append(out, idx)
+	}
+	sort.Ints(out)
+	return out
+}
+
+// forOfApplyRemoval removes the planned setup statements from d.stmts.
+func (d *dctx) forOfApplyRemoval(remove []int) {
+	if len(remove) == 0 {
+		return
+	}
+	drop := make(map[int]bool, len(remove))
+	for _, idx := range remove {
+		drop[idx] = true
+	}
+	out := d.stmts[:0]
+	for i, s := range d.stmts {
+		if !drop[i] {
+			out = append(out, s)
+		}
+	}
+	d.stmts = out
+}
+
+// forOfSubstValueStmt replaces result.value with the loop element variable.
+// The rewrite builds new nodes and never mutates shared expressions.
+func forOfSubstValueStmt(st Stmt, resultName, elem string) Stmt {
+	switch x := st.(type) {
+	case *Let:
+		return &Let{Name: x.Name, Type: x.Type, Value: forOfSubstValueExpr(x.Value, resultName, elem), Decl: x.Decl}
+	case *Assign:
+		return &Assign{Target: forOfSubstValueExpr(x.Target, resultName, elem), Value: forOfSubstValueExpr(x.Value, resultName, elem)}
+	case *ExprStmt:
+		return &ExprStmt{Value: forOfSubstValueExpr(x.Value, resultName, elem)}
+	case *Return:
+		return &Return{Value: forOfSubstValueExpr(x.Value, resultName, elem)}
+	case *Throw:
+		return &Throw{Value: forOfSubstValueExpr(x.Value, resultName, elem)}
+	case *If:
+		out := &If{Cond: forOfSubstValueExpr(x.Cond, resultName, elem)}
+		for _, s := range x.Then {
+			out.Then = append(out.Then, forOfSubstValueStmt(s, resultName, elem))
+		}
+		for _, s := range x.Else {
+			out.Else = append(out.Else, forOfSubstValueStmt(s, resultName, elem))
+		}
+		return out
+	case *While:
+		out := &While{Cond: forOfSubstValueExpr(x.Cond, resultName, elem)}
+		for _, s := range x.Body {
+			out.Body = append(out.Body, forOfSubstValueStmt(s, resultName, elem))
+		}
+		return out
+	case *DoWhile:
+		out := &DoWhile{Cond: forOfSubstValueExpr(x.Cond, resultName, elem)}
+		for _, s := range x.Body {
+			out.Body = append(out.Body, forOfSubstValueStmt(s, resultName, elem))
+		}
+		return out
+	case *For:
+		out := &For{Cond: forOfSubstValueExpr(x.Cond, resultName, elem)}
+		for _, s := range x.Init {
+			out.Init = append(out.Init, forOfSubstValueStmt(s, resultName, elem))
+		}
+		for _, s := range x.Post {
+			out.Post = append(out.Post, forOfSubstValueStmt(s, resultName, elem))
+		}
+		for _, s := range x.Body {
+			out.Body = append(out.Body, forOfSubstValueStmt(s, resultName, elem))
+		}
+		return out
+	case *ForOf:
+		out := &ForOf{Decl: x.Decl, Key: x.Key, Iterable: forOfSubstValueExpr(x.Iterable, resultName, elem)}
+		for _, s := range x.Body {
+			out.Body = append(out.Body, forOfSubstValueStmt(s, resultName, elem))
+		}
+		return out
+	case *Switch:
+		out := &Switch{Discriminant: forOfSubstValueExpr(x.Discriminant, resultName, elem)}
+		for _, c := range x.Cases {
+			nc := SwitchCase{Value: forOfSubstValueExpr(c.Value, resultName, elem)}
+			for _, s := range c.Body {
+				nc.Body = append(nc.Body, forOfSubstValueStmt(s, resultName, elem))
+			}
+			out.Cases = append(out.Cases, nc)
+		}
+		return out
+	case *Try:
+		out := &Try{}
+		for _, s := range x.Body {
+			out.Body = append(out.Body, forOfSubstValueStmt(s, resultName, elem))
+		}
+		for _, h := range x.Catches {
+			nc := Catch{Type: h.Type, Param: h.Param}
+			for _, s := range h.Body {
+				nc.Body = append(nc.Body, forOfSubstValueStmt(s, resultName, elem))
+			}
+			out.Catches = append(out.Catches, nc)
+		}
+		return out
+	}
+	return st
+}
+
+func forOfSubstValueExpr(e Expr, resultName, elem string) Expr {
+	if e == nil {
+		return nil
+	}
+	if p, ok := e.(*Prop); ok && p.Name == "value" && isVar(p.Obj, resultName) {
+		return varExpr(elem)
+	}
+	switch x := e.(type) {
+	case *Prop:
+		return &Prop{Obj: forOfSubstValueExpr(x.Obj, resultName, elem), Name: x.Name}
+	case *Index:
+		return &Index{Obj: forOfSubstValueExpr(x.Obj, resultName, elem), Idx: forOfSubstValueExpr(x.Idx, resultName, elem)}
+	case *Call:
+		out := &Call{Callee: forOfSubstValueExpr(x.Callee, resultName, elem)}
+		for _, a := range x.Args {
+			out.Args = append(out.Args, forOfSubstValueExpr(a, resultName, elem))
+		}
+		return out
+	case *New:
+		out := &New{Callee: forOfSubstValueExpr(x.Callee, resultName, elem)}
+		for _, a := range x.Args {
+			out.Args = append(out.Args, forOfSubstValueExpr(a, resultName, elem))
+		}
+		return out
+	case *Bin:
+		return &Bin{Op: x.Op, L: forOfSubstValueExpr(x.L, resultName, elem), R: forOfSubstValueExpr(x.R, resultName, elem)}
+	case *Un:
+		return &Un{Op: x.Op, X: forOfSubstValueExpr(x.X, resultName, elem)}
+	case *Ternary:
+		return &Ternary{
+			Cond: forOfSubstValueExpr(x.Cond, resultName, elem),
+			Then: forOfSubstValueExpr(x.Then, resultName, elem),
+			Else: forOfSubstValueExpr(x.Else, resultName, elem),
+		}
+	case *ObjectLit:
+		out := &ObjectLit{}
+		for _, f := range x.Fields {
+			out.Fields = append(out.Fields, ObjectField{Key: f.Key, Value: forOfSubstValueExpr(f.Value, resultName, elem)})
+		}
+		return out
+	case *ArrayLit:
+		out := &ArrayLit{Spread: append([]bool(nil), x.Spread...)}
+		for _, el := range x.Elems {
+			out.Elems = append(out.Elems, forOfSubstValueExpr(el, resultName, elem))
+		}
+		return out
+	case *Await:
+		return &Await{X: forOfSubstValueExpr(x.X, resultName, elem)}
+	}
+	return e
+}
+
+// forOfPruneDeadStores drops pure assignments to locals that are never read.
+// The decompiler materializes loop-written registers as such assignments at
+// the backedge; after the protocol has been removed they would otherwise
+// reference deleted temporaries or add noise. Assignments with side effects
+// and assignments to read variables are kept.
+func forOfPruneDeadStores(d *dctx, body []Stmt) []Stmt {
+	// emitLoop materializes loop-written registers as a trailing run of plain
+	// assignments at the backedge. Only that run is considered; user
+	// statements earlier in the body are always preserved.
+	start := len(body)
+	for start > 0 {
+		a, ok := body[start-1].(*Assign)
+		if !ok {
+			break
+		}
+		if _, ok := a.Target.(*Var); !ok || !pureExpr(a.Value) {
+			break
+		}
+		start--
+	}
+	out := append([]Stmt(nil), body[:start]...)
+	for _, s := range body[start:] {
+		a := s.(*Assign)
+		v := a.Target.(*Var)
+		if forOfReadCount(v.Name, d.stmts) == 0 && forOfReadCount(v.Name, body) == 0 {
+			continue
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+// forOfReadCount counts reads of name in value positions.
+func forOfReadCount(name string, stmts []Stmt) int {
+	n := 0
+	for _, s := range stmts {
+		n += forOfReadCountStmt(s, name)
+	}
+	return n
+}
+
+func forOfReadCountStmt(st Stmt, name string) int {
+	switch x := st.(type) {
+	case *Let:
+		return forOfReadCountExpr(x.Value, name)
+	case *Assign:
+		n := forOfReadCountExpr(x.Value, name)
+		if v, ok := x.Target.(*Var); !ok || v.Name != name {
+			n += forOfReadCountExpr(x.Target, name)
+		}
+		return n
+	case *ExprStmt:
+		return forOfReadCountExpr(x.Value, name)
+	case *Return:
+		return forOfReadCountExpr(x.Value, name)
+	case *Throw:
+		return forOfReadCountExpr(x.Value, name)
+	case *If:
+		n := forOfReadCountExpr(x.Cond, name)
+		return n + forOfReadCount(name, x.Then) + forOfReadCount(name, x.Else)
+	case *While:
+		return forOfReadCountExpr(x.Cond, name) + forOfReadCount(name, x.Body)
+	case *DoWhile:
+		return forOfReadCountExpr(x.Cond, name) + forOfReadCount(name, x.Body)
+	case *For:
+		n := forOfReadCount(name, x.Init) + forOfReadCountExpr(x.Cond, name) + forOfReadCount(name, x.Post) + forOfReadCount(name, x.Body)
+		return n
+	case *ForOf:
+		return forOfReadCountExpr(x.Iterable, name) + forOfReadCount(name, x.Body)
+	case *Switch:
+		n := forOfReadCountExpr(x.Discriminant, name)
+		for _, c := range x.Cases {
+			n += forOfReadCountExpr(c.Value, name) + forOfReadCount(name, c.Body)
+		}
+		return n
+	case *Try:
+		n := forOfReadCount(name, x.Body)
+		for _, h := range x.Catches {
+			n += forOfReadCount(name, h.Body)
+		}
+		return n
+	case *RawStmt:
+		if forOfTokenIn(x.Text, name) {
+			return 1
+		}
+	}
+	return 0
+}
+
+func forOfReadCountExpr(e Expr, name string) int {
+	n := 0
+	forOfWalkExpr(e, func(x Expr) {
+		switch v := x.(type) {
+		case *Var:
+			if v.Name == name {
+				n++
+			}
+		case *Raw:
+			if forOfTokenIn(v.Text, name) {
+				n++
+			}
+		}
+	})
+	return n
+}
+
+// forOfMentionsStmts reports whether any statement names name.
+func forOfMentionsStmts(stmts []Stmt, name string) bool {
+	for _, s := range stmts {
+		if forOfMentionsStmt(s, name) {
+			return true
+		}
+	}
+	return false
+}
+
+func forOfMentionsStmt(st Stmt, name string) bool {
+	switch x := st.(type) {
+	case *Let:
+		return forOfMentionsExpr(x.Value, name)
+	case *Assign:
+		return forOfMentionsExpr(x.Target, name) || forOfMentionsExpr(x.Value, name)
+	case *ExprStmt:
+		return forOfMentionsExpr(x.Value, name)
+	case *Return:
+		return forOfMentionsExpr(x.Value, name)
+	case *Throw:
+		return forOfMentionsExpr(x.Value, name)
+	case *If:
+		return forOfMentionsExpr(x.Cond, name) || forOfMentionsStmts(x.Then, name) || forOfMentionsStmts(x.Else, name)
+	case *While:
+		return forOfMentionsExpr(x.Cond, name) || forOfMentionsStmts(x.Body, name)
+	case *DoWhile:
+		return forOfMentionsExpr(x.Cond, name) || forOfMentionsStmts(x.Body, name)
+	case *For:
+		return forOfMentionsStmts(x.Init, name) || forOfMentionsExpr(x.Cond, name) ||
+			forOfMentionsStmts(x.Post, name) || forOfMentionsStmts(x.Body, name)
+	case *ForOf:
+		return forOfMentionsExpr(x.Iterable, name) || forOfMentionsStmts(x.Body, name)
+	case *Switch:
+		if forOfMentionsExpr(x.Discriminant, name) {
+			return true
+		}
+		for _, c := range x.Cases {
+			if forOfMentionsExpr(c.Value, name) || forOfMentionsStmts(c.Body, name) {
+				return true
+			}
+		}
+	case *Try:
+		if forOfMentionsStmts(x.Body, name) {
+			return true
+		}
+		for _, h := range x.Catches {
+			if forOfMentionsStmts(h.Body, name) {
+				return true
+			}
+		}
+	case *RawStmt:
+		return forOfTokenIn(x.Text, name)
+	}
+	return false
+}
+
+func forOfMentionsExpr(e Expr, name string) bool {
+	found := false
+	forOfWalkExpr(e, func(x Expr) {
+		switch v := x.(type) {
+		case *Var:
+			if v.Name == name {
+				found = true
+			}
+		case *Raw:
+			if forOfTokenIn(v.Text, name) {
+				found = true
+			}
+		}
+	})
+	return found
+}
+
+// forOfWalkExpr visits every expression node.
+func forOfWalkExpr(e Expr, visit func(Expr)) {
+	if e == nil {
+		return
+	}
+	visit(e)
+	switch x := e.(type) {
+	case *Prop:
+		forOfWalkExpr(x.Obj, visit)
+	case *Index:
+		forOfWalkExpr(x.Obj, visit)
+		forOfWalkExpr(x.Idx, visit)
+	case *Call:
+		forOfWalkExpr(x.Callee, visit)
+		for _, a := range x.Args {
+			forOfWalkExpr(a, visit)
+		}
+	case *New:
+		forOfWalkExpr(x.Callee, visit)
+		for _, a := range x.Args {
+			forOfWalkExpr(a, visit)
+		}
+	case *Bin:
+		forOfWalkExpr(x.L, visit)
+		forOfWalkExpr(x.R, visit)
+	case *Un:
+		forOfWalkExpr(x.X, visit)
+	case *Ternary:
+		forOfWalkExpr(x.Cond, visit)
+		forOfWalkExpr(x.Then, visit)
+		forOfWalkExpr(x.Else, visit)
+	case *ObjectLit:
+		for _, f := range x.Fields {
+			forOfWalkExpr(f.Value, visit)
+		}
+	case *ArrayLit:
+		for _, el := range x.Elems {
+			forOfWalkExpr(el, visit)
+		}
+	case *Await:
+		forOfWalkExpr(x.X, visit)
+	}
+}
+
+// forOfTokenIn reports whether text contains name as a whole identifier token,
+// so that "$t1" does not match inside "$t10".
+func forOfTokenIn(text, name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i+len(name) <= len(text); {
+		j := strings.Index(text[i:], name)
+		if j < 0 {
+			return false
+		}
+		j += i
+		before := j == 0 || !forOfIdentByte(text[j-1])
+		after := j+len(name) == len(text) || !forOfIdentByte(text[j+len(name)])
+		if before && after {
+			return true
+		}
+		i = j + 1
+	}
+	return false
+}
+
+func forOfIdentByte(c byte) bool {
+	return c == '_' || c == '$' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+}
+
+// forOfFreshName picks an element variable that does not collide with any name
+// already visible in the surrounding statements or in the loop body.
+func forOfFreshName(d *dctx, body []Stmt, base string) string {
+	for i := range 100 {
+		name := base
+		if i > 0 {
+			name = base + strconv.Itoa(i)
+		}
+		if forOfMentionsStmts(d.stmts, name) || forOfMentionsStmts(body, name) {
+			continue
+		}
+		return name
+	}
+	return base
+}
