@@ -138,7 +138,7 @@ func readBits(data []byte, bitOffset, width uint8) uint64 {
 		return 0
 	}
 	var v uint64
-	for i := uint8(0); i < width; i++ {
+	for i := range width {
 		bit := bitOffset + i
 		byteIdx := bit / 8
 		if int(byteIdx) >= len(data) {

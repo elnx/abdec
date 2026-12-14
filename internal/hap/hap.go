@@ -83,10 +83,7 @@ func Open(p string) (*Archive, error) {
 	if len(items) == 0 {
 		return a, nil
 	}
-	workers := runtime.GOMAXPROCS(0)
-	if workers > 16 {
-		workers = 16
-	}
+	workers := min(runtime.GOMAXPROCS(0), 16)
 	if workers < 1 {
 		workers = 1
 	}
@@ -95,9 +92,7 @@ func Open(p string) (*Archive, error) {
 	var mu sync.Mutex
 	var firstErr error
 	for range workers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for i := range jobs {
 				it := items[i]
 				rc, err := it.file.Open()
@@ -120,7 +115,7 @@ func Open(p string) (*Archive, error) {
 					a.Files[it.idx].Data = data
 				}
 			}
-		}()
+		})
 	}
 	for i := range items {
 		jobs <- i
@@ -213,9 +208,7 @@ func (a *Archive) ExtractWithWorkers(root string, workers int) error {
 	var mu sync.Mutex
 	var firstErr error
 	for range workers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for i := range jobs {
 				t := tasks[i]
 				if err := writeFile(t.path, t.data, t.mode); err != nil {
@@ -226,7 +219,7 @@ func (a *Archive) ExtractWithWorkers(root string, workers int) error {
 					mu.Unlock()
 				}
 			}
-		}()
+		})
 	}
 	for i := range tasks {
 		jobs <- i

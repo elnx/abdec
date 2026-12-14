@@ -2,6 +2,8 @@ package decomp
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 
@@ -26,9 +28,7 @@ type env struct {
 
 func (e *env) clone() *env {
 	c := &env{reg: make(map[uint32]Expr, len(e.reg)), acc: e.acc}
-	for k, v := range e.reg {
-		c.reg[k] = v
-	}
+	maps.Copy(c.reg, e.reg)
 	c.lex = make([][]Expr, len(e.lex))
 	for i := range e.lex {
 		c.lex[i] = append([]Expr(nil), e.lex[i]...)
@@ -113,10 +113,8 @@ func Method(f *abc.File, m *abc.Method) (res *Result, err error) {
 }
 
 func appendUnique(list []string, s string) []string {
-	for _, x := range list {
-		if x == s {
-			return list
-		}
+	if slices.Contains(list, s) {
+		return list
 	}
 	return append(list, s)
 }
@@ -125,13 +123,11 @@ func collectModuleNames(f *abc.File, m *abc.Method) map[uint8]string {
 	out := map[uint8]string{}
 	if c := f.ClassAt(m.ClassID); c != nil {
 		if md := f.ModuleDataForClass(c); md != nil {
-			for slot, name := range md.ExternalModuleNames() {
-				out[slot] = name
-			}
+			maps.Copy(out, md.ExternalModuleNames())
 		}
 	}
 	insts := isa.Decode(m.Code.Bytes)
-	for i := 0; i < len(insts); i++ {
+	for i := range insts {
 		if insts[i].Insn == nil {
 			continue
 		}
@@ -589,7 +585,7 @@ func scope(regs map[uint32]bool) []uint32 {
 	for r := range regs {
 		out = append(out, r)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	slices.Sort(out)
 	return out
 }
 
@@ -986,8 +982,8 @@ func (d *dctx) exec(in *isa.Inst) {
 		"callruntime.definefieldbyvalue", "callruntime.definefieldbyindex":
 		d.notes = append(d.notes, m)
 	default:
-		if strings.HasPrefix(m, "callruntime.") {
-			name := strings.TrimPrefix(m, "callruntime.")
+		if after, ok := strings.CutPrefix(m, "callruntime."); ok {
+			name := after
 			callee := &Raw{Text: "Runtime." + sanitizeMember(name)}
 			var args []Expr
 			if in.Insn.Acc == isa.AccIn || in.Insn.Acc == isa.AccInOut {

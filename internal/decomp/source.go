@@ -2,6 +2,7 @@ package decomp
 
 import (
 	"fmt"
+	"maps"
 	"path"
 	"runtime"
 	"sort"
@@ -154,13 +155,11 @@ func BuildProjectWithWorkers(f *abc.File, abcName, defaultModule string, workers
 		sem := make(chan struct{}, workers)
 		var wg sync.WaitGroup
 		for range workers {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				for i := range jobs {
 					results[i] = safeBuildGroup(f, groups[paths[i]], abcName, sem, workers)
 				}
-			}()
+			})
 		}
 		for i := range paths {
 			jobs <- i
@@ -305,9 +304,7 @@ func collectNativeImports(f *abc.File, classes []*abc.Class) []NativeImport {
 func nativeUsedNames(f *abc.File, c *abc.Class, md *abc.ModuleData, nativeLocals map[string]bool) map[string][]string {
 	slots := map[uint8]string{}
 	names := md.ExternalModuleNames()
-	for slot, name := range names {
-		slots[slot] = name
-	}
+	maps.Copy(slots, names)
 	out := map[string][]string{}
 	for _, m := range c.Methods {
 		if m.Code == nil {

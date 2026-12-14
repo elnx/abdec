@@ -135,10 +135,7 @@ func decompileHAP(p string, w *project.Writer, rep *report, module string, jobs 
 		return err
 	}
 	rep.Module = a.ModuleName
-	workers := jobs
-	if workers > 16 {
-		workers = 16
-	}
+	workers := min(jobs, 16)
 	if workers < 1 {
 		workers = 1
 	}

@@ -328,7 +328,7 @@ func (c *cfg) computeLoops() {
 				}
 			}
 			end := 0
-			for j := 0; j < n; j++ {
+			for j := range n {
 				if body.has(j) && j+1 > end {
 					end = j + 1
 				}

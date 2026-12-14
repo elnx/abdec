@@ -76,7 +76,7 @@ func (r *reader) skip(n uint32) {
 func (r *reader) uleb() uint32 {
 	var v uint32
 	var shift uint
-	for i := 0; i < 5; i++ {
+	for range 5 {
 		b := r.u8()
 		v |= uint32(b&0x7f) << shift
 		if b&0x80 == 0 {
@@ -91,7 +91,7 @@ func (r *reader) uleb() uint32 {
 func (r *reader) sleb() int32 {
 	var v int32
 	var shift uint
-	for i := 0; i < 5; i++ {
+	for range 5 {
 		b := r.u8()
 		v |= int32(b&0x7f) << shift
 		shift += 7
