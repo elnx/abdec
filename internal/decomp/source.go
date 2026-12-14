@@ -709,9 +709,9 @@ func accessModifier(flags uint32) string {
 func methodModifiers(m *abc.Method) string {
 	var b strings.Builder
 	b.WriteString(accessModifier(m.AccessFlags))
-	if m.IsStatic() {
-		b.WriteString("static ")
-	}
+	// ArkTS compilers emit class methods as static bytecode functions even for
+	// source instance methods, so the static flag is not a reliable source
+	// modifier here. Do not render it for methods.
 	if m.Code == nil && m.AccessFlags&accessAbstract != 0 {
 		b.WriteString("abstract ")
 	}

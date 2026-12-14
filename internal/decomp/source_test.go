@@ -338,7 +338,7 @@ func TestRenderClassModifiers(t *testing.T) {
 		"export abstract class Widget {\n" +
 		"  private static readonly count: number;\n" +
 		"  protected label: string;\n\n" +
-		"  private static build(...args: any[]): any {\n" +
+		"  private build(...args: any[]): any {\n" +
 		"    let a0 = args[0];\n" +
 		"  }\n\n" +
 		"  protected abstract compute(...args: any[]): any;\n\n" +
