@@ -859,6 +859,9 @@ func (d *dctx) exec(in *isa.Inst) {
 		d.emit(&Comment{Text: fmt.Sprintf("unknown opcode 0x%x", in.Opcode)})
 		return
 	}
+	if d.execSymbolOp(in) {
+		return
+	}
 	m := baseMnemonic(in.Insn.Mnemonic)
 	regs := regsOf(in)
 	imms := immsOf(in)
@@ -1168,6 +1171,9 @@ func (d *dctx) exec(in *isa.Inst) {
 		d.notes = append(d.notes, m)
 	default:
 		if d.execSymbolOp(in) {
+			return
+		}
+		if d.execRawFallback(in) {
 			return
 		}
 		if after, ok := strings.CutPrefix(m, "callruntime."); ok {
