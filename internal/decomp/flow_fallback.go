@@ -91,6 +91,7 @@ func (d *dctx) emitCoverage() {
 // block body followed by explicit edges for every successor that is not the
 // next block in the coverage scan.
 func (d *dctx) emitFlatBlock(i int) {
+	defer d.restoreGeneratorRegWrites()
 	b := d.cfg.blocks[i]
 	last := b.insts[len(b.insts)-1]
 	d.emitted[i] = true
@@ -100,6 +101,13 @@ func (d *dctx) emitFlatBlock(i int) {
 		t := d.cfg.blockAtOffset(last.Target)
 		if t < 0 {
 			d.emit(&Comment{Text: fmt.Sprintf("bad jump target %d", last.Target)})
+		} else if normal, _, ok := d.tryGeneratorResumeGuard(i, cond, t, i+1); ok {
+			if normal == i+1 {
+				d.emitFallthrough(i)
+			} else if normal >= 0 {
+				d.emit(d.gotoStmt(normal))
+			}
+			return
 		} else {
 			d.emit(&If{Cond: cond, Then: []Stmt{d.gotoStmt(t)}})
 		}

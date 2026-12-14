@@ -139,16 +139,17 @@ func (d *dctx) suspendGeneratorValue(in *isa.Inst) Expr {
 	return d.acc()
 }
 
-// finishGenerator performs the final generator/async lowering pass over the
-// emitted method body: it removes exact compiler resume guards and drops the
-// marker declarations once nothing references them.
+// finishGenerator performs the generator/async lowering pass over the emitted
+// method body: it removes compiler resume guards, replaces them with explicit
+// markers for the reduced throw()/return() paths, and drops synthetic marker
+// declarations once nothing references them. It runs before the generic
+// cleanup/temp passes so those passes cannot rewrite guard operands first.
 //
-// Residual state-machine semantics: removing `if (1 == $resumeMode) throw X`
-// drops the compiler's `.throw()` injection at that suspension point. The
-// decompiled body reconstructs the normal next() flow and no longer propagates
-// a value injected through generator.throw(). Guards with user statements,
-// non-exact conditions or a non-empty else are left in place so their meaning
-// stays explicit.
+// Residual state-machine semantics: removing a guard for the throw path loses
+// the compiler's `.throw()` injection at that suspension point. The marker
+// comment keeps that path auditable while the normal next() flow stays clean.
+// Guards with user statements, non-exact conditions or a non-empty else are
+// left in place so their meaning stays explicit.
 func (d *dctx) finishGenerator(stmts []Stmt) []Stmt {
 	stmts = d.pruneGeneratorGuards(stmts)
 	if len(d.need) == 0 {
@@ -163,8 +164,8 @@ func (d *dctx) finishGenerator(stmts []Stmt) []Stmt {
 	return stmts
 }
 
-// pruneGeneratorGuards removes exact resume-mode guards from every nested
-// statement list.
+// pruneGeneratorGuards removes compiler resume-mode guards from every nested
+// statement list and leaves a marker comment in their place.
 func (d *dctx) pruneGeneratorGuards(stmts []Stmt) []Stmt {
 	out := make([]Stmt, 0, len(stmts))
 	for _, s := range stmts {
@@ -172,7 +173,8 @@ func (d *dctx) pruneGeneratorGuards(stmts []Stmt) []Stmt {
 		case *If:
 			x.Then = d.pruneGeneratorGuards(x.Then)
 			x.Else = d.pruneGeneratorGuards(x.Else)
-			if isGeneratorResumeGuard(x) {
+			if kind, mode, isConst, ok := classifyGeneratorResumeGuard(x); ok {
+				out = append(out, &Comment{Text: generatorGuardMarker(kind, mode, isConst)})
 				continue
 			}
 		case *While:
@@ -200,60 +202,13 @@ func (d *dctx) pruneGeneratorGuards(stmts []Stmt) []Stmt {
 	return out
 }
 
-// isGeneratorResumeGuard reports whether an if statement is exactly one of the
-// compiler-generated resume dispatch guards:
-//
-//	if (1 == $resumeMode) { throw <suspension result>; }
-//	if (0 == $resumeMode) { return <suspension result>; }
-//
-// Equality may be == or ===, in either operand order, and the else branch may
-// be absent or empty. Any other body, condition or non-empty else is kept.
+// isGeneratorResumeGuard reports whether an if statement is one of the
+// compiler-generated resume dispatch guards. The comparison constant may be
+// any nonnegative mode (even for return, odd for throw); see
+// classifyGeneratorResumeGuard for the exact shape.
 func isGeneratorResumeGuard(s *If) bool {
-	if len(s.Else) != 0 || len(s.Then) != 1 {
-		return false
-	}
-	mode, ok := resumeModeGuardCond(s.Cond)
-	if !ok {
-		return false
-	}
-	switch mode {
-	case 1:
-		t, ok := s.Then[0].(*Throw)
-		return ok && isGeneratorResumeValue(t.Value)
-	case 0:
-		r, ok := s.Then[0].(*Return)
-		return ok && isGeneratorResumeValue(r.Value)
-	}
-	return false
-}
-
-func resumeModeGuardCond(cond Expr) (int64, bool) {
-	b, ok := cond.(*Bin)
-	if !ok || (b.Op != "==" && b.Op != "===") {
-		return 0, false
-	}
-	if mode, ok := resumeModeCompare(b.L, b.R); ok {
-		return mode, true
-	}
-	return resumeModeCompare(b.R, b.L)
-}
-
-func resumeModeCompare(modeExpr, constExpr Expr) (int64, bool) {
-	v, ok := modeExpr.(*Var)
-	if !ok || v.Name != generatorResumeMode {
-		return 0, false
-	}
-	c, ok := constExpr.(*Const)
-	if !ok {
-		return 0, false
-	}
-	switch c.Text {
-	case "0":
-		return 0, true
-	case "1":
-		return 1, true
-	}
-	return 0, false
+	_, _, _, ok := classifyGeneratorResumeGuard(s)
+	return ok
 }
 
 func isGeneratorResumeValue(e Expr) bool {

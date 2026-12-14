@@ -97,6 +97,9 @@ func TestGeneratorAsyncMethodKeepsAwait(t *testing.T) {
 	if strings.Contains(got, "$resume") || strings.Contains(got, "$resumeMode") {
 		t.Fatalf("resume marker leaked into async method:\n%s", got)
 	}
+	if !strings.Contains(got, "generator.throw(): throws the resumed value") {
+		t.Fatalf("async await throw path marker missing:\n%s", got)
+	}
 }
 
 func TestGeneratorAsyncSignature(t *testing.T) {
@@ -130,6 +133,12 @@ func TestGeneratorMethodLowersYields(t *testing.T) {
 	}
 	if !strings.Contains(got, "return") {
 		t.Fatalf("return was lost:\n%s", got)
+	}
+	if gotCount := strings.Count(got, "generator.throw()"); gotCount != 3 {
+		t.Fatalf("throw-path markers = %d, want 3:\n%s", gotCount, got)
+	}
+	if gotCount := strings.Count(got, "generator.return()"); gotCount != 3 {
+		t.Fatalf("return-path markers = %d, want 3:\n%s", gotCount, got)
 	}
 }
 
@@ -339,16 +348,22 @@ func resumeModeCondition(op string, mode int64, reverse bool) Expr {
 
 func TestFinishGeneratorRemovesExactResumeGuards(t *testing.T) {
 	cases := []struct {
-		name string
-		stmt Stmt
+		name   string
+		stmt   Stmt
+		marker string
 	}{
-		{"mode 1 throw resume", &If{Cond: resumeModeCondition("==", 1, true), Then: []Stmt{&Throw{Value: varExpr("$resume")}}}},
-		{"mode 1 strict throw resume", &If{Cond: resumeModeCondition("===", 1, true), Then: []Stmt{&Throw{Value: varExpr("$resume")}}}},
-		{"mode 1 reversed throw resume", &If{Cond: resumeModeCondition("==", 1, false), Then: []Stmt{&Throw{Value: varExpr("$resume")}}}},
-		{"mode 1 reversed strict await", &If{Cond: resumeModeCondition("===", 1, false), Then: []Stmt{&Throw{Value: varExpr("$await0")}}}},
-		{"mode 1 empty else", &If{Cond: resumeModeCondition("==", 1, true), Then: []Stmt{&Throw{Value: varExpr("$resume")}}, Else: []Stmt{}}},
-		{"mode 0 return resume", &If{Cond: resumeModeCondition("==", 0, true), Then: []Stmt{&Return{Value: varExpr("$resume")}}}},
-		{"mode 0 strict reversed await", &If{Cond: resumeModeCondition("===", 0, false), Then: []Stmt{&Return{Value: varExpr("$await2")}}}},
+		{"mode 1 throw resume", &If{Cond: resumeModeCondition("==", 1, true), Then: []Stmt{&Throw{Value: varExpr("$resume")}}}, "generator.throw()"},
+		{"mode 1 strict throw resume", &If{Cond: resumeModeCondition("===", 1, true), Then: []Stmt{&Throw{Value: varExpr("$resume")}}}, "generator.throw()"},
+		{"mode 1 reversed throw resume", &If{Cond: resumeModeCondition("==", 1, false), Then: []Stmt{&Throw{Value: varExpr("$resume")}}}, "generator.throw()"},
+		{"mode 1 reversed strict await", &If{Cond: resumeModeCondition("===", 1, false), Then: []Stmt{&Throw{Value: varExpr("$await0")}}}, "generator.throw()"},
+		{"mode 1 empty else", &If{Cond: resumeModeCondition("==", 1, true), Then: []Stmt{&Throw{Value: varExpr("$resume")}}, Else: []Stmt{}}, "generator.throw()"},
+		{"mode 0 return resume", &If{Cond: resumeModeCondition("==", 0, true), Then: []Stmt{&Return{Value: varExpr("$resume")}}}, "generator.return()"},
+		{"mode 0 strict reversed await", &If{Cond: resumeModeCondition("===", 0, false), Then: []Stmt{&Return{Value: varExpr("$await2")}}}, "generator.return()"},
+		{"mode 2 return await", &If{Cond: resumeModeCondition("==", 2, true), Then: []Stmt{&Return{Value: varExpr("$await2")}}}, "generator.return()"},
+		{"mode 3 throw await", &If{Cond: resumeModeCondition("===", 3, false), Then: []Stmt{&Throw{Value: varExpr("$await3")}}}, "generator.throw()"},
+		{"mode 4 return resume", &If{Cond: resumeModeCondition("==", 4, true), Then: []Stmt{&Return{Value: varExpr("$resume")}}}, "generator.return()"},
+		{"mode 5 throw resume", &If{Cond: resumeModeCondition("==", 5, true), Then: []Stmt{&Throw{Value: varExpr("$resume")}}}, "generator.throw()"},
+		{"corrupted constant throw", &If{Cond: &Bin{Op: "==", L: varExpr("$lex0_2"), R: varExpr("$resumeMode")}, Then: []Stmt{&Throw{Value: varExpr("$await1")}}}, "generator.throw()"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -356,8 +371,15 @@ func TestFinishGeneratorRemovesExactResumeGuards(t *testing.T) {
 			d.need["$resume"] = true
 			d.need["$resumeMode"] = true
 			got := d.finishGenerator([]Stmt{tc.stmt, &ExprStmt{Value: varExpr("keep")}})
-			if want := "keep;\n"; StmtsToString(got) != want {
-				t.Fatalf("statements = %q, want %q", StmtsToString(got), want)
+			text := StmtsToString(got)
+			if !strings.Contains(text, "// "+tc.marker) {
+				t.Fatalf("missing %s marker: %q", tc.marker, text)
+			}
+			if !strings.Contains(text, "keep;\n") {
+				t.Fatalf("real statements were lost: %q", text)
+			}
+			if strings.Contains(text, "$resume") {
+				t.Fatalf("marker variable leaked: %q", text)
 			}
 			if len(d.need) != 0 {
 				t.Fatalf("dangling declarations: %v", d.need)

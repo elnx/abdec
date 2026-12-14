@@ -72,6 +72,9 @@ type dctx struct {
 	generatorPending string
 	generatorAwaitN  int
 	generatorVars    map[string]bool
+	// Bindings saved before storing $resumeMode into a register; restored
+	// after the guard branch is emitted. See generator_state.go.
+	generatorModeSaved map[uint32]Expr
 }
 
 // Method decompiles one method body.
@@ -86,10 +89,10 @@ func Method(f *abc.File, m *abc.Method) (res *Result, err error) {
 		return &Result{}, nil
 	}
 	d := decompileMethod(f, m)
+	d.stmts = d.finishGenerator(d.stmts)
 	d.stmts = cleanup(d.stmts)
 	d.stmts = d.recoverShortCircuit(d.stmts)
 	d.stmts = d.reduceTemps(d.stmts)
-	d.stmts = d.finishGenerator(d.stmts)
 	res = &Result{Stmts: d.stmts, Notes: d.notes}
 	var decls []string
 	// Argument registers (r >= NumVRegs) are bound by the renderer from the
@@ -293,7 +296,10 @@ func (d *dctx) reg(r uint32) Expr {
 	return e
 }
 
-func (d *dctx) setReg(r uint32, e Expr) { d.env.reg[r] = e }
+func (d *dctx) setReg(r uint32, e Expr) {
+	d.trackGeneratorRegWrite(r, e)
+	d.env.reg[r] = e
+}
 
 func (d *dctx) acc() Expr {
 	if d.env.acc == nil {
@@ -449,6 +455,12 @@ func (d *dctx) emitRange(lo, hi int, lp *loop) {
 }
 
 func (d *dctx) emitConditional(b *block, i, hi int, lp *loop, last isa.Inst) int {
+	keepGeneratorMode := false
+	defer func() {
+		if !keepGeneratorMode {
+			d.restoreGeneratorRegWrites()
+		}
+	}()
 	if next, ok := d.recoverShortCircuitCond(i, hi, lp, last); ok {
 		return next
 	}
@@ -460,6 +472,10 @@ func (d *dctx) emitConditional(b *block, i, hi int, lp *loop, last isa.Inst) int
 	if t < 0 {
 		d.emit(&Comment{Text: fmt.Sprintf("bad jump target %d", last.Target)})
 		return -1
+	}
+	if normal, keep, ok := d.tryGeneratorResumeGuard(i, cond, t, f); ok {
+		keepGeneratorMode = keep
+		return normal
 	}
 	// Loop exit / break handling.
 	if lp != nil {
