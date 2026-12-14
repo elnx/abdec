@@ -83,6 +83,7 @@ func Method(f *abc.File, m *abc.Method) (res *Result, err error) {
 	d.stmts = cleanup(d.stmts)
 	d.stmts = d.recoverShortCircuit(d.stmts)
 	d.stmts = d.reduceTemps(d.stmts)
+	d.stmts = d.finishGenerator(d.stmts)
 	res = &Result{Stmts: d.stmts, Notes: d.notes}
 	var decls []string
 	// Argument registers (r >= NumVRegs) are bound by the renderer from the

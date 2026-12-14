@@ -76,3 +76,7 @@ func (d *dctx) suspendGeneratorValue(in *isa.Inst) Expr {
 	}
 	return d.acc()
 }
+
+// finishGenerator performs a final generator/async lowering pass over the
+// emitted method body. The default leaves it unchanged.
+func (d *dctx) finishGenerator(stmts []Stmt) []Stmt { return stmts }
