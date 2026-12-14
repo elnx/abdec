@@ -181,9 +181,10 @@ type File struct {
 	ClassByID    map[uint32]*Class
 	MethodByID   map[uint32]*Method
 
-	strings    map[uint32]string
-	literals   map[uint32][]LiteralValue
-	literalErr map[uint32]error
+	strings     map[uint32]string
+	literals    map[uint32][]LiteralValue
+	literalErr  map[uint32]error
+	moduleCache map[uint32]*ModuleData
 }
 
 // Open parses an ABC file from memory.

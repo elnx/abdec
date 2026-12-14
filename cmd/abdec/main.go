@@ -15,30 +15,33 @@ import (
 	"github.com/elnx/abdec/internal/abc"
 	"github.com/elnx/abdec/internal/decomp"
 	"github.com/elnx/abdec/internal/hap"
+	"github.com/elnx/abdec/internal/native"
 	"github.com/elnx/abdec/internal/project"
 )
 
 var version = "dev"
 
 type abcReport struct {
-	Source   string   `json:"source"`
-	Version  string   `json:"version"`
-	Classes  int      `json:"classes"`
-	Methods  int      `json:"methods"`
-	Files    int      `json:"files"`
-	Warnings []string `json:"warnings,omitempty"`
+	Source        string                `json:"source"`
+	Version       string                `json:"version"`
+	Classes       int                   `json:"classes"`
+	Methods       int                   `json:"methods"`
+	Files         int                   `json:"files"`
+	NativeImports []decomp.NativeImport `json:"native_imports,omitempty"`
+	Warnings      []string              `json:"warnings,omitempty"`
 }
 
 type report struct {
-	Tool      string      `json:"tool"`
-	Version   string      `json:"version"`
-	Input     string      `json:"input"`
-	Kind      string      `json:"kind"`
-	Module    string      `json:"module,omitempty"`
-	Started   string      `json:"started"`
-	ElapsedMS int64       `json:"elapsed_ms"`
-	ABC       []abcReport `json:"abc"`
-	Outputs   []string    `json:"outputs"`
+	Tool       string        `json:"tool"`
+	Version    string        `json:"version"`
+	Input      string        `json:"input"`
+	Kind       string        `json:"kind"`
+	Module     string        `json:"module,omitempty"`
+	Started    string        `json:"started"`
+	ElapsedMS  int64         `json:"elapsed_ms"`
+	ABC        []abcReport   `json:"abc"`
+	NativeLibs []native.Info `json:"native_libs,omitempty"`
+	Outputs    []string      `json:"outputs"`
 }
 
 func main() {
@@ -118,7 +121,7 @@ func decompileABC(data []byte, name string, w *project.Writer, rep *report, modu
 	}
 	rep.ABC = append(rep.ABC, abcReport{
 		Source: name, Version: f.Header.VersionString(), Classes: stats.Classes,
-		Methods: stats.Methods, Files: stats.Files, Warnings: warnings,
+		Methods: stats.Methods, Files: stats.Files, NativeImports: stats.NativeImports, Warnings: warnings,
 	})
 	fmt.Printf("abdec: decompiled %s (abc %s): %d classes, %d methods\n", name, f.Header.VersionString(), stats.Classes, stats.Methods)
 	return nil
@@ -132,6 +135,12 @@ func decompileHAP(p string, w *project.Writer, rep *report, module string) error
 	rep.Module = a.ModuleName
 	if err := a.Extract(w.Root); err != nil {
 		return err
+	}
+	for _, f := range a.Files {
+		low := strings.ToLower(f.Name)
+		if strings.Contains(low, "libs/") && strings.HasSuffix(low, ".so") {
+			rep.NativeLibs = append(rep.NativeLibs, native.Inspect(f.Name, f.Data))
+		}
 	}
 	for _, e := range a.ABCs {
 		if err := decompileABC(e.Data, e.Name, w, rep, a.ModuleName); err != nil {

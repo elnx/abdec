@@ -99,6 +99,42 @@ export class Index {
 }
 ```
 
+### ArkTS 通过 NAPI 调用 native
+
+`import native from 'libnfcprobe.so'` 这类 NAPI 场景会恢复为：
+
+```ts
+// NAPI native module: libnfcprobe.so (used: trigger, version)
+import native from 'libnfcprobe.so';
+
+export class Index {
+  run(...args: any[]): any {
+    let $t0 = native.version();
+    // ...
+    let $t2 = native.trigger();
+    // ...
+  }
+}
+```
+
+处理内容：
+
+- 解析每个 record 的 module record（`moduleRecordIdx`），还原 `ldexternalmodulevar` 槽位到 `native` 等 import 本地名；槽位按 import 表索引（0-based），ABC 12.0.6.0 与 24+ 一致；
+- 兼容旧版 `L&entry/...&;` 描述符与新版 `Lcom.bundle/entry/...;` 描述符的源码路径推导；
+- `.so` / `.dylib` / `.dll` 请求会输出真实 `import` 语句，并通过扫描字节码恢复在 native 对象上实际调用的导出名；
+- `abdec-report.json` 增加：
+  - `abc[].native_imports`：本地名、导入名、`.so`、已使用导出；
+  - `native_libs`：HAP 内 `.so` 列表，以及是否通过 `napi_module_register` / `napi_define_properties` 判定为 NAPI 模块。
+
+native 侧 C/C++ 实现不在 ABC 中，abdec 不会反编译 `.so` 函数体；需要分析 native 漏洞时，可结合 `readelf`、`objdump` 或 Ghidra 对 `.so` 进一步分析。`libnfcprobe.so` 的示例报告：
+
+```json
+"native_libs": [
+  { "path": "libs/arm64-v8a/libc++_shared.so", "napi": false, "module": "c++_shared" },
+  { "path": "libs/arm64-v8a/libnfcprobe.so", "napi": true, "module": "nfcprobe" }
+]
+```
+
 ## 实现概要
 
 ### 1. ABC 文件解析（`internal/abc`）
@@ -158,10 +194,11 @@ python3 tools/genisa.py /path/to/arkcompiler/runtime_core/isa/isa.yaml > interna
 
 ## 支持范围与限制
 
-- **动态 ArkTS ABC**：已用 ABC 24.0.0.0（OpenHarmony 6.x）真机系统应用和 SDK 文件验证。ISA 表同步到 26.0.1.0。
+- **动态 ArkTS ABC**：已用 ABC 24.0.0.0（OpenHarmony 6.x）真机系统应用、SDK 文件以及 ABC 12.0.6.0 的 NAPI PoC 工程验证。ISA 表同步到 26.0.1.0。
 - **静态 libarkfile**：版本字节中的 static 标记会被识别并拒绝，不会误解析。
 - **异常处理**：目前只做了基本的 try/catch 识别，异常表到源码级 `try/catch` 的恢复不完整；部分路径会退化为注释或线性输出。
 - **闭包/装饰器**：`#~@N>#foo`、`$lambda`、`$lex` 等编译器内部命名会保留或清洗为伪变量，不等同于原始源码。
+- **NAPI/native**：只恢复 ArkTS 侧的 import 与调用边界；native 函数体、参数类型和返回值语义在 `.so` 中，不在 ABC 内。
 - **控制流**：不可归约控制流、生成器/异步状态机会输出 `unstructured ...` 注释和保守代码。
 - **不是可编译工程**：类型、可见性、装饰器、泛型、import 关系等元数据在字节码中不完整，输出主要用于阅读、审计和二次分析。
 
@@ -174,6 +211,7 @@ internal/isa/        ISA 表与指令解码
 internal/disasm/     pandasm 风格文本输出（调试/注解用）
 internal/decomp/     基本块、控制流、表达式、源码渲染
 internal/hap/        HAP/HSP 解包
+internal/native/     ELF/NAPI 模块探测
 internal/project/    输出目录管理
 tools/genisa.py      ISA 生成器
 ```

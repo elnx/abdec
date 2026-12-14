@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/elnx/abdec/internal/abc"
+	"github.com/elnx/abdec/internal/isa"
 )
 
 // SourceFile is one generated source file.
@@ -15,11 +16,21 @@ type SourceFile struct {
 	Content []byte
 }
 
+// NativeImport describes an import whose request is a native shared library.
+type NativeImport struct {
+	Local     string   `json:"local"`
+	Import    string   `json:"import,omitempty"`
+	Request   string   `json:"request"`
+	Namespace bool     `json:"namespace,omitempty"`
+	Used      []string `json:"used,omitempty"`
+}
+
 // BuildStats summarizes one ABC decompilation.
 type BuildStats struct {
-	Classes int
-	Methods int
-	Files   int
+	Classes       int
+	Methods       int
+	Files         int
+	NativeImports []NativeImport
 }
 
 // BuildProject groups records by their SOURCE_FILE tag and renders one ArkTS
@@ -58,17 +69,16 @@ func BuildProject(f *abc.File, abcName, defaultModule string) ([]SourceFile, Bui
 	for _, p := range paths {
 		g := groups[p]
 		sort.Slice(g.classes, func(i, j int) bool { return g.classes[i].ID < g.classes[j].ID })
-		var b strings.Builder
-		fmt.Fprintf(&b, "// Decompiled by abdec from %s (abc %s)\n", abcName, f.Header.VersionString())
-		fmt.Fprintf(&b, "// Original source: %s\n", g.path)
-		b.WriteString("// Best-effort reconstruction; the output is not guaranteed to compile.\n\n")
+		nativeImports := collectNativeImports(f, g.classes)
+		stats.NativeImports = appendUniqueImports(stats.NativeImports, nativeImports)
+		var body strings.Builder
 		seen := map[string]int{}
 		for _, c := range g.classes {
 			if len(c.Methods) == 0 && len(c.Fields) == 0 {
 				continue
 			}
 			stats.Classes++
-			renderClass(&b, f, c, seen, &stats)
+			renderClass(&body, f, c, seen, &stats)
 		}
 		// Module initializers become top-level functions.
 		mainCount := 0
@@ -83,15 +93,157 @@ func BuildProject(f *abc.File, abcName, defaultModule string) ([]SourceFile, Bui
 					name = fmt.Sprintf("$moduleMain%d", mainCount)
 				}
 				stats.Methods++
-				fmt.Fprintf(&b, "function %s(...args: any[]): any {\n", name)
-				renderMethodBody(&b, f, m, &stats)
-				b.WriteString("}\n\n")
+				fmt.Fprintf(&body, "function %s(...args: any[]): any {\n", name)
+				renderMethodBody(&body, f, m, &stats)
+				body.WriteString("}\n\n")
 			}
 		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "// Decompiled by abdec from %s (abc %s)\n", abcName, f.Header.VersionString())
+		fmt.Fprintf(&b, "// Original source: %s\n", g.path)
+		b.WriteString("// Best-effort reconstruction; the output is not guaranteed to compile.\n")
+		if len(nativeImports) > 0 {
+			b.WriteString("//\n// Native modules imported by this file are kept as real imports below.\n")
+			b.WriteString("// Their implementations live in the linked .so files and are not part of the ABC.\n")
+		}
+		b.WriteByte('\n')
+		for _, imp := range nativeImports {
+			if len(imp.Used) > 0 {
+				fmt.Fprintf(&b, "// NAPI native module: %s (used: %s)\n", imp.Request, strings.Join(imp.Used, ", "))
+			} else {
+				fmt.Fprintf(&b, "// NAPI native module: %s\n", imp.Request)
+			}
+			switch {
+			case imp.Namespace:
+				fmt.Fprintf(&b, "import * as %s from '%s';\n", imp.Local, imp.Request)
+			case imp.Import == "" || imp.Import == "default":
+				fmt.Fprintf(&b, "import %s from '%s';\n", imp.Local, imp.Request)
+			case imp.Import == imp.Local:
+				fmt.Fprintf(&b, "import { %s } from '%s';\n", imp.Local, imp.Request)
+			default:
+				fmt.Fprintf(&b, "import { %s as %s } from '%s';\n", imp.Import, imp.Local, imp.Request)
+			}
+		}
+		if len(nativeImports) > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(body.String())
 		out = append(out, SourceFile{Path: g.path, Content: []byte(b.String())})
 		stats.Files++
 	}
 	return out, stats, warnings
+}
+
+func collectNativeImports(f *abc.File, classes []*abc.Class) []NativeImport {
+	var out []NativeImport
+	seen := map[string]bool{}
+	for _, c := range classes {
+		md := f.ModuleDataForClass(c)
+		if md == nil {
+			continue
+		}
+		for _, imp := range md.Imports {
+			low := strings.ToLower(imp.Request)
+			if !strings.HasSuffix(low, ".so") && !strings.HasSuffix(low, ".dylib") && !strings.HasSuffix(low, ".dll") {
+				continue
+			}
+			key := imp.LocalName + "\x00" + imp.Request
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			out = append(out, NativeImport{
+				Local:     imp.LocalName,
+				Import:    imp.ImportName,
+				Request:   imp.Request,
+				Namespace: imp.Namespace,
+			})
+		}
+		// Recover property names called on the native import. This is the
+		// ArkTS/NAPI boundary: the implementation itself lives in the .so.
+		used := nativeUsedNames(f, c, md)
+		for i := range out {
+			if names, ok := used[out[i].Local]; ok {
+				out[i].Used = append(out[i].Used, names...)
+			}
+		}
+	}
+	for i := range out {
+		out[i].Used = uniqueStrings(out[i].Used)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Local < out[j].Local })
+	return out
+}
+
+func nativeUsedNames(f *abc.File, c *abc.Class, md *abc.ModuleData) map[string][]string {
+	slots := map[uint8]string{}
+	names := md.ExternalModuleNames()
+	for slot, name := range names {
+		slots[slot] = name
+	}
+	out := map[string][]string{}
+	for _, m := range c.Methods {
+		if m.Code == nil {
+			continue
+		}
+		insts := isa.Decode(m.Code.Bytes)
+		for i := range insts {
+			if insts[i].Insn.Mnemonic != "ldexternalmodulevar" {
+				continue
+			}
+			slot := uint8(firstImm(&insts[i]))
+			local := slots[slot]
+			if local == "" {
+				continue
+			}
+			// The compiler loads the module namespace object, then a property.
+			for j := i + 1; j < len(insts) && j <= i+10; j++ {
+				mn := insts[j].Insn.Mnemonic
+				if mn == "ldobjbyname" || mn == "tryldglobalbyname" {
+					if name := stringOperand(f, m, &insts[j]); name != "" {
+						out[local] = append(out[local], name)
+					}
+					break
+				}
+				if strings.HasPrefix(mn, "call") || insts[j].Insn.Jump || isTerminator(insts[j]) {
+					break
+				}
+			}
+		}
+	}
+	for k := range out {
+		out[k] = uniqueStrings(out[k])
+	}
+	return out
+}
+
+func uniqueStrings(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	sort.Strings(in)
+	out := in[:0]
+	for _, s := range in {
+		if len(out) == 0 || out[len(out)-1] != s {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func appendUniqueImports(dst, src []NativeImport) []NativeImport {
+	seen := map[string]bool{}
+	for _, x := range dst {
+		seen[x.Local+"\x00"+x.Request] = true
+	}
+	for _, x := range src {
+		k := x.Local + "\x00" + x.Request
+		if !seen[k] {
+			seen[k] = true
+			dst = append(dst, x)
+		}
+	}
+	return dst
 }
 
 func classSourcePath(c *abc.Class, module string) string {
@@ -104,6 +256,7 @@ func classSourcePath(c *abc.Class, module string) string {
 		}
 	}
 	raw = strings.ReplaceAll(raw, "\\", "/")
+	raw = strings.Trim(raw, "&")
 	raw = strings.TrimPrefix(raw, "/")
 	raw = path.Clean(raw)
 	if raw == "." || raw == "" || strings.HasPrefix(raw, "../") {
@@ -139,7 +292,7 @@ func classSourcePath(c *abc.Class, module string) string {
 }
 
 func derivePath(desc string, module string) string {
-	d := strings.TrimSuffix(strings.TrimPrefix(desc, "L"), ";")
+	d := strings.Trim(strings.TrimSuffix(strings.TrimPrefix(desc, "L"), ";"), "&")
 	if d == "" || strings.HasPrefix(d, "@") {
 		return ""
 	}
@@ -149,7 +302,14 @@ func derivePath(desc string, module string) string {
 	}
 	for i, p := range parts {
 		if p == "src" && i+1 < len(parts) {
-			return strings.Join(parts[i:], "/") + ".ets"
+			module := ""
+			if i >= 1 {
+				module = parts[i-1]
+			}
+			if module == "" || strings.Contains(module, ".") || module == "src" {
+				module = "entry"
+			}
+			return module + "/" + strings.Join(parts[i:], "/") + ".ets"
 		}
 		if p == "ets" {
 			m := module

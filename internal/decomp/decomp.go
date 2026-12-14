@@ -37,20 +37,22 @@ func (e *env) clone() *env {
 }
 
 type dctx struct {
-	f          *abc.File
-	m          *abc.Method
-	cfg        *cfg
-	env        *env
-	stmts      []Stmt
-	decls      map[string]bool
-	need       map[string]bool
-	used       map[uint32]bool
-	tempN      int
-	loop       *loop
-	emitted    map[int]bool
-	depth      int
-	notes      []string
-	moduleName map[uint8]string
+	f           *abc.File
+	m           *abc.Method
+	cfg         *cfg
+	env         *env
+	stmts       []Stmt
+	decls       map[string]bool
+	need        map[string]bool
+	used        map[uint32]bool
+	tempN       int
+	loop        *loop
+	emitted     map[int]bool
+	depth       int
+	notes       []string
+	moduleName  map[uint8]string
+	localNames  map[uint8]string
+	exportNames map[uint8]string
 }
 
 // Method decompiles one method body.
@@ -65,15 +67,17 @@ func Method(f *abc.File, m *abc.Method) (res *Result, err error) {
 		return &Result{}, nil
 	}
 	d := &dctx{
-		f:          f,
-		m:          m,
-		cfg:        buildCFG(m.Code.Bytes),
-		env:        &env{reg: map[uint32]Expr{}, lex: [][]Expr{{}}},
-		decls:      map[string]bool{},
-		need:       map[string]bool{},
-		used:       map[uint32]bool{},
-		emitted:    map[int]bool{},
-		moduleName: collectModuleNames(f, m),
+		f:           f,
+		m:           m,
+		cfg:         buildCFG(m.Code.Bytes),
+		env:         &env{reg: map[uint32]Expr{}, lex: [][]Expr{{}}},
+		decls:       map[string]bool{},
+		need:        map[string]bool{},
+		used:        map[uint32]bool{},
+		emitted:     map[int]bool{},
+		moduleName:  collectModuleNames(f, m),
+		localNames:  collectLocalModuleNames(f, m),
+		exportNames: collectExportNames(f, m),
 	}
 	d.emitRange(0, len(d.cfg.blocks), nil)
 	d.stmts = cleanup(d.stmts)
@@ -119,6 +123,13 @@ func appendUnique(list []string, s string) []string {
 
 func collectModuleNames(f *abc.File, m *abc.Method) map[uint8]string {
 	out := map[uint8]string{}
+	if c := f.ClassAt(m.ClassID); c != nil {
+		if md := f.ModuleDataForClass(c); md != nil {
+			for slot, name := range md.ExternalModuleNames() {
+				out[slot] = name
+			}
+		}
+	}
 	insts := isa.Decode(m.Code.Bytes)
 	for i := 0; i < len(insts); i++ {
 		name := insts[i].Insn.Mnemonic
@@ -173,6 +184,36 @@ func (d *dctx) setLet(name string, e Expr) {
 	d.emit(&Let{Name: name, Value: e, Decl: true})
 }
 
+func collectLocalModuleNames(f *abc.File, m *abc.Method) map[uint8]string {
+	if c := f.ClassAt(m.ClassID); c != nil {
+		if md := f.ModuleDataForClass(c); md != nil {
+			return md.LocalExportNames()
+		}
+	}
+	return nil
+}
+
+func collectExportNames(f *abc.File, m *abc.Method) map[uint8]string {
+	out := map[uint8]string{}
+	if c := f.ClassAt(m.ClassID); c != nil {
+		if md := f.ModuleDataForClass(c); md != nil {
+			for i, ex := range md.Exports {
+				if i > 255 {
+					break
+				}
+				name := ex.ExportName
+				if name == "" {
+					name = ex.LocalName
+				}
+				if name != "" {
+					out[uint8(i)] = name
+				}
+			}
+		}
+	}
+	return out
+}
+
 func (d *dctx) regName(r uint32) string { return regName(d.m, r) }
 
 func regName(m *abc.Method, r uint32) string {
@@ -202,6 +243,17 @@ func (d *dctx) acc() Expr {
 }
 
 func (d *dctx) setAcc(e Expr) { d.env.acc = e }
+
+func (d *dctx) callWithReceiver(callee, recv Expr, args []Expr) Expr {
+	switch callee.(type) {
+	case *Prop, *Index:
+		return d.call(callee, args)
+	}
+	if recv == nil {
+		return d.call(callee, args)
+	}
+	return d.call(&Prop{Obj: callee, Name: "call"}, append([]Expr{recv}, args...))
+}
 
 func (d *dctx) call(callee Expr, args []Expr) Expr {
 	name := d.temp()
@@ -737,11 +789,17 @@ func (d *dctx) exec(in *isa.Inst) {
 		}
 	case "stmodulevar":
 		idx := firstImm(in)
-		d.need["$module"] = true
-		d.assign(&Index{Obj: varExpr("$module"), Idx: intExpr(int64(idx))}, d.acc())
+		if name, ok := d.exportNames[uint8(idx)]; ok && name != "" {
+			d.assign(&Prop{Obj: varExpr("exports"), Name: name}, d.acc())
+		} else {
+			d.need["$module"] = true
+			d.assign(&Index{Obj: varExpr("$module"), Idx: intExpr(int64(idx))}, d.acc())
+		}
 	case "ldlocalmodulevar":
 		idx := firstImm(in)
-		if name, ok := d.moduleName[uint8(idx)]; ok && name != "" {
+		if name, ok := d.localNames[uint8(idx)]; ok && name != "" {
+			d.setAcc(varExpr(name))
+		} else if name, ok := d.moduleName[uint8(idx)]; ok && name != "" {
 			d.setAcc(varExpr(name))
 		} else {
 			d.need["$module"] = true
@@ -818,14 +876,24 @@ func (d *dctx) exec(in *isa.Inst) {
 		d.setAcc(&Prop{Obj: d.acc(), Name: d.stringID(in)})
 
 	case "callarg0", "callarg1", "callarg2", "callarg3",
-		"callargs0", "callargs1", "callargs2", "callargs3",
-		"callthis0", "callthis1", "callthis2", "callthis3":
+		"callargs0", "callargs1", "callargs2", "callargs3":
 		callee := d.acc()
 		var args []Expr
 		for _, r := range regs {
 			args = append(args, d.reg(r))
 		}
 		d.setAcc(d.call(callee, args))
+	case "callthis0", "callthis1", "callthis2", "callthis3":
+		callee := d.acc()
+		var args []Expr
+		for _, r := range regs[1:] {
+			args = append(args, d.reg(r))
+		}
+		var recv Expr
+		if len(regs) > 0 {
+			recv = d.reg(regs[0])
+		}
+		d.setAcc(d.callWithReceiver(callee, recv, args))
 
 	case "callrange", "callargsrange":
 		callee := d.acc()
@@ -841,7 +909,7 @@ func (d *dctx) exec(in *isa.Inst) {
 		for i := 1; i <= count; i++ {
 			args = append(args, d.reg(start+uint32(i)))
 		}
-		d.setAcc(d.call(d.reg(start), args))
+		d.setAcc(d.callWithReceiver(d.acc(), d.reg(start), args))
 
 	case "callthis0withname", "callthis1withname", "callthis2withname", "callthis3withname",
 		"callthisrangewithname":

@@ -417,7 +417,7 @@ func TypeName(id uint32) string {
 // ArkTSClassName extracts the source-level class name from a JVM-style
 // descriptor such as Lcom/example/Foo;.
 func ArkTSClassName(desc string) string {
-	d := strings.TrimSuffix(strings.TrimPrefix(desc, "L"), ";")
+	d := strings.Trim(strings.TrimSuffix(strings.TrimPrefix(desc, "L"), ";"), "&")
 	if i := strings.LastIndexByte(d, '/'); i >= 0 {
 		d = d[i+1:]
 	}
