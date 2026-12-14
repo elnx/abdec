@@ -140,6 +140,7 @@ type Method struct {
 	AccessFlags uint32
 	SourceLang  uint8
 	DebugInfoID uint32
+	DebugInfo   *DebugInfo
 	Code        *Code
 	Proto       *Proto
 	External    bool

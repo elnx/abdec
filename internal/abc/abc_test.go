@@ -85,6 +85,7 @@ func FuzzOpen(f *testing.F) {
 	}
 	f.Add(data)
 	f.Add(buildCyclicFieldABC())
+	f.Add(buildDebugInfoABC().data)
 	f.Fuzz(func(t *testing.T, data []byte) {
 		file, err := Open(data)
 		if err != nil {
@@ -96,6 +97,14 @@ func FuzzOpen(f *testing.F) {
 			}
 			for _, m := range c.Methods {
 				_ = m.Code
+				_ = m.DebugInfo
+				_ = m.ParamNames()
+				_, _ = m.LineForPC(0)
+				if di := m.DebugInfo; di != nil {
+					_ = di.Lines
+					_ = di.Locals
+					_ = di.Warnings
+				}
 			}
 		}
 	})

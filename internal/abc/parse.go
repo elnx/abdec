@@ -291,6 +291,9 @@ func (f *File) parseMethod(classID uint32, id uint32) (m *Method, err error) {
 	if m.ProtoID != invalidIndex16 && f.IsValidEntity(m.ProtoID) {
 		m.Proto = f.parseProto(m.ProtoID)
 	}
+	if m.DebugInfoID != 0 {
+		m.DebugInfo = f.parseDebugInfo(m.DebugInfoID)
+	}
 	return m, nil
 }
 
