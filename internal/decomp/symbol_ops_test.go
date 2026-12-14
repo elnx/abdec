@@ -1,6 +1,7 @@
 package decomp
 
 import (
+	"encoding/binary"
 	"os"
 	"strings"
 	"testing"
@@ -141,15 +142,17 @@ func TestLexGuardAfterRegisterStore(t *testing.T) {
 	}
 }
 
-func TestUnresolvedCaptureIsExplicitlyInitialized(t *testing.T) {
-	// run's environment is created by func_main_0; the slot name is
-	// ambiguous within the class, so it stays unresolved but initialized.
+// TestDefiningMethodNamesCapturedEnv checks that a closure decompiled on its
+// own resolves its captured slot through the environment of the method that
+// defines it: func_main_0 creates a named environment and defines run inside
+// it, so run's captured slot is makeAdder even without a hole guard of its own.
+func TestDefiningMethodNamesCapturedEnv(t *testing.T) {
 	out := decompileSymbolFixtureMethod(t, closureFixturePath, "run")
-	if !strings.Contains(out, "let $lex0_0 = undefined;") {
-		t.Fatalf("unresolved capture is not explicitly initialized:\n%s", out)
+	if !strings.Contains(out, "makeAdder") {
+		t.Fatalf("defining method's capture name missing from output:\n%s", out)
 	}
-	if strings.Contains(out, "let $lex0_0: any;") {
-		t.Fatalf("dangling capture declaration remained:\n%s", out)
+	if strings.Contains(out, "$lex") {
+		t.Fatalf("unresolved lexical slot left in output:\n%s", out)
 	}
 }
 
@@ -199,5 +202,285 @@ func TestReceiverIsNeverAnAssignmentTarget(t *testing.T) {
 	}
 	if !strings.Contains(out, "return this;") {
 		t.Fatalf("receiver read was not renamed:\n%s", out)
+	}
+}
+
+// lexSlotFixtureMethod is one method of the synthetic closure-capture fixture.
+type lexSlotFixtureMethod struct {
+	name     string
+	code     []byte
+	numVRegs uint32
+	numArgs  uint32
+}
+
+// Synthetic bytecode for the closure-capture tests. The encodings come from the
+// ISA table: newlexenv (0x09), ldlexvar (0x3c) and stlexvar (0x3d) with level
+// and slot packed into nibbles, lda (0x60), sta (0x61), definefunc (0x33),
+// throw.undefinedifholewithname (0xfe09 plus a 16-bit string id) and return
+// (0x64).
+func lexNewEnv(size int) []byte { return []byte{0x09, byte(size)} }
+
+func lexLdLexVar(level, slot int) []byte { return []byte{0x3c, byte(level | slot<<4)} }
+
+func lexStLexVar(level, slot int) []byte { return []byte{0x3d, byte(level | slot<<4)} }
+
+func lexLda(reg int) []byte { return []byte{0x60, byte(reg)} }
+
+func lexSta(reg int) []byte { return []byte{0x61, byte(reg)} }
+
+func lexRet() []byte { return []byte{0x64} }
+
+func lexHoleGuard(stringID int) []byte {
+	return []byte{0xfe, 0x09, byte(stringID), byte(stringID >> 8)}
+}
+
+// lexDefineFunc builds definefunc referencing an entry of the fixture id table;
+// entry 2+i resolves to method i.
+func lexDefineFunc(index int) []byte {
+	return []byte{0x33, 0x00, byte(index), byte(index >> 8), 0x00}
+}
+
+func lexConcat(parts ...[]byte) []byte {
+	var out []byte
+	for _, p := range parts {
+		out = append(out, p...)
+	}
+	return out
+}
+
+// lexSlotFixtureFile assembles a minimal in-memory ABC file whose single class
+// holds the given methods. The capture scan only needs method bytecode, the
+// id-to-entity table and the string table, so the fixture is built here instead
+// of requiring an es2abc toolchain at test time. Id entries 0 and 1 are the
+// strings "captured" and "other"; entry 2+i resolves to method i, which is what
+// definefunc operands reference.
+func lexSlotFixtureFile(t *testing.T, methods ...lexSlotFixtureMethod) (*abc.File, *abc.Class) {
+	t.Helper()
+	const (
+		indexOff = 0x20
+		captured = 0x60
+		other    = 0x70
+	)
+	data := make([]byte, 0x80)
+	putString := func(off int, s string) {
+		data[off] = byte(len(s)<<1 | 1) // uleb tag: UTF-16 length plus ASCII flag
+		copy(data[off+1:], s)
+	}
+	putString(captured, "captured")
+	putString(other, "other")
+	binary.LittleEndian.PutUint32(data[indexOff:], captured)
+	binary.LittleEndian.PutUint32(data[indexOff+4:], other)
+
+	c := &abc.Class{Name: "lexslot"}
+	byOffset := map[uint32]*abc.Method{}
+	for i, fm := range methods {
+		m := &abc.Method{
+			ID:      uint32(i),
+			ClassID: 0,
+			Name:    fm.name,
+			Code: &abc.Code{
+				NumVRegs: fm.numVRegs,
+				NumArgs:  fm.numArgs,
+				CodeSize: uint32(len(fm.code)),
+				Bytes:    fm.code,
+			},
+		}
+		c.Methods = append(c.Methods, m)
+		off := uint32(0x1000 + i*0x10)
+		binary.LittleEndian.PutUint32(data[indexOff+8+i*4:], off)
+		byOffset[off] = m
+	}
+	f := &abc.File{
+		Data:         data,
+		Header:       abc.Header{FileSize: uint32(len(data))},
+		IndexHeaders: []abc.IndexHeader{{Start: 0, End: 0x100, MethodIdxOff: indexOff, MethodIdxSize: 16}},
+		Classes:      []*abc.Class{c},
+		ClassByID:    map[uint32]*abc.Class{0: c},
+		MethodByID:   byOffset,
+	}
+	return f, c
+}
+
+// lexCaptureSlot returns the name recorded for one slot of a method's captured
+// environment, failing the test when the chain is missing.
+func lexCaptureSlot(t *testing.T, info *classLexInfo, m *abc.Method, level, slot int) string {
+	t.Helper()
+	chain := info.captures[m.ID]
+	if chain == nil || level >= len(chain.levels) {
+		t.Fatalf("no captured chain level %d for %s", level, m.Name)
+	}
+	return chain.levels[level][slot]
+}
+
+// lexSlotRead resolves one captured read through a dctx that only knows the
+// method being decompiled, mirroring a standalone decompilation.
+func lexSlotRead(f *abc.File, m *abc.Method, level, slot int) (*dctx, string) {
+	d := newTestDctx()
+	d.f, d.m = f, m
+	d.loadLexVar(testInst(0x003c, immOperand(uint64(level)), immOperand(uint64(slot))))
+	return d, StmtsToString(d.stmts)
+}
+
+// TestCapturedRegisterNameFromDefiningMethod covers the WeChat shape: the
+// defining method stores one of its parameters into the environment it creates,
+// and the lambda it defines reads that slot without a hole guard of its own.
+func TestCapturedRegisterNameFromDefiningMethod(t *testing.T) {
+	outer := lexConcat(lexNewEnv(1), lexLda(8), lexStLexVar(0, 0), lexDefineFunc(3), lexRet())
+	inner := lexConcat(lexLdLexVar(0, 0), lexRet())
+	f, c := lexSlotFixtureFile(t,
+		lexSlotFixtureMethod{name: "#~@1>#outer", code: outer, numVRegs: 5},
+		lexSlotFixtureMethod{name: "#~@1>@2**#inner", code: inner, numVRegs: 2},
+	)
+	info := buildClassLexInfo(f, c)
+	if got := lexCaptureSlot(t, info, c.Methods[1], 0, 0); got != "a3" {
+		t.Fatalf("captured slot = %q, want a3", got)
+	}
+	d, stmts := lexSlotRead(f, c.Methods[1], 0, 0)
+	if got, want := exprString(d.acc()), "a3"; got != want {
+		t.Fatalf("captured read = %s, want %s", got, want)
+	}
+	if strings.Contains(stmts, "$lex") {
+		t.Fatalf("unresolved capture declaration for a named slot:\n%s", stmts)
+	}
+}
+
+// TestCapturedNameCollidesWithTargetArgument covers a capture named after the
+// defining method's register that is also one of the target method's own
+// arguments. The lambda's own a3 is its inferred receiver, so emitting the
+// captured a3 would be rewritten to this. The slot must stay explicit instead.
+func TestCapturedNameCollidesWithTargetArgument(t *testing.T) {
+	outer := lexConcat(lexNewEnv(1), lexLda(8), lexStLexVar(0, 0), lexDefineFunc(3), lexRet())
+	inner := lexConcat(lexLdLexVar(0, 0), lexRet())
+	f, c := lexSlotFixtureFile(t,
+		lexSlotFixtureMethod{name: "#~@1>#outer", code: outer, numVRegs: 5, numArgs: 5},
+		lexSlotFixtureMethod{name: "#~@1>@2**#inner", code: inner, numVRegs: 5, numArgs: 4},
+	)
+	// The defining method's capture is still traced correctly; only emitting a
+	// name that the lambda itself binds is unsafe.
+	info := buildClassLexInfo(f, c)
+	if got := lexCaptureSlot(t, info, c.Methods[1], 0, 0); got != "a3" {
+		t.Fatalf("captured slot = %q, want a3", got)
+	}
+	d, stmts := lexSlotRead(f, c.Methods[1], 0, 0)
+	if got, want := exprString(d.acc()), "$lex0_0"; got != want {
+		t.Fatalf("colliding capture = %s, want %s", got, want)
+	}
+	if !strings.Contains(stmts, "let $lex0_0 = undefined;") {
+		t.Fatalf("colliding capture is not explicitly initialized:\n%s", stmts)
+	}
+	res, err := Method(f, c.Methods[1])
+	if err != nil {
+		t.Fatalf("decompile colliding lambda: %v", err)
+	}
+	out := StmtsToString(res.Stmts)
+	if strings.Contains(out, "a3") || strings.Contains(out, "this(") {
+		t.Fatalf("colliding capture leaked into the lambda body:\n%s", out)
+	}
+	if !strings.Contains(out, "$lex0_0") {
+		t.Fatalf("colliding capture lost its explicit placeholder:\n%s", out)
+	}
+}
+
+// TestUnrelatedGuardDoesNotNameCapture checks that another method using the same
+// environment level and slot cannot rename a lambda's capture: its hole guard
+// names its own binding, not the lambda's.
+func TestUnrelatedGuardDoesNotNameCapture(t *testing.T) {
+	outer := lexConcat(lexNewEnv(1), lexLda(8), lexStLexVar(0, 0), lexDefineFunc(3), lexRet())
+	inner := lexConcat(lexLdLexVar(0, 0), lexRet())
+	unrelated := lexConcat(lexLdLexVar(0, 0), lexSta(0), lexHoleGuard(1), lexRet())
+	f, c := lexSlotFixtureFile(t,
+		lexSlotFixtureMethod{name: "#~@1>#outer", code: outer, numVRegs: 5},
+		lexSlotFixtureMethod{name: "#~@1>@2**#inner", code: inner, numVRegs: 2},
+		lexSlotFixtureMethod{name: "#~@1>#other", code: unrelated, numVRegs: 2},
+	)
+	info := buildClassLexInfo(f, c)
+	if got := lexCaptureSlot(t, info, c.Methods[1], 0, 0); got != "a3" {
+		t.Fatalf("captured slot = %q, want a3", got)
+	}
+	d, _ := lexSlotRead(f, c.Methods[1], 0, 0)
+	if got, want := exprString(d.acc()), "a3"; got != want {
+		t.Fatalf("captured read = %s, want %s", got, want)
+	}
+	if info.captures[c.Methods[2].ID] != nil {
+		t.Fatalf("unrelated method gained a captured chain")
+	}
+}
+
+// TestGuardValueCapturedByLambda checks that a value named by a hole guard in
+// the defining method keeps that name when it is stored into the environment a
+// lambda closes over.
+func TestGuardValueCapturedByLambda(t *testing.T) {
+	outer := lexConcat(
+		lexNewEnv(1),
+		lexLdLexVar(1, 0),
+		lexSta(0),
+		lexHoleGuard(0),
+		lexLda(0),
+		lexStLexVar(0, 0),
+		lexDefineFunc(3),
+		lexRet(),
+	)
+	inner := lexConcat(lexLdLexVar(0, 0), lexRet())
+	f, c := lexSlotFixtureFile(t,
+		lexSlotFixtureMethod{name: "#~@1>#outer", code: outer, numVRegs: 3},
+		lexSlotFixtureMethod{name: "#~@1>@2**#inner", code: inner, numVRegs: 2},
+	)
+	info := buildClassLexInfo(f, c)
+	if got := lexCaptureSlot(t, info, c.Methods[1], 0, 0); got != "captured" {
+		t.Fatalf("captured slot = %q, want captured", got)
+	}
+	d, stmts := lexSlotRead(f, c.Methods[1], 0, 0)
+	if got, want := exprString(d.acc()), "captured"; got != want {
+		t.Fatalf("captured read = %s, want %s", got, want)
+	}
+	if strings.Contains(stmts, "$lex") {
+		t.Fatalf("unresolved capture declaration for a named slot:\n%s", stmts)
+	}
+}
+
+// TestUnknownCaptureStaysExplicit checks that a slot whose value the defining
+// method never names stays unresolved and is still explicitly initialized.
+func TestUnknownCaptureStaysExplicit(t *testing.T) {
+	outer := lexConcat(lexNewEnv(2), lexDefineFunc(3), lexRet())
+	inner := lexConcat(lexLdLexVar(0, 1), lexRet())
+	f, c := lexSlotFixtureFile(t,
+		lexSlotFixtureMethod{name: "#~@1>#outer", code: outer, numVRegs: 2},
+		lexSlotFixtureMethod{name: "#~@1>@2**#inner", code: inner, numVRegs: 2},
+	)
+	info := buildClassLexInfo(f, c)
+	if got := lexCaptureSlot(t, info, c.Methods[1], 0, 1); got != "" {
+		t.Fatalf("unknown slot resolved to %q", got)
+	}
+	d, stmts := lexSlotRead(f, c.Methods[1], 0, 1)
+	if got, want := exprString(d.acc()), "$lex0_1"; got != want {
+		t.Fatalf("unknown read = %s, want %s", got, want)
+	}
+	if !strings.Contains(stmts, "let $lex0_1 = undefined;") {
+		t.Fatalf("unknown capture is not explicitly initialized:\n%s", stmts)
+	}
+}
+
+// TestNestedCapturePropagates checks that a capture read by an intermediate
+// lambda and stored into a deeper environment keeps its name for the innermost
+// lambda.
+func TestNestedCapturePropagates(t *testing.T) {
+	outer := lexConcat(lexNewEnv(1), lexLda(8), lexStLexVar(0, 0), lexDefineFunc(3), lexRet())
+	mid := lexConcat(lexNewEnv(1), lexLdLexVar(1, 0), lexStLexVar(0, 0), lexDefineFunc(4), lexRet())
+	leaf := lexConcat(lexLdLexVar(0, 0), lexRet())
+	f, c := lexSlotFixtureFile(t,
+		lexSlotFixtureMethod{name: "#~@1>#outer", code: outer, numVRegs: 5},
+		lexSlotFixtureMethod{name: "#~@1>@2*#mid", code: mid, numVRegs: 2},
+		lexSlotFixtureMethod{name: "#~@1>@2**#leaf", code: leaf, numVRegs: 2},
+	)
+	info := buildClassLexInfo(f, c)
+	if got := lexCaptureSlot(t, info, c.Methods[2], 0, 0); got != "a3" {
+		t.Fatalf("nested captured slot = %q, want a3", got)
+	}
+	d, stmts := lexSlotRead(f, c.Methods[2], 0, 0)
+	if got, want := exprString(d.acc()), "a3"; got != want {
+		t.Fatalf("nested captured read = %s, want %s", got, want)
+	}
+	if strings.Contains(stmts, "$lex") {
+		t.Fatalf("unresolved capture declaration for a nested slot:\n%s", stmts)
 	}
 }
