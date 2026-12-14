@@ -11,6 +11,7 @@ import (
 const (
 	lazyImportFixturePath = "../../testdata/lazy_import.abc"
 	closureFixturePath    = "../../testdata/closure.abc"
+	lexGuardFixturePath   = "../../testdata/lexguard.abc"
 )
 
 func openSymbolFixture(t *testing.T, path string) *abc.File {
@@ -124,6 +125,19 @@ func TestNewLexEnvWithNameResolvesCaptures(t *testing.T) {
 	}
 	if strings.Contains(out, "newlexenvwithname") {
 		t.Fatalf("unhandled newlexenvwithname in output:\n%s", out)
+	}
+}
+
+// TestLexGuardAfterRegisterStore covers the release-compiler shape
+// `ldlexvar; sta vN; throw.undefinedifholewithname`, where the guard no longer
+// immediately follows the captured read.
+func TestLexGuardAfterRegisterStore(t *testing.T) {
+	out := decompileSymbolFixtureMethod(t, lexGuardFixturePath, "inner")
+	if !strings.Contains(out, "captured") {
+		t.Fatalf("guard name after register store was not resolved:\n%s", out)
+	}
+	if strings.Contains(out, "$lex") {
+		t.Fatalf("unresolved lexical slot left in output:\n%s", out)
 	}
 }
 

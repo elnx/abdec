@@ -269,25 +269,59 @@ func (d *dctx) loadLexVar(in *isa.Inst) {
 }
 
 // lexSlotGuardName returns the binding name from the
-// throw.undefinedifholewithname instruction that immediately follows a
-// captured-variable read, if any.
+// throw.undefinedifholewithname instruction that follows a captured-variable
+// read. The compiler may move the read into a register first (`ldlexvar; sta;
+// throw.undefinedifholewithname`), so the scan looks a few instructions ahead
+// and stops at any control-flow boundary or another environment access.
 func (d *dctx) lexSlotGuardName(in *isa.Inst) string {
-	if d.f == nil || d.m == nil || d.m.Code == nil || in.Insn == nil {
+	if d.f == nil || d.m == nil || d.m.Code == nil || in.Insn == nil || d.cfg == nil {
 		return ""
 	}
-	start := in.Offset + int(in.Insn.Size)
-	code := d.m.Code.Bytes
-	if start <= 0 || start >= len(code) {
+	// byOffset only indexes block starts, so locate the block that contains
+	// this instruction with a binary search over the sorted starts.
+	lo, hi := 0, len(d.cfg.blocks)
+	for lo < hi {
+		mid := (lo + hi) / 2
+		if d.cfg.blocks[mid].start <= in.Offset {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	bi := lo - 1
+	if bi < 0 || in.Offset >= d.cfg.blocks[bi].end {
 		return ""
 	}
-	next := isa.Decode(code[start:])
-	if len(next) == 0 || next[0].Insn == nil {
+	blk := d.cfg.blocks[bi]
+	at := -1
+	for i := range blk.insts {
+		if blk.insts[i].Offset == in.Offset {
+			at = i
+			break
+		}
+	}
+	if at < 0 {
 		return ""
 	}
-	if baseMnemonic(next[0].Insn.Mnemonic) != "throw.undefinedifholewithname" {
-		return ""
+	for i, n := at+1, 0; i < len(blk.insts) && n < 8; i, n = i+1, n+1 {
+		next := &blk.insts[i]
+		if next.Insn == nil {
+			return ""
+		}
+		m := baseMnemonic(next.Insn.Mnemonic)
+		if m == "throw.undefinedifholewithname" {
+			return stringOperand(d.f, d.m, next)
+		}
+		if next.Insn.Jump || isReturn(m) {
+			return ""
+		}
+		switch m {
+		case "throw", "rethrow", "throw.undefinedifhole",
+			"ldlexvar", "stlexvar", "newlexenv", "newlexenvwithname", "poplexenv":
+			return ""
+		}
 	}
-	return stringOperand(d.f, d.m, &next[0])
+	return ""
 }
 
 // storeLexVar writes the accumulator (or the deprecated encoding's register)
