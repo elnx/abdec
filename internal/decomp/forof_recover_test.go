@@ -163,3 +163,138 @@ func TestForOfRejectsGenericWhileTrue(t *testing.T) {
 		t.Fatalf("generic while(true) mutated statements: %d", len(d.stmts))
 	}
 }
+
+func forOfDirectNextBody(call *Call, resultName string) []Stmt {
+	return []Stmt{
+		&Let{Name: resultName, Value: call, Decl: true},
+		&If{
+			Cond: &Un{Op: "!!", X: &Prop{Obj: varExpr(resultName), Name: "done"}},
+			Then: []Stmt{&Break{}},
+		},
+		&Assign{
+			Target: varExpr("acc"),
+			Value:  &Bin{Op: "+", L: &Prop{Obj: varExpr(resultName), Name: "value"}, R: varExpr("acc")},
+		},
+	}
+}
+
+func checkForOfRecovered(t *testing.T, out Stmt, wantIterable string) *ForOf {
+	t.Helper()
+	loop, ok := out.(*ForOf)
+	if !ok {
+		t.Fatalf("for-of not recovered: %T", out)
+	}
+	if got := exprString(loop.Iterable); got != wantIterable {
+		t.Fatalf("iterable = %s, want %s", got, wantIterable)
+	}
+	body := StmtsToString(loop.Body)
+	if !strings.Contains(body, "acc = v + acc;") {
+		t.Fatalf("value extraction not rewritten:\n%s", body)
+	}
+	for _, bad := range []string{"getiterator", "getIterator", "$t", ".next", ".call", ".done"} {
+		if strings.Contains(body, bad) {
+			t.Fatalf("protocol leftover %q in body:\n%s", bad, body)
+		}
+	}
+	return loop
+}
+
+func TestForOfDirectNextShapeA(t *testing.T) {
+	call := &Call{Callee: &Prop{Obj: &Raw{Text: "getiterator(xs, 0)"}, Name: "next"}}
+	d := &dctx{stmts: []Stmt{
+		&Let{Name: "$t0", Value: &Raw{Text: "getiterator(xs, 0)"}, Decl: true},
+		&Let{Name: "v3", Decl: true},
+	}}
+	st := &While{Body: forOfDirectNextBody(call, "$t1")}
+	out := d.recoverForOf(st)
+	checkForOfRecovered(t, out, "xs")
+	if len(d.stmts) != 1 {
+		t.Fatalf("expected setup removed and declaration kept, got %d statements:\n%s", len(d.stmts), StmtsToString(d.stmts))
+	}
+	if _, ok := d.stmts[0].(*Let); !ok {
+		t.Fatalf("wrong statement kept: %T", d.stmts[0])
+	}
+}
+
+func TestForOfDirectNextShapeBOneArgCapitalized(t *testing.T) {
+	d := &dctx{stmts: []Stmt{
+		&Let{Name: "$it", Value: &Raw{Text: "getIterator(xs)"}, Decl: true},
+	}}
+	call := &Call{Callee: &Prop{Obj: varExpr("$it"), Name: "next"}}
+	st := &While{Body: forOfDirectNextBody(call, "$r")}
+	out := d.recoverForOf(st)
+	checkForOfRecovered(t, out, "xs")
+	if len(d.stmts) != 0 {
+		t.Fatalf("setup binding not removed:\n%s", StmtsToString(d.stmts))
+	}
+}
+
+func TestForOfDirectNextIteratorInsideLoop(t *testing.T) {
+	d := &dctx{stmts: []Stmt{
+		&Let{Name: "$keep", Value: &Raw{Text: "getiterator(other, 0)"}, Decl: true},
+	}}
+	call := &Call{Callee: &Prop{Obj: varExpr("$it"), Name: "next"}}
+	body := append([]Stmt{
+		&Let{Name: "$it", Value: &Raw{Text: "getIterator(xs)"}, Decl: true},
+	}, forOfDirectNextBody(call, "$r")...)
+	st := &While{Body: body}
+	out := d.recoverForOf(st)
+	checkForOfRecovered(t, out, "xs")
+	if len(d.stmts) != 1 || exprString(d.stmts[0].(*Let).Value) != "getiterator(other, 0)" {
+		t.Fatalf("unrelated setup statement changed:\n%s", StmtsToString(d.stmts))
+	}
+}
+
+func TestForOfDirectNextRawInsideLoopNoSetup(t *testing.T) {
+	d := &dctx{}
+	call := &Call{Callee: &Prop{Obj: &Raw{Text: "getIterator(xs)"}, Name: "next"}}
+	st := &While{Body: forOfDirectNextBody(call, "$r")}
+	out := d.recoverForOf(st)
+	checkForOfRecovered(t, out, "xs")
+	if len(d.stmts) != 0 {
+		t.Fatalf("unexpected setup mutation:\n%s", StmtsToString(d.stmts))
+	}
+}
+
+func TestForOfRefusesLeftoverProtocolCall(t *testing.T) {
+	call := &Call{Callee: &Prop{Obj: varExpr("$it"), Name: "next"}}
+	d := &dctx{stmts: []Stmt{
+		&Let{Name: "$it", Value: &Raw{Text: "getIterator(xs)"}, Decl: true},
+	}}
+	body := forOfDirectNextBody(call, "$r")
+	body = append(body, &ExprStmt{Value: &Call{Callee: &Prop{Obj: varExpr("obj"), Name: "next"}}})
+	st := &While{Body: body}
+	if got := d.recoverForOf(st); got != st {
+		t.Fatalf("loop with leftover .next was rewritten: %T", got)
+	}
+	if len(d.stmts) != 1 {
+		t.Fatalf("setup statement mutated on refusal: %d", len(d.stmts))
+	}
+}
+
+func TestForInCapitalizedHelpers(t *testing.T) {
+	d := &dctx{}
+	body := []Stmt{
+		&Let{Name: "$it", Value: &Raw{Text: "getPropIterator(obj)"}, Decl: true},
+		&Let{Name: "$k", Value: &Raw{Text: "getNextPropName($it)"}, Decl: true},
+		&If{
+			Cond: &Bin{Op: "==", L: &Const{Text: "undefined"}, R: varExpr("$k")},
+			Then: []Stmt{&Break{}},
+		},
+		&Assign{
+			Target: varExpr("acc"),
+			Value:  &Bin{Op: "+", L: &Index{Obj: varExpr("obj"), Idx: varExpr("$k")}, R: varExpr("acc")},
+		},
+	}
+	out := d.recoverForOf(&While{Body: body})
+	loop, ok := out.(*ForOf)
+	if !ok || !loop.Key {
+		t.Fatalf("for-in not recovered: %T", out)
+	}
+	if got := exprString(loop.Iterable); got != "obj" {
+		t.Fatalf("for-in iterable = %s, want obj", got)
+	}
+	if got := StmtsToString(loop.Body); !strings.Contains(got, "acc = obj[$k] + acc;") {
+		t.Fatalf("for-in body lost:\n%s", got)
+	}
+}

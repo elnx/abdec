@@ -30,9 +30,10 @@ import (
 //
 // Limits: only a single direct getiterator/getpropiterator setup binding is
 // recognized; async iterators, destructuring, and multi-binding headers keep
-// the raw loop. The for-of element name is synthesized (`v`, `v1`, ...) because
-// the compiler drops the source name; for-in reuses the key temporary. The
-// synthesized name never collides with a visible local.
+// the raw loop. Lowercase and capitalized compiler helpers are both accepted.
+// The for-of element name is synthesized (`v`, `v1`, ...) because the compiler
+// drops the source name; for-in reuses the key temporary. The synthesized name
+// never collides with a visible local.
 func (d *dctx) recoverForOf(st Stmt) Stmt {
 	lp, ok := st.(*While)
 	if !ok || lp.Cond != nil {
@@ -68,19 +69,21 @@ func (d *dctx) recoverForOfIterator(lp *While) (Stmt, bool) {
 	}
 	elem := forOfFreshName(d, body, "v")
 	newBody := make([]Stmt, 0, len(body))
-	for _, s := range body {
+	for _, s := range forOfCleanBody(body) {
 		newBody = append(newBody, forOfSubstValueStmt(s, shape.resultName, elem))
 	}
 	newBody = forOfPruneDeadStores(d, newBody)
 	// Every reference to the protocol temporaries must be gone before the
 	// setup statements are removed, otherwise the output would name undefined
-	// variables.
+	// variables. Protocol calls left in the body also mean the loop is not
+	// fully understood yet.
 	for _, name := range []string{shape.iterName, shape.nextName, shape.resultName} {
 		if name != "" && forOfMentionsStmts(newBody, name) {
 			return nil, false
 		}
 	}
-	if shape.iterable == nil || forOfMentionsExpr(shape.iterable, shape.iterName) {
+	if shape.iterable == nil || forOfMentionsExpr(shape.iterable, shape.iterName) ||
+		forOfHasProtocolCall(newBody) {
 		return nil, false
 	}
 	d.forOfApplyRemoval(remove)
@@ -97,7 +100,7 @@ func (d *dctx) recoverForOfKeys(lp *While) (Stmt, bool) {
 	if !ok {
 		return nil, false
 	}
-	newBody := forOfPruneDeadStores(d, body)
+	newBody := forOfPruneDeadStores(d, forOfCleanBody(body))
 	if forOfMentionsStmts(newBody, shape.iterName) {
 		return nil, false
 	}
@@ -106,8 +109,10 @@ func (d *dctx) recoverForOfKeys(lp *While) (Stmt, bool) {
 			return nil, false
 		}
 	}
-	if forOfMentionsStmts(newBody, "getnextpropname") {
-		return nil, false
+	for _, helper := range []string{"getnextpropname", "getNextPropName"} {
+		if forOfMentionsStmts(newBody, helper) {
+			return nil, false
+		}
 	}
 	if shape.iterable == nil || forOfMentionsExpr(shape.iterable, shape.iterName) {
 		return nil, false
@@ -142,11 +147,14 @@ func forOfParseIterBody(body []Stmt) (forOfIterShape, []Stmt, bool) {
 		if !ok {
 			break
 		}
-		if args, ok := forOfRawArgs(value, "getiterator"); ok {
-			if len(args) != 2 || args[1] != "0" || !validIdent(args[0]) || sh.iterable != nil {
+		if arg, ok := forOfIterRawArg(value); ok {
+			if sh.iterable != nil || arg == "" {
 				return sh, nil, false
 			}
-			sh.iterable = &Raw{Text: args[0]}
+			sh.iterable = &Raw{Text: arg}
+			if sh.iterName != "" {
+				return sh, nil, false
+			}
 			sh.iterName = name
 			i++
 			continue
@@ -173,13 +181,27 @@ func forOfParseIterBody(body []Stmt) (forOfIterShape, []Stmt, bool) {
 	if !ok {
 		return sh, nil, false
 	}
-	if sh.iterName != "" && sh.iterName != res.iterName {
-		return sh, nil, false
+	if res.iterName != "" {
+		if sh.iterName != "" && sh.iterName != res.iterName {
+			return sh, nil, false
+		}
+		sh.iterName = res.iterName
 	}
-	if sh.nextName != "" && sh.nextName != res.nextName {
-		return sh, nil, false
+	if res.nextName != "" {
+		if sh.nextName != "" && sh.nextName != res.nextName {
+			return sh, nil, false
+		}
+		sh.nextName = res.nextName
 	}
-	sh.iterName, sh.nextName, sh.resultName = res.iterName, res.nextName, res.name
+	if res.iterable != nil {
+		if sh.iterable != nil && !forOfSameIterable(sh.iterable, res.iterable) {
+			return sh, nil, false
+		}
+		if sh.iterable == nil {
+			sh.iterable = res.iterable
+		}
+	}
+	sh.resultName = res.name
 	i++
 	if i >= len(body) || !forOfDoneGuard(body[i], sh.resultName) {
 		return sh, nil, false
@@ -225,10 +247,10 @@ func forOfParseKeysBody(body []Stmt) (forOfIterShape, string, []Stmt, bool) {
 		if !ok {
 			break
 		}
-		if len(args) != 1 || !validIdent(args[0]) || sh.iterable != nil {
+		if len(args) != 1 || !forOfArgIsExpr(args[0]) || sh.iterable != nil {
 			return sh, "", nil, false
 		}
-		sh.iterable = &Raw{Text: args[0]}
+		sh.iterable = &Raw{Text: strings.TrimSpace(args[0])}
 		sh.iterName = name
 		i++
 	}
@@ -240,7 +262,7 @@ func forOfParseKeysBody(body []Stmt) (forOfIterShape, string, []Stmt, bool) {
 		return sh, "", nil, false
 	}
 	args, ok := forOfRawArgs(keyValue, "getnextpropname")
-	if !ok || len(args) != 1 || !validIdent(args[0]) {
+	if !ok || len(args) != 1 || !forOfArgIsExpr(args[0]) {
 		return sh, "", nil, false
 	}
 	if sh.iterName != "" && sh.iterName != args[0] {
@@ -293,9 +315,11 @@ func forOfParseKeysBody(body []Stmt) (forOfIterShape, string, []Stmt, bool) {
 	return sh, keyName, body[i:], true
 }
 
-// forOfResultCall recognizes `let r = next.call(iter)`.
+// forOfResultCall recognizes `let r = next.call(iter)` and the direct forms
+// `let r = iter.next()` and `let r = getiterator(xs[, 0]).next()`.
 type forOfCallInfo struct {
 	name, nextName, iterName string
+	iterable                 Expr
 }
 
 func forOfResultCall(st Stmt) (forOfCallInfo, bool) {
@@ -304,22 +328,46 @@ func forOfResultCall(st Stmt) (forOfCallInfo, bool) {
 		return forOfCallInfo{}, false
 	}
 	call, ok := value.(*Call)
-	if !ok || len(call.Args) != 1 {
+	if !ok {
 		return forOfCallInfo{}, false
 	}
 	callee, ok := call.Callee.(*Prop)
-	if !ok || callee.Name != "call" {
+	if !ok {
 		return forOfCallInfo{}, false
 	}
-	next, ok := callee.Obj.(*Var)
-	if !ok || next.Name == "" {
-		return forOfCallInfo{}, false
+	switch callee.Name {
+	case "next":
+		if len(call.Args) != 0 {
+			return forOfCallInfo{}, false
+		}
+		switch obj := callee.Obj.(type) {
+		case *Var:
+			if obj.Name == "" {
+				return forOfCallInfo{}, false
+			}
+			return forOfCallInfo{name: name, iterName: obj.Name}, true
+		case *Raw:
+			arg, ok := forOfIterRawArg(obj)
+			if !ok || arg == "" {
+				return forOfCallInfo{}, false
+			}
+			return forOfCallInfo{name: name, iterable: &Raw{Text: arg}}, true
+		}
+	case "call":
+		if len(call.Args) != 1 {
+			return forOfCallInfo{}, false
+		}
+		next, ok := callee.Obj.(*Var)
+		if !ok || next.Name == "" {
+			return forOfCallInfo{}, false
+		}
+		iter, ok := call.Args[0].(*Var)
+		if !ok || iter.Name == "" || iter.Name == next.Name {
+			return forOfCallInfo{}, false
+		}
+		return forOfCallInfo{name: name, nextName: next.Name, iterName: iter.Name}, true
 	}
-	iter, ok := call.Args[0].(*Var)
-	if !ok || iter.Name == "" || iter.Name == next.Name {
-		return forOfCallInfo{}, false
-	}
-	return forOfCallInfo{name: name, nextName: next.Name, iterName: iter.Name}, true
+	return forOfCallInfo{}, false
 }
 
 // forOfDoneGuard recognizes `if (result.done) break;` and its `!!` form.
@@ -379,22 +427,35 @@ func forOfIsUndefined(e Expr) bool {
 // differently.
 func (d *dctx) forOfResolveIterSetup(sh *forOfIterShape) ([]int, bool) {
 	var remove []int
-	if sh.iterName == "" {
-		return nil, false
-	}
 	if sh.iterable == nil {
+		if sh.iterName == "" {
+			return nil, false
+		}
 		idx, value, ok := d.forOfFindBinding(sh.iterName, func(e Expr) bool {
-			args, ok := forOfRawArgs(e, "getiterator")
-			return ok && len(args) == 2 && args[1] == "0" && validIdent(args[0])
+			_, ok := forOfIterRawArg(e)
+			return ok
 		})
 		if !ok {
 			return nil, false
 		}
-		args, _ := forOfRawArgs(value, "getiterator")
-		sh.iterable = &Raw{Text: args[0]}
+		arg, ok := forOfIterRawArg(value)
+		if !ok || arg == "" {
+			return nil, false
+		}
+		sh.iterable = &Raw{Text: arg}
 		remove = append(remove, idx)
+	} else if sh.iterName == "" {
+		// The loop rebuilds the iterator with getiterator(xs).next(); a
+		// matching setup binding emitted just before the loop is optional.
+		if idx, name, ok := d.forOfFindIterSetup(sh.iterable); ok {
+			sh.iterName = name
+			remove = append(remove, idx)
+		}
 	}
 	if sh.nextName != "" {
+		if sh.iterName == "" {
+			return nil, false
+		}
 		idx, _, ok := d.forOfFindBinding(sh.nextName, func(e Expr) bool {
 			p, ok := e.(*Prop)
 			return ok && p.Name == "next" && isVar(p.Obj, sh.iterName)
@@ -407,6 +468,71 @@ func (d *dctx) forOfResolveIterSetup(sh *forOfIterShape) ([]int, bool) {
 	return forOfPlanRemoval(d.stmts, remove), true
 }
 
+// forOfFindIterSetup finds an optional setup binding matching iterable just
+// before the loop. Only declarations, comments, and a protocol-only wrapper
+// may sit between the loop and the setup, so an unrelated older binding with
+// the same iterable is never removed.
+func (d *dctx) forOfFindIterSetup(iterable Expr) (int, string, bool) {
+	want := strings.TrimSpace(exprString(iterable))
+	for i := len(d.stmts) - 1; i >= 0; i-- {
+		s := d.stmts[i]
+		if name, value, ok := forOfBindStmt(s); ok {
+			if value == nil {
+				continue
+			}
+			arg, ok := forOfIterRawArg(value)
+			if !ok || strings.TrimSpace(arg) != want {
+				return 0, "", false
+			}
+			return i, name, true
+		}
+		switch x := s.(type) {
+		case *Comment:
+			continue
+		case *Try:
+			if forOfNeutralTry(x) {
+				continue
+			}
+			return forOfFindIterSetupTry(i, x, want)
+		}
+		return 0, "", false
+	}
+	return 0, "", false
+}
+
+// forOfFindIterSetupTry checks a try wrapper holding just the matching setup
+// binding and protocol-only handlers.
+func forOfFindIterSetupTry(idx int, t *Try, want string) (int, string, bool) {
+	name := ""
+	nonComment := 0
+	for _, s := range t.Body {
+		if _, ok := s.(*Comment); ok {
+			continue
+		}
+		nonComment++
+		n, v, ok := forOfBindStmt(s)
+		if !ok || v == nil {
+			return 0, "", false
+		}
+		arg, ok := forOfIterRawArg(v)
+		if !ok || strings.TrimSpace(arg) != want {
+			return 0, "", false
+		}
+		name = n
+	}
+	if nonComment != 1 || name == "" {
+		return 0, "", false
+	}
+	for _, h := range t.Catches {
+		for _, s := range h.Body {
+			if !forOfProtocolStmt(s) {
+				return 0, "", false
+			}
+		}
+	}
+	return idx, name, true
+}
+
 // forOfResolveKeysSetup finds the getpropiterator binding for a for-in loop.
 func (d *dctx) forOfResolveKeysSetup(sh *forOfIterShape) ([]int, bool) {
 	if sh.iterName == "" {
@@ -417,13 +543,13 @@ func (d *dctx) forOfResolveKeysSetup(sh *forOfIterShape) ([]int, bool) {
 	}
 	idx, value, ok := d.forOfFindBinding(sh.iterName, func(e Expr) bool {
 		args, ok := forOfRawArgs(e, "getpropiterator")
-		return ok && len(args) == 1 && validIdent(args[0])
+		return ok && len(args) == 1 && forOfArgIsExpr(args[0])
 	})
 	if !ok {
 		return nil, false
 	}
 	args, _ := forOfRawArgs(value, "getpropiterator")
-	sh.iterable = &Raw{Text: args[0]}
+	sh.iterable = &Raw{Text: strings.TrimSpace(args[0])}
 	return forOfPlanRemoval(d.stmts, []int{idx}), true
 }
 
@@ -560,6 +686,41 @@ func forOfIsInventoryRaw(e Expr) bool {
 	return false
 }
 
+// forOfRawNames lists the compiler helper spellings accepted for a canonical
+// lowercase intrinsic name.
+func forOfRawNames(name string) []string {
+	switch name {
+	case "getiterator":
+		return []string{"getiterator", "getIterator"}
+	case "getpropiterator":
+		return []string{"getpropiterator", "getPropIterator"}
+	case "getnextpropname":
+		return []string{"getnextpropname", "getNextPropName"}
+	}
+	return []string{name}
+}
+
+// forOfIterRawArg parses getiterator(x) or getiterator(x, 0) and returns the
+// iterable expression text.
+func forOfIterRawArg(e Expr) (string, bool) {
+	args, ok := forOfRawArgs(e, "getiterator")
+	if !ok || len(args) < 1 || len(args) > 2 || len(args) == 2 && args[1] != "0" {
+		return "", false
+	}
+	if !forOfArgIsExpr(args[0]) {
+		return "", false
+	}
+	return strings.TrimSpace(args[0]), true
+}
+
+func forOfArgIsExpr(s string) bool {
+	return strings.TrimSpace(s) != ""
+}
+
+func forOfSameIterable(a, b Expr) bool {
+	return strings.TrimSpace(exprString(a)) == strings.TrimSpace(exprString(b))
+}
+
 // forOfProtocolTry reports whether a try consists only of protocol statements.
 func forOfProtocolTry(t *Try) bool {
 	for _, s := range t.Body {
@@ -575,6 +736,126 @@ func forOfProtocolTry(t *Try) bool {
 		}
 	}
 	return true
+}
+
+// forOfCleanBody removes protocol-only statements that carry no source-level
+// behavior. User statements are always preserved.
+func forOfCleanBody(stmts []Stmt) []Stmt {
+	out := make([]Stmt, 0, len(stmts))
+	for _, s := range stmts {
+		switch x := s.(type) {
+		case *Comment:
+			if forOfNoiseComment(x.Text) {
+				continue
+			}
+		case *Try:
+			if forOfProtocolTry(x) {
+				continue
+			}
+		case *Let:
+			if x.Value == nil {
+				out = append(out, s)
+				continue
+			}
+			if forOfProtocolStmt(x) {
+				continue
+			}
+		case *Assign, *ExprStmt, *Throw:
+			if forOfProtocolStmt(s) {
+				continue
+			}
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+// forOfHasProtocolCall reports whether recovered body statements still
+// mention iterator helpers or .next/.call protocol calls.
+func forOfHasProtocolCall(stmts []Stmt) bool {
+	for _, s := range stmts {
+		if forOfHasProtocolCallStmt(s) {
+			return true
+		}
+	}
+	return false
+}
+
+func forOfHasProtocolCallStmt(st Stmt) bool {
+	switch x := st.(type) {
+	case *Let:
+		return forOfHasProtocolCallExpr(x.Value)
+	case *Assign:
+		return forOfHasProtocolCallExpr(x.Target) || forOfHasProtocolCallExpr(x.Value)
+	case *ExprStmt:
+		return forOfHasProtocolCallExpr(x.Value)
+	case *Return:
+		return forOfHasProtocolCallExpr(x.Value)
+	case *Throw:
+		return forOfHasProtocolCallExpr(x.Value)
+	case *If:
+		return forOfHasProtocolCallExpr(x.Cond) || forOfHasProtocolCall(x.Then) || forOfHasProtocolCall(x.Else)
+	case *While:
+		return forOfHasProtocolCallExpr(x.Cond) || forOfHasProtocolCall(x.Body)
+	case *DoWhile:
+		return forOfHasProtocolCallExpr(x.Cond) || forOfHasProtocolCall(x.Body)
+	case *For:
+		return forOfHasProtocolCall(x.Init) || forOfHasProtocolCallExpr(x.Cond) ||
+			forOfHasProtocolCall(x.Post) || forOfHasProtocolCall(x.Body)
+	case *ForOf:
+		return forOfHasProtocolCallExpr(x.Iterable) || forOfHasProtocolCall(x.Body)
+	case *Switch:
+		if forOfHasProtocolCallExpr(x.Discriminant) {
+			return true
+		}
+		for _, c := range x.Cases {
+			if forOfHasProtocolCallExpr(c.Value) || forOfHasProtocolCall(c.Body) {
+				return true
+			}
+		}
+	case *Try:
+		if forOfHasProtocolCall(x.Body) {
+			return true
+		}
+		for _, h := range x.Catches {
+			if forOfHasProtocolCall(h.Body) {
+				return true
+			}
+		}
+	case *RawStmt:
+		return forOfRawProtocolText(x.Text)
+	}
+	return false
+}
+
+func forOfHasProtocolCallExpr(e Expr) bool {
+	found := false
+	forOfWalkExpr(e, func(x Expr) {
+		switch v := x.(type) {
+		case *Prop:
+			if v.Name == "next" || v.Name == "call" {
+				found = true
+			}
+		case *Raw:
+			if forOfRawProtocolText(v.Text) {
+				found = true
+			}
+		}
+	})
+	return found
+}
+
+func forOfRawProtocolText(text string) bool {
+	for _, name := range []string{
+		"getiterator", "getIterator",
+		"getpropiterator", "getPropIterator",
+		"getnextpropname", "getNextPropName",
+	} {
+		if forOfTokenIn(text, name) {
+			return true
+		}
+	}
+	return false
 }
 
 // forOfNeutralTry reports whether a try has only comments in its body and
@@ -598,9 +879,16 @@ func forOfNeutralTry(t *Try) bool {
 // forOfNoiseComment reports a decompiler diagnostic comment emitted for an
 // iterator-protocol instruction.
 func forOfNoiseComment(text string) bool {
-	return strings.Contains(text, "getiterator") ||
-		strings.Contains(text, "getpropiterator") ||
-		strings.Contains(text, "getnextpropname")
+	for _, name := range []string{
+		"getiterator", "getIterator",
+		"getpropiterator", "getPropIterator",
+		"getnextpropname", "getNextPropName",
+	} {
+		if strings.Contains(text, name) {
+			return true
+		}
+	}
+	return false
 }
 
 // forOfRawArgs parses an unresolved intrinsic call such as getiterator(a, 0).
@@ -609,15 +897,18 @@ func forOfRawArgs(e Expr, name string) ([]string, bool) {
 	if !ok {
 		return nil, false
 	}
-	prefix := name + "("
-	if !strings.HasPrefix(raw.Text, prefix) || !strings.HasSuffix(raw.Text, ")") {
-		return nil, false
+	for _, alias := range forOfRawNames(name) {
+		prefix := alias + "("
+		if !strings.HasPrefix(raw.Text, prefix) || !strings.HasSuffix(raw.Text, ")") {
+			continue
+		}
+		inner := raw.Text[len(prefix) : len(raw.Text)-1]
+		if strings.TrimSpace(inner) == "" {
+			return nil, true
+		}
+		return forOfSplitArgs(inner), true
 	}
-	inner := raw.Text[len(prefix) : len(raw.Text)-1]
-	if strings.TrimSpace(inner) == "" {
-		return nil, true
-	}
-	return forOfSplitArgs(inner), true
+	return nil, false
 }
 
 // forOfSplitArgs splits top-level call arguments, respecting nested brackets
