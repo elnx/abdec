@@ -45,9 +45,11 @@ func (d *dctx) gotoStmt(target int) Stmt {
 }
 
 // emitLabel prints the label of block index when it is a jump target or when
-// note is non-empty (the coverage entry marker). A label is printed at most
-// once per statement list, so re-emitted catch handlers and speculative
-// re-emission cannot duplicate it.
+// note is non-empty (the coverage entry marker). A label is defined at most
+// once per method: a shared catch handler is re-emitted for every clause, and
+// a second definition would make the goto target ambiguous. When the first
+// definition was emitted into a statement buffer that was later discarded,
+// missingLabels/fixupLabels restore a definition so every goto still resolves.
 func (d *dctx) emitLabel(index int, note string) {
 	if note == "" && !d.needsLabel(index) {
 		return
@@ -56,11 +58,13 @@ func (d *dctx) emitLabel(index int, note string) {
 		return
 	}
 	name := blockLabel(index)
-	for _, s := range d.stmts {
-		if l, ok := s.(*Label); ok && l.Name == name {
-			return
-		}
+	if d.definedLabels == nil {
+		d.definedLabels = map[string]bool{}
 	}
+	if d.definedLabels[name] {
+		return
+	}
+	d.definedLabels[name] = true
 	d.emit(&Label{Name: name, Note: note})
 }
 

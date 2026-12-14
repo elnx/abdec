@@ -57,11 +57,15 @@ type dctx struct {
 	labels         map[int]bool
 	jumpLabels     map[int]bool
 	suppressLabels map[int]bool
-	depth          int
-	notes          []string
-	moduleName     map[uint8]string
-	localNames     map[uint8]string
-	exportNames    map[uint8]string
+	// definedLabels records the labels already defined in this method. A
+	// shared catch handler is emitted once per clause, but its label must be
+	// defined only once so every goto has a single target.
+	definedLabels map[string]bool
+	depth         int
+	notes         []string
+	moduleName    map[uint8]string
+	localNames    map[uint8]string
+	exportNames   map[uint8]string
 }
 
 // Method decompiles one method body.
@@ -110,19 +114,20 @@ func Method(f *abc.File, m *abc.Method) (res *Result, err error) {
 // gets its own maps, so a second pass with pre-seeded labels starts clean.
 func newDctx(f *abc.File, m *abc.Method) *dctx {
 	return &dctx{
-		f:           f,
-		m:           m,
-		cfg:         buildCFG(f, m.Code.Bytes, m.Code.TryBlocks),
-		env:         &env{reg: map[uint32]Expr{}, lex: [][]Expr{{}}},
-		decls:       map[string]bool{},
-		need:        map[string]bool{},
-		used:        map[uint32]bool{},
-		emitted:     map[int]bool{},
-		tryEmitted:  make([]bool, len(m.Code.TryBlocks)),
-		handled:     map[int]bool{},
-		moduleName:  collectModuleNames(f, m),
-		localNames:  collectLocalModuleNames(f, m),
-		exportNames: collectExportNames(f, m),
+		f:             f,
+		m:             m,
+		cfg:           buildCFG(f, m.Code.Bytes, m.Code.TryBlocks),
+		env:           &env{reg: map[uint32]Expr{}, lex: [][]Expr{{}}},
+		decls:         map[string]bool{},
+		need:          map[string]bool{},
+		used:          map[uint32]bool{},
+		emitted:       map[int]bool{},
+		tryEmitted:    make([]bool, len(m.Code.TryBlocks)),
+		handled:       map[int]bool{},
+		definedLabels: map[string]bool{},
+		moduleName:    collectModuleNames(f, m),
+		localNames:    collectLocalModuleNames(f, m),
+		exportNames:   collectExportNames(f, m),
 	}
 }
 

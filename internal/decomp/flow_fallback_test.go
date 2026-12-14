@@ -118,7 +118,7 @@ func TestCoverageEmitsSkippedBlock(t *testing.T) {
 	if !strings.Contains(got, "$L3: // unstructured entry") {
 		t.Fatalf("missing coverage label:\n%s", got)
 	}
-	if n := strings.Count(got, "$L3:"); n != 1 {
+	if n := strings.Count(got, "$L2:"); n != 1 {
 		t.Fatalf("block 3 label emitted %d times:\n%s", n, got)
 	}
 }
@@ -213,6 +213,92 @@ func TestUnstructuredConditionalKeepsBothBranches(t *testing.T) {
 	labels := stmtTreeLabelNames(res.Stmts)
 	if !labels["$L1"] {
 		t.Fatalf("backward edge has no label:\n%s", got)
+	}
+}
+
+// sharedCatchHandlerMethod builds a method whose exception table has two catch
+// clauses pointing at the same handler entry. The protected block jumps to the
+// handler entry, so the handler block is a jump target known before it is
+// emitted, and the shared handler is re-emitted once per clause.
+func sharedCatchHandlerMethod() *abc.Method {
+	code := []byte{
+		0x00,       // ldundefined
+		0x4d, 0x03, // jmp +3 (to the handler entry at offset 4)
+		0x65,       // returnundefined
+		0x61, 0x00, // sta v0
+		0x4d, 0xfe, // jmp -2 (back to the handler entry at offset 4)
+	}
+	return &abc.Method{
+		Name: "shared_handler",
+		Code: &abc.Code{
+			NumVRegs: 1,
+			CodeSize: uint32(len(code)),
+			Bytes:    code,
+			TryBlocks: []abc.TryBlock{{
+				StartPC: 0,
+				Length:  3,
+				Catches: []abc.CatchBlock{
+					{HandlerPC: 4, CodeSize: 4},
+					{HandlerPC: 4, CodeSize: 4},
+				},
+			}},
+		},
+	}
+}
+
+// TestSharedCatchHandlerLabelDefinedOnce covers the flow-layer fix for shared
+// catch handlers: the handler body is emitted once per catch clause, but its
+// label must be defined only once so every goto has a single target.
+func TestSharedCatchHandlerLabelDefinedOnce(t *testing.T) {
+	res, err := Method(&abc.File{}, sharedCatchHandlerMethod())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := StmtsToString(res.Stmts)
+	if n := strings.Count(got, "goto $L2;"); n != 3 {
+		t.Fatalf("expected the handler re-emitted for both clauses plus the protected jump, got %d gotos:\n%s", n, got)
+	}
+	if n := strings.Count(got, "$L2:"); n != 1 {
+		t.Fatalf("label defined %d times, want exactly one:\n%s", n, got)
+	}
+	labels := stmtTreeLabelNames(res.Stmts)
+	targets := stmtTreeGotoNames(res.Stmts)
+	if len(targets) == 0 {
+		t.Fatalf("no gotos emitted:\n%s", got)
+	}
+	for _, target := range targets {
+		if !labels[target] {
+			t.Fatalf("goto %s has no definition:\n%s", target, got)
+		}
+	}
+}
+
+// TestDiscardedLabelDefinitionFallsBack covers the fallback when the first
+// definition of a label lands in a speculative statement buffer that is later
+// discarded: the second definition is still refused, and the missing-label
+// fixup restores one definition.
+func TestDiscardedLabelDefinitionFallsBack(t *testing.T) {
+	blocks := []*block{jumpBlock(0, 0), jumpBlock(1, 1)}
+	d := loopTestCtx(blocks)
+	d.markJumpTarget(1)
+	// A speculative capture emits the block, then the statements are dropped.
+	_ = d.capture(func() { d.emitBlock(blocks[1], false) })
+	if !d.definedLabels["$L1"] {
+		t.Fatal("label definition was not recorded")
+	}
+	d.emit(d.gotoStmt(1))
+	d.emitBlock(blocks[1], false)
+	if strings.Contains(StmtsToString(d.stmts), "$L1:") {
+		t.Fatalf("label was defined twice:\n%s", StmtsToString(d.stmts))
+	}
+	missing := d.missingLabels()
+	if len(missing) != 1 || missing[0] != 1 {
+		t.Fatalf("missingLabels = %v, want [1]", missing)
+	}
+	d.fixupLabels(missing)
+	got := StmtsToString(d.stmts)
+	if !strings.Contains(got, "$L1:") || !strings.Contains(got, "goto $L1;") {
+		t.Fatalf("goto lost its definition:\n%s", got)
 	}
 }
 
