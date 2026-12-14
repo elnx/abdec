@@ -24,3 +24,10 @@ internal/native/     ELF/NAPI 模块探测
 internal/project/    输出目录管理
 tools/genisa.py      ISA 生成器
 ```
+
+## 并行开发
+
+- 并行任务使用独立 `git worktree` 和独立分支，按文件明确所有权，避免多人同时修改同一文件。
+- 功能分支提交前先 `git rebase master`，合并时只使用 `git merge --ff-only`；不要在主分支上产生 merge commit。
+- 需要合并多个并行分支时，逐个 rebase 到最新 `master` 后再 fast-forward；无法 fast-forward 时先解决冲突，不要用 `--no-ff` 掩盖。
+- 临时输出和验证目录放在 `tmp/` 或仓库外，不要提交。
