@@ -913,6 +913,9 @@ func (d *dctx) exec(in *isa.Inst) {
 	if d.execSymbolOp(in) {
 		return
 	}
+	if d.execSendableOp(in) {
+		return
+	}
 	m := baseMnemonic(in.Insn.Mnemonic)
 	regs := regsOf(in)
 	imms := immsOf(in)
@@ -1221,7 +1224,7 @@ func (d *dctx) exec(in *isa.Inst) {
 		"callruntime.definefieldbyvalue", "callruntime.definefieldbyindex":
 		d.notes = append(d.notes, m)
 	default:
-		if d.execSymbolOp(in) {
+		if d.execSymbolOp(in) || d.execSendableOp(in) {
 			return
 		}
 		if d.execRawFallback(in) {
