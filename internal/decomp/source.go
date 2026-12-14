@@ -3,8 +3,10 @@ package decomp
 import (
 	"fmt"
 	"path"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/elnx/abdec/internal/abc"
 	"github.com/elnx/abdec/internal/isa"
@@ -33,17 +35,92 @@ type BuildStats struct {
 	NativeImports []NativeImport
 }
 
-// BuildProject groups records by their SOURCE_FILE tag and renders one ArkTS
-// source file per original source path. The ABC file name is only used in the
-// header comment.
-func BuildProject(f *abc.File, abcName, defaultModule string) ([]SourceFile, BuildStats, []string) {
-	var stats BuildStats
-	var warnings []string
-	type group struct {
-		path    string
-		classes []*abc.Class
+type sourceGroup struct {
+	path    string
+	classes []*abc.Class
+}
+
+type methodEntry struct {
+	res *Result
+	err error
+}
+
+type methodCache struct {
+	mu sync.Mutex
+	m  map[*abc.Method]*methodEntry
+}
+
+func newMethodCache() *methodCache {
+	return &methodCache{m: map[*abc.Method]*methodEntry{}}
+}
+
+func (c *methodCache) get(f *abc.File, m *abc.Method) *methodEntry {
+	c.mu.Lock()
+	if e, ok := c.m[m]; ok {
+		c.mu.Unlock()
+		return e
 	}
-	groups := map[string]*group{}
+	c.mu.Unlock()
+	r, err := Method(f, m)
+	e := &methodEntry{res: r, err: err}
+	c.mu.Lock()
+	if old, ok := c.m[m]; ok {
+		c.mu.Unlock()
+		return old
+	}
+	c.m[m] = e
+	c.mu.Unlock()
+	return e
+}
+
+// prewarmMethods decompiles a group's methods with a global concurrency
+// budget. Rendering then reads the cache, so each method is decompiled once.
+func prewarmMethods(f *abc.File, classes []*abc.Class, cache *methodCache, sem chan struct{}, workers int) {
+	var methods []*abc.Method
+	for _, c := range classes {
+		for _, m := range c.Methods {
+			if m.Code != nil {
+				methods = append(methods, m)
+			}
+		}
+	}
+	if len(methods) <= 4 || workers <= 1 {
+		for _, m := range methods {
+			cache.get(f, m)
+		}
+		return
+	}
+	var wg sync.WaitGroup
+	for _, m := range methods {
+		wg.Add(1)
+		go func(m *abc.Method) {
+			defer wg.Done()
+			sem <- struct{}{}
+			cache.get(f, m)
+			<-sem
+		}(m)
+	}
+	wg.Wait()
+}
+
+type groupBuild struct {
+	file     SourceFile
+	classes  int
+	methods  int
+	native   []NativeImport
+	warnings []string
+}
+
+// BuildProject groups records by their SOURCE_FILE tag and renders one ArkTS
+// source file per original source path. Work is parallelized across source
+// files; each method is decompiled at most once per group.
+func BuildProject(f *abc.File, abcName, defaultModule string) ([]SourceFile, BuildStats, []string) {
+	return BuildProjectWithWorkers(f, abcName, defaultModule, runtime.GOMAXPROCS(0))
+}
+
+// BuildProjectWithWorkers is BuildProject with an explicit worker count.
+func BuildProjectWithWorkers(f *abc.File, abcName, defaultModule string, workers int) ([]SourceFile, BuildStats, []string) {
+	groups := map[string]*sourceGroup{}
 	for _, c := range f.Classes {
 		if strings.HasPrefix(c.Descriptor, "L@") || strings.HasPrefix(c.Descriptor, "[") ||
 			strings.HasPrefix(c.Name, "_ES") {
@@ -55,83 +132,132 @@ func BuildProject(f *abc.File, abcName, defaultModule string) ([]SourceFile, Bui
 		}
 		g := groups[p]
 		if g == nil {
-			g = &group{path: p}
+			g = &sourceGroup{path: p}
 			groups[p] = g
 		}
 		g.classes = append(g.classes, c)
 	}
-	var paths []string
+	paths := make([]string, 0, len(groups))
 	for p := range groups {
 		paths = append(paths, p)
 	}
 	sort.Strings(paths)
-	var out []SourceFile
-	for _, p := range paths {
-		g := groups[p]
-		sort.Slice(g.classes, func(i, j int) bool { return g.classes[i].ID < g.classes[j].ID })
-		nativeImports := collectNativeImports(f, g.classes)
-		stats.NativeImports = appendUniqueImports(stats.NativeImports, nativeImports)
-		var body strings.Builder
-		seen := map[string]int{}
-		for _, c := range g.classes {
-			if len(c.Methods) == 0 && len(c.Fields) == 0 {
-				continue
-			}
-			stats.Classes++
-			renderClass(&body, f, c, seen, &stats)
-		}
-		// Module initializers become top-level functions.
-		mainCount := 0
-		for _, c := range g.classes {
-			for _, m := range c.Methods {
-				if m.Name != "func_main_0" || m.Code == nil {
-					continue
+	results := make([]groupBuild, len(paths))
+	if workers < 1 {
+		workers = 1
+	}
+	if workers > len(paths) {
+		workers = len(paths)
+	}
+	if workers > 0 {
+		jobs := make(chan int)
+		sem := make(chan struct{}, workers)
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := range jobs {
+					results[i] = safeBuildGroup(f, groups[paths[i]], abcName, sem, workers)
 				}
-				mainCount++
-				name := "$moduleMain"
-				if mainCount > 1 {
-					name = fmt.Sprintf("$moduleMain%d", mainCount)
-				}
-				stats.Methods++
-				fmt.Fprintf(&body, "function %s(...args: any[]): any {\n", name)
-				renderMethodBody(&body, f, m, &stats)
-				body.WriteString("}\n\n")
-			}
+			}()
 		}
-		var b strings.Builder
-		fmt.Fprintf(&b, "// Decompiled by abdec from %s (abc %s)\n", abcName, f.Header.VersionString())
-		fmt.Fprintf(&b, "// Original source: %s\n", g.path)
-		b.WriteString("// Best-effort reconstruction; the output is not guaranteed to compile.\n")
-		if len(nativeImports) > 0 {
-			b.WriteString("//\n// Native modules imported by this file are kept as real imports below.\n")
-			b.WriteString("// Their implementations live in the linked .so files and are not part of the ABC.\n")
+		for i := range paths {
+			jobs <- i
 		}
-		b.WriteByte('\n')
-		for _, imp := range nativeImports {
-			if len(imp.Used) > 0 {
-				fmt.Fprintf(&b, "// NAPI native module: %s (used: %s)\n", imp.Request, strings.Join(imp.Used, ", "))
-			} else {
-				fmt.Fprintf(&b, "// NAPI native module: %s\n", imp.Request)
-			}
-			switch {
-			case imp.Namespace:
-				fmt.Fprintf(&b, "import * as %s from '%s';\n", imp.Local, imp.Request)
-			case imp.Import == "" || imp.Import == "default":
-				fmt.Fprintf(&b, "import %s from '%s';\n", imp.Local, imp.Request)
-			case imp.Import == imp.Local:
-				fmt.Fprintf(&b, "import { %s } from '%s';\n", imp.Local, imp.Request)
-			default:
-				fmt.Fprintf(&b, "import { %s as %s } from '%s';\n", imp.Import, imp.Local, imp.Request)
-			}
-		}
-		if len(nativeImports) > 0 {
-			b.WriteByte('\n')
-		}
-		b.WriteString(body.String())
-		out = append(out, SourceFile{Path: g.path, Content: []byte(b.String())})
+		close(jobs)
+		wg.Wait()
+	}
+	var stats BuildStats
+	var warnings []string
+	out := make([]SourceFile, 0, len(paths))
+	for i := range results {
+		r := &results[i]
+		stats.Classes += r.classes
+		stats.Methods += r.methods
 		stats.Files++
+		stats.NativeImports = appendUniqueImports(stats.NativeImports, r.native)
+		warnings = append(warnings, r.warnings...)
+		out = append(out, r.file)
 	}
 	return out, stats, warnings
+}
+
+func safeBuildGroup(f *abc.File, g *sourceGroup, abcName string, sem chan struct{}, workers int) (out groupBuild) {
+	defer func() {
+		if r := recover(); r != nil {
+			out.warnings = append(out.warnings, fmt.Sprintf("%s: build panic: %v", g.path, r))
+			out.file = SourceFile{Path: g.path}
+		}
+	}()
+	return buildGroup(f, g, abcName, sem, workers)
+}
+
+func buildGroup(f *abc.File, g *sourceGroup, abcName string, sem chan struct{}, workers int) groupBuild {
+	sort.Slice(g.classes, func(i, j int) bool { return g.classes[i].ID < g.classes[j].ID })
+	cache := newMethodCache()
+	prewarmMethods(f, g.classes, cache, sem, workers)
+	nativeImports := collectNativeImports(f, g.classes)
+	var body strings.Builder
+	seen := map[string]int{}
+	st := groupBuild{native: nativeImports}
+	for _, c := range g.classes {
+		if len(c.Methods) == 0 && len(c.Fields) == 0 {
+			continue
+		}
+		st.classes++
+		renderClass(&body, f, c, seen, cache, &st)
+	}
+	// Module initializers become top-level functions.
+	mainCount := 0
+	for _, c := range g.classes {
+		for _, m := range c.Methods {
+			if m.Name != "func_main_0" || m.Code == nil {
+				continue
+			}
+			mainCount++
+			name := "$moduleMain"
+			if mainCount > 1 {
+				name = fmt.Sprintf("$moduleMain%d", mainCount)
+			}
+			st.methods++
+			fmt.Fprintf(&body, "function %s(...args: any[]): any {\n", name)
+			renderMethodBody(&body, f, m, cache)
+			body.WriteString("}\n\n")
+		}
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "// Decompiled by abdec from %s (abc %s)\n", abcName, f.Header.VersionString())
+	fmt.Fprintf(&b, "// Original source: %s\n", g.path)
+	b.WriteString("// Best-effort reconstruction; the output is not guaranteed to compile.\n")
+	if len(nativeImports) > 0 {
+		b.WriteString("//\n// Native modules imported by this file are kept as real imports below.\n")
+		b.WriteString("// Their implementations live in the linked .so files and are not part of the ABC.\n")
+	}
+	b.WriteByte('\n')
+	for _, imp := range nativeImports {
+		if len(imp.Used) > 0 {
+			fmt.Fprintf(&b, "// NAPI native module: %s (used: %s)\n", imp.Request, strings.Join(imp.Used, ", "))
+		} else {
+			fmt.Fprintf(&b, "// NAPI native module: %s\n", imp.Request)
+		}
+		switch {
+		case imp.Namespace:
+			fmt.Fprintf(&b, "import * as %s from '%s';\n", imp.Local, imp.Request)
+		case imp.Import == "" || imp.Import == "default":
+			fmt.Fprintf(&b, "import %s from '%s';\n", imp.Local, imp.Request)
+		case imp.Import == imp.Local:
+			fmt.Fprintf(&b, "import { %s } from '%s';\n", imp.Local, imp.Request)
+		default:
+			fmt.Fprintf(&b, "import { %s as %s } from '%s';\n", imp.Import, imp.Local, imp.Request)
+		}
+	}
+	if len(nativeImports) > 0 {
+		b.WriteByte('\n')
+	}
+	b.WriteString(body.String())
+	st.file = SourceFile{Path: g.path, Content: []byte(b.String())}
+	return st
 }
 
 func collectNativeImports(f *abc.File, classes []*abc.Class) []NativeImport {
@@ -142,12 +268,10 @@ func collectNativeImports(f *abc.File, classes []*abc.Class) []NativeImport {
 		if md == nil {
 			continue
 		}
-		for _, imp := range md.Imports {
-			low := strings.ToLower(imp.Request)
-			if !strings.HasSuffix(low, ".so") && !strings.HasSuffix(low, ".dylib") && !strings.HasSuffix(low, ".dll") {
-				continue
-			}
+		nativeLocals := map[string]bool{}
+		for _, imp := range md.NativeImports() {
 			key := imp.LocalName + "\x00" + imp.Request
+			nativeLocals[imp.LocalName] = true
 			if seen[key] {
 				continue
 			}
@@ -159,9 +283,12 @@ func collectNativeImports(f *abc.File, classes []*abc.Class) []NativeImport {
 				Namespace: imp.Namespace,
 			})
 		}
+		if len(nativeLocals) == 0 {
+			continue
+		}
 		// Recover property names called on the native import. This is the
 		// ArkTS/NAPI boundary: the implementation itself lives in the .so.
-		used := nativeUsedNames(f, c, md)
+		used := nativeUsedNames(f, c, md, nativeLocals)
 		for i := range out {
 			if names, ok := used[out[i].Local]; ok {
 				out[i].Used = append(out[i].Used, names...)
@@ -175,7 +302,7 @@ func collectNativeImports(f *abc.File, classes []*abc.Class) []NativeImport {
 	return out
 }
 
-func nativeUsedNames(f *abc.File, c *abc.Class, md *abc.ModuleData) map[string][]string {
+func nativeUsedNames(f *abc.File, c *abc.Class, md *abc.ModuleData, nativeLocals map[string]bool) map[string][]string {
 	slots := map[uint8]string{}
 	names := md.ExternalModuleNames()
 	for slot, name := range names {
@@ -188,16 +315,19 @@ func nativeUsedNames(f *abc.File, c *abc.Class, md *abc.ModuleData) map[string][
 		}
 		insts := isa.Decode(m.Code.Bytes)
 		for i := range insts {
-			if insts[i].Insn.Mnemonic != "ldexternalmodulevar" {
+			if insts[i].Insn == nil || insts[i].Insn.Mnemonic != "ldexternalmodulevar" {
 				continue
 			}
 			slot := uint8(firstImm(&insts[i]))
 			local := slots[slot]
-			if local == "" {
+			if local == "" || !nativeLocals[local] {
 				continue
 			}
 			// The compiler loads the module namespace object, then a property.
 			for j := i + 1; j < len(insts) && j <= i+10; j++ {
+				if insts[j].Insn == nil {
+					break
+				}
 				mn := insts[j].Insn.Mnemonic
 				if mn == "ldobjbyname" || mn == "tryldglobalbyname" {
 					if name := stringOperand(f, m, &insts[j]); name != "" {
@@ -332,7 +462,7 @@ func derivePath(desc string, module string) string {
 	return module + "/src/main/ets/" + base + ".ets"
 }
 
-func renderClass(b *strings.Builder, f *abc.File, c *abc.Class, seen map[string]int, stats *BuildStats) {
+func renderClass(b *strings.Builder, f *abc.File, c *abc.Class, seen map[string]int, cache *methodCache, stats *groupBuild) {
 	name := c.Name
 	if name == "" || name == "Anonymous" {
 		name = fmt.Sprintf("Anonymous%d", c.ID)
@@ -360,7 +490,7 @@ func renderClass(b *strings.Builder, f *abc.File, c *abc.Class, seen map[string]
 	}
 	b.WriteString(" {\n")
 
-	fields := inferFields(f, c, stats)
+	fields := inferFields(f, c, cache)
 	for _, fl := range fields {
 		fmt.Fprintf(b, "  %s: %s;\n", fl.name, fl.typ)
 	}
@@ -380,14 +510,14 @@ func renderClass(b *strings.Builder, f *abc.File, c *abc.Class, seen map[string]
 		if mn == "" {
 			continue
 		}
-		stats.Methods++
+		stats.methods++
 		ctor := m.IsConstructor() || mn == "constructor"
 		if ctor {
 			b.WriteString("  constructor(...args: any[]) {\n")
 		} else {
 			fmt.Fprintf(b, "  %s(...args: any[]): any {\n", mn)
 		}
-		renderMethodBody(b, f, m, stats)
+		renderMethodBody(b, f, m, cache)
 		if ctor {
 			b.WriteString("  }\n\n")
 		} else {
@@ -402,7 +532,7 @@ type fieldInfo struct {
 	typ  string
 }
 
-func inferFields(f *abc.File, c *abc.Class, stats *BuildStats) []fieldInfo {
+func inferFields(f *abc.File, c *abc.Class, cache *methodCache) []fieldInfo {
 	skip := map[string]bool{
 		"pkgName": true, "isCommonjs": true, "hasTopLevelAwait": true,
 		"isSharedModule": true, "scopeNames": true, "moduleRecordIdx": true,
@@ -429,11 +559,11 @@ func inferFields(f *abc.File, c *abc.Class, stats *BuildStats) []fieldInfo {
 		if m.Code == nil {
 			continue
 		}
-		r, err := Method(f, m)
-		if err != nil {
+		e := cache.get(f, m)
+		if e.err != nil || e.res == nil {
 			continue
 		}
-		collectThisFields(r.Stmts, add)
+		collectThisFields(e.res.Stmts, add)
 	}
 	return out
 }
@@ -511,10 +641,14 @@ func methodDisplayName(m *abc.Method, used map[string]int) string {
 	return n
 }
 
-func renderMethodBody(b *strings.Builder, f *abc.File, m *abc.Method, stats *BuildStats) {
-	r, err := Method(f, m)
-	if err != nil {
-		fmt.Fprintf(b, "    // decompilation failed: %v\n", err)
+func renderMethodBody(b *strings.Builder, f *abc.File, m *abc.Method, cache *methodCache) {
+	e := cache.get(f, m)
+	if e.err != nil {
+		fmt.Fprintf(b, "    // decompilation failed: %v\n", e.err)
+		return
+	}
+	r := e.res
+	if r == nil {
 		return
 	}
 	if len(r.Decls) > 0 {

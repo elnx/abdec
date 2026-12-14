@@ -9,37 +9,37 @@ import (
 // opcodes are represented by an Unknown instruction that consumes one byte
 // (or two for a known prefix) so that decoding always advances.
 func Decode(code []byte) []Inst {
-	var out []Inst
+	out := make([]Inst, 0, len(code)/2+1)
+	totalValues := 0
 	for pc := 0; pc < len(code); {
-		if pc+1 > len(code) {
+		key, insn, size, hdr, ok := decodeHeader(code, pc)
+		if hdr == 0 {
 			break
 		}
-		primary := code[pc]
-		key := uint16(primary)
-		hdr := 1
-		if primary >= 0xfb {
-			if pc+1 >= len(code) {
-				out = append(out, Inst{Offset: pc, Opcode: key, Unknown: true})
-				break
-			}
-			key = uint16(primary)<<8 | uint16(code[pc+1])
-			hdr = 2
-		}
-		insn, ok := Table[key]
 		if !ok {
 			out = append(out, Inst{Offset: pc, Opcode: key, Unknown: true})
 			pc += hdr
 			continue
 		}
-		size := int(insn.Size)
-		if size < hdr || pc+size > len(code) {
-			out = append(out, Inst{Offset: pc, Opcode: key, Insn: insn, Unknown: true})
-			pc += hdr
+		totalValues += len(insn.Operands)
+		out = append(out, Inst{Offset: pc, Opcode: key, Insn: insn})
+		pc += size
+	}
+	if totalValues == 0 {
+		return out
+	}
+	// One arena for all operand values. The exact count avoids per-instruction
+	// allocations and a large over-zeroed buffer.
+	arena := make([]Value, totalValues)
+	vi := 0
+	for i := range out {
+		in := &out[i]
+		if in.Unknown || len(in.Insn.Operands) == 0 {
 			continue
 		}
-		raw := code[pc : pc+size]
-		inst := Inst{Offset: pc, Opcode: key, Insn: insn}
-		for _, op := range insn.Operands {
+		raw := code[in.Offset : in.Offset+int(in.Insn.Size)]
+		start := vi
+		for _, op := range in.Insn.Operands {
 			bits := readBits(raw, op.Offset, op.Width)
 			v := Value{Kind: op.Kind, Type: op.Type, Name: op.Name, IDKind: op.IDKind}
 			switch op.Kind {
@@ -62,20 +62,45 @@ func Decode(code []byte) []Inst {
 					}
 				}
 			}
-			inst.Values = append(inst.Values, v)
+			arena[vi] = v
+			vi++
 		}
-		if insn.Jump {
-			for _, v := range inst.Values {
+		in.Values = arena[start:vi:vi]
+		if in.Insn.Jump {
+			for _, v := range in.Values {
 				if v.Kind == Imm && isSignedType(v.Type) {
-					inst.Target = pc + int(v.I)
+					in.Target = in.Offset + int(v.I)
 					break
 				}
 			}
 		}
-		out = append(out, inst)
-		pc += size
 	}
 	return out
+}
+
+func decodeHeader(code []byte, pc int) (key uint16, insn *Insn, size, hdr int, ok bool) {
+	if pc >= len(code) {
+		return 0, nil, 0, 0, false
+	}
+	primary := code[pc]
+	key = uint16(primary)
+	hdr = 1
+	if primary >= 0xfb {
+		if pc+1 >= len(code) {
+			return key, nil, hdr, hdr, false
+		}
+		key = uint16(primary)<<8 | uint16(code[pc+1])
+		hdr = 2
+	}
+	insn, found := Table[key]
+	if !found {
+		return key, nil, hdr, hdr, false
+	}
+	size = int(insn.Size)
+	if size < hdr || pc+size > len(code) {
+		return key, nil, hdr, hdr, false
+	}
+	return key, insn, size, hdr, true
 }
 
 func isSignedType(t string) bool {

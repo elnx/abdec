@@ -132,6 +132,9 @@ func collectModuleNames(f *abc.File, m *abc.Method) map[uint8]string {
 	}
 	insts := isa.Decode(m.Code.Bytes)
 	for i := 0; i < len(insts); i++ {
+		if insts[i].Insn == nil {
+			continue
+		}
 		name := insts[i].Insn.Mnemonic
 		if name != "ldexternalmodulevar" && name != "ldlocalmodulevar" {
 			continue
@@ -144,6 +147,9 @@ func collectModuleNames(f *abc.File, m *abc.Method) map[uint8]string {
 			}
 		}
 		for j := i + 1; j < len(insts) && j <= i+8; j++ {
+			if insts[j].Insn == nil {
+				break
+			}
 			n := insts[j].Insn.Mnemonic
 			if n == "throw.undefinedifholewithname" || n == "throw.undefinedifhole" {
 				if s := stringOperand(f, m, &insts[j]); s != "" {
@@ -325,7 +331,7 @@ func (d *dctx) emitRange(lo, hi int, lp *loop) {
 		}
 		b := d.cfg.blocks[i]
 		last := b.insts[len(b.insts)-1]
-		if last.Insn.Jump && last.Insn.Cond {
+		if last.Insn != nil && last.Insn.Jump && last.Insn.Cond {
 			next := d.emitConditional(b, i, hi, lp, last)
 			if next > i && next <= hi {
 				i = next
@@ -334,7 +340,7 @@ func (d *dctx) emitRange(lo, hi int, lp *loop) {
 			}
 			continue
 		}
-		if last.Insn.Jump && !last.Insn.Cond {
+		if last.Insn != nil && last.Insn.Jump && !last.Insn.Cond {
 			// Unconditional jump.
 			t := d.cfg.byOffset[last.Target]
 			if lp != nil && t == lp.header {

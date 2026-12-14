@@ -74,7 +74,7 @@ func buildCFG(code []byte) *cfg {
 	}
 	leaders := map[int]bool{0: true}
 	for _, in := range insts {
-		if in.Insn.Jump {
+		if in.Insn != nil && in.Insn.Jump {
 			if in.Target >= 0 && in.Target < len(code) {
 				leaders[in.Target] = true
 			}
@@ -96,20 +96,27 @@ func buildCFG(code []byte) *cfg {
 	}
 	sort.Ints(offs)
 	c := &cfg{byOffset: map[int]int{}}
+	instAt := make(map[int]int, len(insts))
+	for i := range insts {
+		instAt[insts[i].Offset] = i
+	}
 	for i, off := range offs {
-		end := len(code)
-		if i+1 < len(offs) {
-			end = offs[i+1]
-		}
-		var body []isa.Inst
-		for _, in := range insts {
-			if in.Offset >= off && in.Offset < end {
-				body = append(body, in)
-			}
-		}
-		if len(body) == 0 {
+		startIdx, ok := instAt[off]
+		if !ok {
 			continue
 		}
+		end := len(code)
+		endIdx := len(insts)
+		if i+1 < len(offs) {
+			end = offs[i+1]
+			if j, ok := instAt[end]; ok {
+				endIdx = j
+			}
+		}
+		if startIdx >= endIdx {
+			continue
+		}
+		body := insts[startIdx:endIdx]
 		blk := &block{index: len(c.blocks), start: off, end: end, insts: body}
 		c.blocks = append(c.blocks, blk)
 		c.byOffset[off] = blk.index
@@ -118,7 +125,7 @@ func buildCFG(code []byte) *cfg {
 	for _, b := range c.blocks {
 		last := b.insts[len(b.insts)-1]
 		next := b.index + 1
-		if last.Insn.Jump {
+		if last.Insn != nil && last.Insn.Jump {
 			if t, ok := c.byOffset[last.Target]; ok && t != b.index {
 				b.succ = append(b.succ, t)
 			}

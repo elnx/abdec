@@ -55,11 +55,8 @@ func (f *File) ModuleDataForClass(c *Class) *ModuleData {
 
 // ParseModuleData decodes a module record literal array.
 func (f *File) ParseModuleData(off uint32) (md *ModuleData, err error) {
-	if f.moduleCache == nil {
-		f.moduleCache = map[uint32]*ModuleData{}
-	}
-	if md, ok := f.moduleCache[off]; ok {
-		return md, nil
+	if v, ok := f.moduleCache.Load(off); ok {
+		return v.(*ModuleData), nil
 	}
 	defer func() {
 		if r := recover(); r != nil {
@@ -126,7 +123,7 @@ func (f *File) ParseModuleData(off uint32) (md *ModuleData, err error) {
 		ex.Request = md.request(ex.RequestIdx)
 		md.Exports = append(md.Exports, ex)
 	}
-	f.moduleCache[off] = md
+	f.moduleCache.Store(off, md)
 	return md, nil
 }
 

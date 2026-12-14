@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -55,6 +56,7 @@ func run() error {
 	in := flag.String("in", "", "input .abc, .hap, .hsp file or directory")
 	out := flag.String("out", "", "output project directory")
 	module := flag.String("module", "entry", "default module directory when the ABC has no source info")
+	jobs := flag.Int("jobs", runtime.GOMAXPROCS(0), "parallel decompilation workers")
 	showVersion := flag.Bool("version", false, "print version")
 	flag.Parse()
 	if *showVersion {
@@ -74,7 +76,7 @@ func run() error {
 	}
 	if info.IsDir() {
 		rep.Kind = "directory"
-		if err := decompileDir(*in, w, &rep, *module); err != nil {
+		if err := decompileDir(*in, w, &rep, *module, *jobs); err != nil {
 			return err
 		}
 	} else {
@@ -85,13 +87,13 @@ func run() error {
 		switch {
 		case len(data) >= 8 && string(data[:5]) == "PANDA":
 			rep.Kind = "abc"
-			if err := decompileABC(data, filepath.Base(*in), w, &rep, *module); err != nil {
+			if err := decompileABC(data, filepath.Base(*in), w, &rep, *module, *jobs); err != nil {
 				return err
 			}
 			_ = w.WriteRaw(filepath.Join("_abc", filepath.Base(*in)), data)
 		case hap.IsHAP(data):
 			rep.Kind = "hap"
-			if err := decompileHAP(*in, w, &rep, *module); err != nil {
+			if err := decompileHAP(*in, w, &rep, *module, *jobs); err != nil {
 				return err
 			}
 		default:
@@ -110,12 +112,12 @@ func run() error {
 	return nil
 }
 
-func decompileABC(data []byte, name string, w *project.Writer, rep *report, module string) error {
+func decompileABC(data []byte, name string, w *project.Writer, rep *report, module string, jobs int) error {
 	f, err := abc.Open(data)
 	if err != nil {
 		return fmt.Errorf("%s: %w", name, err)
 	}
-	files, stats, warnings := decomp.BuildProject(f, name, module)
+	files, stats, warnings := decomp.BuildProjectWithWorkers(f, name, module, jobs)
 	if err := w.Add(files, name); err != nil {
 		return err
 	}
@@ -127,13 +129,20 @@ func decompileABC(data []byte, name string, w *project.Writer, rep *report, modu
 	return nil
 }
 
-func decompileHAP(p string, w *project.Writer, rep *report, module string) error {
+func decompileHAP(p string, w *project.Writer, rep *report, module string, jobs int) error {
 	a, err := hap.Open(p)
 	if err != nil {
 		return err
 	}
 	rep.Module = a.ModuleName
-	if err := a.Extract(w.Root); err != nil {
+	workers := jobs
+	if workers > 16 {
+		workers = 16
+	}
+	if workers < 1 {
+		workers = 1
+	}
+	if err := a.ExtractWithWorkers(w.Root, workers); err != nil {
 		return err
 	}
 	for _, f := range a.Files {
@@ -143,7 +152,7 @@ func decompileHAP(p string, w *project.Writer, rep *report, module string) error
 		}
 	}
 	for _, e := range a.ABCs {
-		if err := decompileABC(e.Data, e.Name, w, rep, a.ModuleName); err != nil {
+		if err := decompileABC(e.Data, e.Name, w, rep, a.ModuleName, jobs); err != nil {
 			rep.ABC = append(rep.ABC, abcReport{Source: e.Name, Warnings: []string{err.Error()}})
 			fmt.Fprintf(os.Stderr, "abdec: skipping %s: %v\n", e.Name, err)
 		}
@@ -151,7 +160,7 @@ func decompileHAP(p string, w *project.Writer, rep *report, module string) error
 	return nil
 }
 
-func decompileDir(dir string, w *project.Writer, rep *report, module string) error {
+func decompileDir(dir string, w *project.Writer, rep *report, module string, jobs int) error {
 	var paths []string
 	err := filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
 		if err != nil {
@@ -177,11 +186,11 @@ func decompileDir(dir string, w *project.Writer, rep *report, module string) err
 		}
 		switch {
 		case len(data) >= 8 && string(data[:5]) == "PANDA":
-			if err := decompileABC(data, filepath.Base(p), w, rep, module); err != nil {
+			if err := decompileABC(data, filepath.Base(p), w, rep, module, jobs); err != nil {
 				rep.ABC = append(rep.ABC, abcReport{Source: p, Warnings: []string{err.Error()}})
 			}
 		case hap.IsHAP(data):
-			if err := decompileHAP(p, w, rep, module); err != nil {
+			if err := decompileHAP(p, w, rep, module, jobs); err != nil {
 				return err
 			}
 		}

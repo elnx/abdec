@@ -158,7 +158,7 @@ func Method(f *abc.File, m *abc.Method, withOffsets bool) string {
 	insts := isa.Decode(m.Code.Bytes)
 	labels := map[int]string{}
 	for i := range insts {
-		if insts[i].Insn.Jump {
+		if insts[i].Insn != nil && insts[i].Insn.Jump {
 			labels[insts[i].Target] = fmt.Sprintf("jump_label_%d", insts[i].Target)
 		}
 	}
@@ -171,7 +171,7 @@ func Method(f *abc.File, m *abc.Method, withOffsets bool) string {
 		if withOffsets {
 			fmt.Fprintf(&b, " # offset: 0x%x", pc)
 		}
-		if insts[i].Insn.Jump {
+		if insts[i].Insn != nil && insts[i].Insn.Jump {
 			fmt.Fprintf(&b, " -> 0x%x", insts[i].Target)
 		}
 		b.WriteByte('\n')
@@ -201,7 +201,7 @@ func Labels(m *abc.Method) []int {
 	}
 	seen := map[int]bool{}
 	for _, in := range isa.Decode(m.Code.Bytes) {
-		if in.Insn.Jump {
+		if in.Insn != nil && in.Insn.Jump {
 			seen[in.Target] = true
 		}
 	}

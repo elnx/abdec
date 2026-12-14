@@ -18,17 +18,17 @@ type Value struct {
 type Inst struct {
 	Offset  int
 	Opcode  uint16
-	Insn    Insn
+	Insn    *Insn
 	Values  []Value
 	Target  int
 	Unknown bool
 }
 
 // IsJump reports whether the instruction transfers control.
-func (in *Inst) IsJump() bool { return in.Insn.Jump }
+func (in *Inst) IsJump() bool { return in.Insn != nil && in.Insn.Jump }
 
 // IsConditional reports whether the jump is conditional.
-func (in *Inst) IsConditional() bool { return in.Insn.Cond }
+func (in *Inst) IsConditional() bool { return in.Insn != nil && in.Insn.Cond }
 
 // IDValue returns the i-th ID operand's resolved offset value.
 func (in *Inst) IDValue(f func(idx uint32) (uint32, bool)) uint32 {

@@ -45,9 +45,38 @@ CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o abdec ./cmd/abdec
 | `-in` | 输入 `.abc`、`.hap`、`.hsp` 或目录 |
 | `-out` | 输出工程目录 |
 | `-module` | ABC 中没有 `SOURCE_FILE` 信息时使用的默认模块名，默认 `entry` |
+| `-jobs` | 并发反编译 worker 数，默认 `GOMAXPROCS`；大量方法时建议 16–32 |
 | `-version` | 打印版本 |
 
 运行后会输出每个 ABC 的版本、类数、方法数和写出的文件数，并生成 `abdec-report.json`。
+
+## 性能
+
+当前实现会把每个方法只反编译一次，并按源码文件分组并行。以某大型应用 HAP（ABC 13.0.1.0，9748 类 / 348618 方法，72 核机器）为例：
+
+| 场景 | 改动前 | 改动后 |
+| --- | ---: | ---: |
+| `entry.hap` 全流程 | ~151.5s | **~9.8s**（`-jobs 72`） |
+| 仅 `modules.abc` | — | **~7.3s**（`-jobs 16`） |
+| 仅 `modules.abc`，单 worker | — | ~40s（`-jobs 1`） |
+
+并行点：
+
+- HAP/HSP 的 ZIP 解压读取与文件写出各用一组 worker；
+- 按源码文件分组并行构建，每组内部再对大类的方程序列做并行预热；
+- 全局 semaphore 限制总方法并发，避免 goroutine/GC 过载；
+- ABC 字符串、字面量、module record 缓存使用并发安全容器；方法表在 `Open` 后只读，少量延迟方法解析加锁。
+- ISA 解码改为“精确大小操作数 arena + 指向指令表的指针”，基本块复用解码切片，减少分配和拷贝。
+
+调优：
+
+```bash
+./abdec -in entry.hap -out out -jobs 16
+# GC 压力大、内存充足时可降低 GC CPU：
+GOGC=200 ./abdec -in entry.hap -out out -jobs 16
+```
+
+继续优化的方向主要是分配/GC 和 I/O：进一步压缩 `Value`/指令结构、流式写文件而不是把所有反编译结果留在内存、以及把 HAP 资源直接流式解包到目标目录。当前每个方法都会构造 AST，GC 仍是并行扩展的主要上限。
 
 ## 输出结构
 

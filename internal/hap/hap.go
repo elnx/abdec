@@ -11,7 +11,9 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 )
 
 // ABC is one bytecode file inside the archive.
@@ -40,7 +42,8 @@ func IsHAP(data []byte) bool {
 	return len(data) >= 4 && bytes.Equal(data[:4], []byte{'P', 'K', 3, 4})
 }
 
-// Open reads a HAP/HSP file.
+// Open reads a HAP/HSP file. Archive members are decompressed with a bounded
+// worker pool; the resulting order is preserved.
 func Open(p string) (*Archive, error) {
 	zr, err := zip.OpenReader(p)
 	if err != nil {
@@ -48,7 +51,14 @@ func Open(p string) (*Archive, error) {
 	}
 	defer zr.Close()
 	a := &Archive{Path: p, ModuleName: "entry"}
-	var moduleJSON []byte
+	type item struct {
+		file  *zip.File
+		name  string
+		isABC bool
+		idx   int
+		mode  os.FileMode
+	}
+	var items []item
 	for _, f := range zr.File {
 		name := filepath.ToSlash(f.Name)
 		if strings.HasSuffix(name, "/") {
@@ -58,36 +68,79 @@ func Open(p string) (*Archive, error) {
 		if !ok {
 			continue
 		}
-		rc, err := f.Open()
-		if err != nil {
-			return nil, err
-		}
-		data, err := io.ReadAll(rc)
-		rc.Close()
-		if err != nil {
-			return nil, err
-		}
-		if strings.EqualFold(path.Base(clean), "module.json") && path.Dir(clean) == "." {
-			moduleJSON = data
-		}
 		if strings.HasSuffix(strings.ToLower(clean), ".abc") {
-			a.ABCs = append(a.ABCs, ABC{Name: clean, Data: data})
+			items = append(items, item{file: f, name: clean, isABC: true, idx: len(a.ABCs)})
+			a.ABCs = append(a.ABCs, ABC{Name: clean})
 			continue
 		}
 		mode := f.Mode()
 		if mode == 0 {
 			mode = 0644
 		}
-		a.Files = append(a.Files, Entry{Name: clean, Data: data, Mode: mode})
+		items = append(items, item{file: f, name: clean, idx: len(a.Files), mode: mode})
+		a.Files = append(a.Files, Entry{Name: clean, Mode: mode})
 	}
-	if moduleJSON != nil {
-		var doc struct {
-			Module struct {
-				Name string `json:"name"`
-			} `json:"module"`
-		}
-		if err := json.Unmarshal(moduleJSON, &doc); err == nil && doc.Module.Name != "" {
-			a.ModuleName = doc.Module.Name
+	if len(items) == 0 {
+		return a, nil
+	}
+	workers := runtime.GOMAXPROCS(0)
+	if workers > 16 {
+		workers = 16
+	}
+	if workers < 1 {
+		workers = 1
+	}
+	jobs := make(chan int)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var firstErr error
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range jobs {
+				it := items[i]
+				rc, err := it.file.Open()
+				var data []byte
+				if err == nil {
+					data, err = io.ReadAll(rc)
+					rc.Close()
+				}
+				if err != nil {
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = err
+					}
+					mu.Unlock()
+					continue
+				}
+				if it.isABC {
+					a.ABCs[it.idx].Data = data
+				} else {
+					a.Files[it.idx].Data = data
+				}
+			}
+		}()
+	}
+	for i := range items {
+		jobs <- i
+	}
+	close(jobs)
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	for _, f := range a.Files {
+		if strings.EqualFold(path.Base(f.Name), "module.json") && path.Dir(f.Name) == "." {
+			var doc struct {
+				Module struct {
+					Name string `json:"name"`
+				} `json:"module"`
+			}
+			if err := json.Unmarshal(f.Data, &doc); err == nil && doc.Module.Name != "" {
+				a.ModuleName = doc.Module.Name
+			}
+			break
 		}
 	}
 	return a, nil
@@ -109,52 +162,78 @@ func safePath(name string) (string, bool) {
 //	<module>/src/main/ets/*.abc
 //	<module>/libs/...
 func (a *Archive) Extract(root string) error {
+	return a.ExtractWithWorkers(root, 8)
+}
+
+// ExtractWithWorkers lays the archive out with a bounded file-write pool.
+func (a *Archive) ExtractWithWorkers(root string, workers int) error {
 	module := a.ModuleName
 	if module == "" {
 		module = "entry"
 	}
+	type task struct {
+		path string
+		data []byte
+		mode os.FileMode
+	}
+	var tasks []task
 	for _, abc := range a.ABCs {
-		if err := writeFile(filepath.Join(root, module, "src", "main", abc.Name), abc.Data, 0644); err != nil {
-			return err
-		}
+		tasks = append(tasks, task{path: filepath.Join(root, module, "src", "main", abc.Name), data: abc.Data, mode: 0644})
 	}
 	for _, f := range a.Files {
 		rel := f.Name
 		switch {
 		case rel == "module.json" || rel == "module.json5":
-			if err := writeFile(filepath.Join(root, module, "src", "main", "module.json5"), f.Data, 0644); err != nil {
-				return err
-			}
-			if err := writeFile(filepath.Join(root, module, "src", "main", "module.json"), f.Data, 0644); err != nil {
-				return err
-			}
+			p := filepath.Join(root, module, "src", "main")
+			tasks = append(tasks,
+				task{path: filepath.Join(p, "module.json5"), data: f.Data, mode: 0644},
+				task{path: filepath.Join(p, "module.json"), data: f.Data, mode: 0644})
 		case strings.HasPrefix(rel, "resources/"):
-			if err := writeFile(filepath.Join(root, module, "src", "main", rel), f.Data, f.Mode); err != nil {
-				return err
-			}
+			tasks = append(tasks, task{path: filepath.Join(root, module, "src", "main", rel), data: f.Data, mode: f.Mode})
 		case rel == "resources.index":
-			if err := writeFile(filepath.Join(root, module, "src", "main", rel), f.Data, 0644); err != nil {
-				return err
-			}
+			tasks = append(tasks, task{path: filepath.Join(root, module, "src", "main", rel), data: f.Data, mode: 0644})
 		case strings.HasPrefix(rel, "libs/"):
-			if err := writeFile(filepath.Join(root, module, rel), f.Data, f.Mode); err != nil {
-				return err
-			}
+			tasks = append(tasks, task{path: filepath.Join(root, module, rel), data: f.Data, mode: f.Mode})
 		case strings.HasPrefix(rel, "ets/"):
-			if err := writeFile(filepath.Join(root, module, "src", "main", rel), f.Data, f.Mode); err != nil {
-				return err
-			}
+			tasks = append(tasks, task{path: filepath.Join(root, module, "src", "main", rel), data: f.Data, mode: f.Mode})
 		case rel == "pack.info" || rel == "pkgSdkInfo.json" || rel == ".pages.info":
-			if err := writeFile(filepath.Join(root, module, "src", "main", rel), f.Data, 0644); err != nil {
-				return err
-			}
+			tasks = append(tasks, task{path: filepath.Join(root, module, "src", "main", rel), data: f.Data, mode: 0644})
 		default:
-			if err := writeFile(filepath.Join(root, module, "src", "main", rel), f.Data, f.Mode); err != nil {
-				return err
-			}
+			tasks = append(tasks, task{path: filepath.Join(root, module, "src", "main", rel), data: f.Data, mode: f.Mode})
 		}
 	}
-	return nil
+	if workers < 1 {
+		workers = 1
+	}
+	if workers > len(tasks) {
+		workers = len(tasks)
+	}
+	jobs := make(chan int)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var firstErr error
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range jobs {
+				t := tasks[i]
+				if err := writeFile(t.path, t.data, t.mode); err != nil {
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = err
+					}
+					mu.Unlock()
+				}
+			}
+		}()
+	}
+	for i := range tasks {
+		jobs <- i
+	}
+	close(jobs)
+	wg.Wait()
+	return firstErr
 }
 
 func writeFile(p string, data []byte, mode os.FileMode) error {

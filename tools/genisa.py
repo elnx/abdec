@@ -205,7 +205,7 @@ def main():
     out.append("\tReturn   bool")
     out.append("}")
     out.append("")
-    out.append("var Table = map[uint16]Insn{")
+    out.append("var Table = map[uint16]*Insn{")
     for r in rows:
         accmap = {
             "none": "AccNone",
@@ -237,7 +237,7 @@ def main():
                 % (k, json.dumps(typ), json.dumps(name), json.dumps(idkind), off, width)
             )
         out.append(
-            "\t0x%04x: {Key:0x%04x,Mnemonic:%s,Format:%s,Acc:%s,Size:%d,Operands:[]Operand{%s},Jump:%s,Cond:%s,Return:%s},"
+            "\t0x%04x: &Insn{Key:0x%04x,Mnemonic:%s,Format:%s,Acc:%s,Size:%d,Operands:[]Operand{%s},Jump:%s,Cond:%s,Return:%s},"
             % (
                 r["key"],
                 r["key"],

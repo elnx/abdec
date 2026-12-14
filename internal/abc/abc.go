@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"strings"
+	"sync"
 )
 
 const (
@@ -181,10 +182,16 @@ type File struct {
 	ClassByID    map[uint32]*Class
 	MethodByID   map[uint32]*Method
 
-	strings     map[uint32]string
-	literals    map[uint32][]LiteralValue
-	literalErr  map[uint32]error
-	moduleCache map[uint32]*ModuleData
+	// Frozen is set after Open finishes parsing all classes. In frozen mode
+	// ClassAt only serves cache hits; MethodAt may still parse a rare method
+	// referenced only from bytecode, guarded by parseMu.
+	Frozen  bool
+	parseMu sync.RWMutex
+
+	strings     sync.Map // map[uint32]string
+	literals    sync.Map // map[uint32][]LiteralValue
+	literalErr  sync.Map // map[uint32]error
+	moduleCache sync.Map // map[uint32]*ModuleData
 }
 
 // Open parses an ABC file from memory.
@@ -205,9 +212,6 @@ func Open(data []byte) (f *File, err error) {
 		Data:       data,
 		ClassByID:  make(map[uint32]*Class),
 		MethodByID: make(map[uint32]*Method),
-		strings:    make(map[uint32]string),
-		literals:   make(map[uint32][]LiteralValue),
-		literalErr: make(map[uint32]error),
 	}
 	f.parseHeader()
 	if err := f.validate(); err != nil {
@@ -215,6 +219,7 @@ func Open(data []byte) (f *File, err error) {
 	}
 	f.parseIndexHeaders()
 	f.parseClasses()
+	f.Frozen = true
 	return f, nil
 }
 
@@ -347,14 +352,14 @@ func (f *File) IsExternal(off uint32) bool {
 
 // String returns the string stored at an entity offset.
 func (f *File) String(off uint32) string {
-	if s, ok := f.strings[off]; ok {
-		return s
+	if v, ok := f.strings.Load(off); ok {
+		return v.(string)
 	}
 	s, err := f.readString(off)
 	if err != nil {
 		s = fmt.Sprintf("<string@0x%x>", off)
 	}
-	f.strings[off] = s
+	f.strings.Store(off, s)
 	return s
 }
 
@@ -432,17 +437,17 @@ type LiteralValue struct {
 
 // ParseLiteralArray decodes a literal array at off. Results are cached.
 func (f *File) ParseLiteralArray(off uint32) (vals []LiteralValue, err error) {
-	if v, ok := f.literals[off]; ok {
-		return v, nil
+	if v, ok := f.literals.Load(off); ok {
+		return v.([]LiteralValue), nil
 	}
-	if e, ok := f.literalErr[off]; ok {
-		return nil, e
+	if e, ok := f.literalErr.Load(off); ok {
+		return nil, e.(error)
 	}
 	defer func() {
 		if r := recover(); r != nil {
 			if pe, ok := r.(*parseError); ok {
 				err = pe
-				f.literalErr[off] = pe
+				f.literalErr.Store(off, pe)
 				return
 			}
 			panic(r)
@@ -450,10 +455,10 @@ func (f *File) ParseLiteralArray(off uint32) (vals []LiteralValue, err error) {
 	}()
 	vals, err = f.parseLiteralArray(off, 0)
 	if err != nil {
-		f.literalErr[off] = err
+		f.literalErr.Store(off, err)
 		return nil, err
 	}
-	f.literals[off] = vals
+	f.literals.Store(off, vals)
 	return vals, nil
 }
 
@@ -520,11 +525,33 @@ func (f *File) parseLiteralArray(off uint32, depth int) ([]LiteralValue, error) 
 // MethodAt returns a method by entity id, parsing it on demand. This also
 // covers method ids encountered only in bytecode operands.
 func (f *File) MethodAt(id uint32) *Method {
-	if m, ok := f.MethodByID[id]; ok {
-		return m
+	if !f.Frozen {
+		if m, ok := f.MethodByID[id]; ok {
+			return m
+		}
+	} else {
+		f.parseMu.RLock()
+		m, ok := f.MethodByID[id]
+		f.parseMu.RUnlock()
+		if ok {
+			return m
+		}
 	}
 	if !f.IsValidEntity(id) || f.IsExternal(id) {
 		return nil
+	}
+	if !f.Frozen {
+		m, err := f.parseMethod(0, id)
+		if err != nil {
+			return nil
+		}
+		f.MethodByID[id] = m
+		return m
+	}
+	f.parseMu.Lock()
+	defer f.parseMu.Unlock()
+	if m, ok := f.MethodByID[id]; ok {
+		return m
 	}
 	m, err := f.parseMethod(0, id)
 	if err != nil {
@@ -539,7 +566,7 @@ func (f *File) ClassAt(id uint32) *Class {
 	if c, ok := f.ClassByID[id]; ok {
 		return c
 	}
-	if !f.IsValidEntity(id) || f.IsExternal(id) {
+	if f.Frozen || !f.IsValidEntity(id) || f.IsExternal(id) {
 		return nil
 	}
 	c, err := f.parseClass(id)
