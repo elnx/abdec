@@ -790,6 +790,16 @@ func collectThisFields(stmts []Stmt, add func(string, string)) {
 			collectThisFields(x.Body, add)
 		case *DoWhile:
 			collectThisFields(x.Body, add)
+		case *For:
+			collectThisFields(x.Init, add)
+			collectThisFields(x.Post, add)
+			collectThisFields(x.Body, add)
+		case *ForOf:
+			collectThisFields(x.Body, add)
+		case *Switch:
+			for _, c := range x.Cases {
+				collectThisFields(c.Body, add)
+			}
 		case *Try:
 			collectThisFields(x.Body, add)
 			for _, c := range x.Catches {

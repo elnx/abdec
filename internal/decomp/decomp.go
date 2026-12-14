@@ -334,6 +334,14 @@ func (d *dctx) emitRange(lo, hi int, lp *loop) {
 			i++
 			continue
 		}
+		if next, ok := d.recoverSwitch(i, hi, lp); ok {
+			if next > i {
+				i = next
+			} else {
+				i++
+			}
+			continue
+		}
 		if l := d.cfg.loops[i]; l != nil && l != lp && l.end <= hi && l.end > i {
 			d.emitLoop(l)
 			i = l.end
@@ -669,6 +677,30 @@ func (d *dctx) emitLoop(l *loop) {
 	body := d.capture(func() {
 		d.emitRange(l.header, l.end, l)
 	})
+	// Straight-line local writes stay symbolic while a block is emitted.
+	// Materialize them at the loop backedge, before the trailing continue, or
+	// the body would appear empty and the loop would lose its computations.
+	var updates []Stmt
+	for _, rr := range scope(regs) {
+		name := d.regName(rr)
+		cur, ok := d.env.reg[rr]
+		if !ok || isVar(cur, name) {
+			continue
+		}
+		updates = append(updates, &Assign{Target: varExpr(name), Value: cur})
+		d.env.reg[rr] = varExpr(name)
+	}
+	if len(updates) > 0 {
+		if n := len(body); n > 0 {
+			if _, ok := body[n-1].(*Continue); ok {
+				body = append(body[:n-1], append(updates, body[n-1])...)
+			} else {
+				body = append(body, updates...)
+			}
+		} else {
+			body = append(body, updates...)
+		}
+	}
 	d.loop = old
 	// Reaching the end of a while(true) body already continues the loop.
 	if n := len(body); n > 0 {
@@ -676,7 +708,10 @@ func (d *dctx) emitLoop(l *loop) {
 			body = body[:n-1]
 		}
 	}
-	d.emit(loopStatement(body))
+	st := loopStatement(body)
+	st = d.recoverFor(st)
+	st = d.recoverForOf(st)
+	d.emit(st)
 	// After a while(true), the environment is whatever the body left in
 	// materialized variables.
 	for _, r := range scope(regs) {
@@ -1165,7 +1200,13 @@ func (d *dctx) generic(in *isa.Inst, kind string) {
 		} else {
 			rhs = undefinedExpr()
 		}
-		d.setAcc(&Bin{Op: op, L: d.acc(), R: rhs})
+		// Binary instructions take input0 from a register/immediate and the
+		// accumulator as the right operand (e.g. sub2 computes v - acc).
+		if nonCommutative[op] {
+			d.setAcc(&Bin{Op: op, L: rhs, R: d.acc()})
+		} else {
+			d.setAcc(&Bin{Op: op, L: d.acc(), R: rhs})
+		}
 		return
 	}
 	if m == "inc" || m == "dec" {
@@ -1257,6 +1298,12 @@ func (d *dctx) generic(in *isa.Inst, kind string) {
 		d.setAcc(&Raw{Text: fmt.Sprintf("%s(%s)", m, strings.Join(parts, ", "))})
 	}
 	d.emit(&Comment{Text: fmt.Sprintf("unsupported %s at 0x%x", m, in.Offset)})
+}
+
+var nonCommutative = map[string]bool{
+	"-": true, "/": true, "%": true,
+	"<": true, "<=": true, ">": true, ">=": true,
+	"<<": true, ">>": true, ">>>": true, "**": true,
 }
 
 var binaryOps = map[string]string{

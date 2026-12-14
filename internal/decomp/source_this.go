@@ -379,6 +379,20 @@ func walkBody(stmts []Stmt, exprFn func(Expr), rawFn func(string)) {
 			case *DoWhile:
 				walkStmts(x.Body)
 				walkExpr(x.Cond)
+			case *For:
+				walkStmts(x.Init)
+				walkExpr(x.Cond)
+				walkStmts(x.Post)
+				walkStmts(x.Body)
+			case *ForOf:
+				walkExpr(x.Iterable)
+				walkStmts(x.Body)
+			case *Switch:
+				walkExpr(x.Discriminant)
+				for _, c := range x.Cases {
+					walkExpr(c.Value)
+					walkStmts(c.Body)
+				}
 			case *Throw:
 				walkExpr(x.Value)
 			case *Try:
@@ -486,6 +500,29 @@ func renameStmt(s Stmt, renames map[string]string) Stmt {
 			return x
 		}
 		return &DoWhile{Cond: cond, Body: body}
+	case *For:
+		init := renameStmtList(x.Init, renames)
+		cond := renameExpr(x.Cond, renames)
+		post := renameStmtList(x.Post, renames)
+		body := renameStmtList(x.Body, renames)
+		if cond == x.Cond && sameStmtSlice(init, x.Init) && sameStmtSlice(post, x.Post) && sameStmtSlice(body, x.Body) {
+			return x
+		}
+		return &For{Init: init, Cond: cond, Post: post, Body: body}
+	case *ForOf:
+		iter := renameExpr(x.Iterable, renames)
+		body := renameStmtList(x.Body, renames)
+		if iter == x.Iterable && sameStmtSlice(body, x.Body) {
+			return x
+		}
+		return &ForOf{Decl: x.Decl, Key: x.Key, Iterable: iter, Body: body}
+	case *Switch:
+		disc := renameExpr(x.Discriminant, renames)
+		cases := make([]SwitchCase, len(x.Cases))
+		for i, c := range x.Cases {
+			cases[i] = SwitchCase{Value: renameExpr(c.Value, renames), Body: renameStmtList(c.Body, renames)}
+		}
+		return &Switch{Discriminant: disc, Cases: cases}
 	case *Throw:
 		val := renameExpr(x.Value, renames)
 		if val == x.Value {

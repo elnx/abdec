@@ -485,3 +485,22 @@ func TestLoopStatementLeadingGuardKeepsContinue(t *testing.T) {
 		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
 	}
 }
+
+func TestBinaryNonCommutativeOrder(t *testing.T) {
+	cases := []struct {
+		mnemonic string
+		want     string
+	}{
+		{"less", "v0 < n"},
+		{"sub2", "v0 - n"},
+		{"div2", "v0 / n"},
+	}
+	for _, tc := range cases {
+		d := newTestDctx()
+		d.env.acc = varExpr("n")
+		d.generic(&isa.Inst{Insn: &isa.Insn{Mnemonic: tc.mnemonic}, Values: []isa.Value{regOperand(0)}}, "op")
+		if got := exprString(d.acc()); got != tc.want {
+			t.Fatalf("%s: got %q, want %q", tc.mnemonic, got, tc.want)
+		}
+	}
+}

@@ -15,6 +15,16 @@ func cleanup(stmts []Stmt) []Stmt {
 			s.Body = cleanup(s.Body)
 		case *DoWhile:
 			s.Body = cleanup(s.Body)
+		case *For:
+			s.Init = cleanup(s.Init)
+			s.Post = cleanup(s.Post)
+			s.Body = cleanup(s.Body)
+		case *ForOf:
+			s.Body = cleanup(s.Body)
+		case *Switch:
+			for i := range s.Cases {
+				s.Cases[i].Body = cleanup(s.Cases[i].Body)
+			}
 		case *Try:
 			s.Body = cleanup(s.Body)
 			for i := range s.Catches {
@@ -130,6 +140,16 @@ func rawText(stmts []Stmt) string {
 				walk(x.Body)
 			case *DoWhile:
 				walk(x.Body)
+			case *For:
+				walk(x.Init)
+				walk(x.Post)
+				walk(x.Body)
+			case *ForOf:
+				walk(x.Body)
+			case *Switch:
+				for _, c := range x.Cases {
+					walk(c.Body)
+				}
 			case *Try:
 				walk(x.Body)
 				for _, c := range x.Catches {
@@ -236,6 +256,30 @@ func collectUses(s Stmt, out map[string]int) {
 		for _, st := range x.Body {
 			collectUses(st, out)
 		}
+	case *For:
+		for _, st := range x.Init {
+			collectUses(st, out)
+		}
+		addUses(x.Cond, out)
+		for _, st := range x.Post {
+			collectUses(st, out)
+		}
+		for _, st := range x.Body {
+			collectUses(st, out)
+		}
+	case *ForOf:
+		addUses(x.Iterable, out)
+		for _, st := range x.Body {
+			collectUses(st, out)
+		}
+	case *Switch:
+		addUses(x.Discriminant, out)
+		for _, c := range x.Cases {
+			addUses(c.Value, out)
+			for _, st := range c.Body {
+				collectUses(st, out)
+			}
+		}
 	case *Throw:
 		addUses(x.Value, out)
 	case *Try:
@@ -320,6 +364,33 @@ func countUses(s Stmt, name string) int {
 		n := countUsesInExpr(x.Cond, name)
 		for _, st := range x.Body {
 			n += countUses(st, name)
+		}
+		return n
+	case *For:
+		n := countUsesInExpr(x.Cond, name)
+		for _, st := range x.Init {
+			n += countUses(st, name)
+		}
+		for _, st := range x.Post {
+			n += countUses(st, name)
+		}
+		for _, st := range x.Body {
+			n += countUses(st, name)
+		}
+		return n
+	case *ForOf:
+		n := countUsesInExpr(x.Iterable, name)
+		for _, st := range x.Body {
+			n += countUses(st, name)
+		}
+		return n
+	case *Switch:
+		n := countUsesInExpr(x.Discriminant, name)
+		for _, c := range x.Cases {
+			n += countUsesInExpr(c.Value, name)
+			for _, st := range c.Body {
+				n += countUses(st, name)
+			}
 		}
 		return n
 	case *Throw:
@@ -417,6 +488,30 @@ func substStmt(s Stmt, name string, repl Expr) Stmt {
 		x.Cond = substExpr(x.Cond, name, repl)
 		for i := range x.Body {
 			x.Body[i] = substStmt(x.Body[i], name, repl)
+		}
+	case *For:
+		x.Cond = substExpr(x.Cond, name, repl)
+		for i := range x.Init {
+			x.Init[i] = substStmt(x.Init[i], name, repl)
+		}
+		for i := range x.Post {
+			x.Post[i] = substStmt(x.Post[i], name, repl)
+		}
+		for i := range x.Body {
+			x.Body[i] = substStmt(x.Body[i], name, repl)
+		}
+	case *ForOf:
+		x.Iterable = substExpr(x.Iterable, name, repl)
+		for i := range x.Body {
+			x.Body[i] = substStmt(x.Body[i], name, repl)
+		}
+	case *Switch:
+		x.Discriminant = substExpr(x.Discriminant, name, repl)
+		for i := range x.Cases {
+			x.Cases[i].Value = substExpr(x.Cases[i].Value, name, repl)
+			for j := range x.Cases[i].Body {
+				x.Cases[i].Body[j] = substStmt(x.Cases[i].Body[j], name, repl)
+			}
 		}
 	case *Throw:
 		x.Value = substExpr(x.Value, name, repl)
