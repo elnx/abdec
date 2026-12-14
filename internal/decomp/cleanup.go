@@ -1,0 +1,332 @@
+package decomp
+
+import "strings"
+
+// cleanup performs a conservative single-use inlining pass. Calls are only
+// moved into the immediately following statement, which preserves evaluation
+// order. Pure values can also be folded into later statements.
+func cleanup(stmts []Stmt) []Stmt {
+	for i := range stmts {
+		switch s := stmts[i].(type) {
+		case *If:
+			s.Then = cleanup(s.Then)
+			s.Else = cleanup(s.Else)
+		case *While:
+			s.Body = cleanup(s.Body)
+		}
+	}
+	for i := 0; i+1 < len(stmts); {
+		l, ok := stmts[i].(*Let)
+		if !ok || l.Value == nil || !strings.HasPrefix(l.Name, "$t") {
+			i++
+			continue
+		}
+		next := stmts[i+1]
+		total := 0
+		for j, s := range stmts {
+			if j != i {
+				total += countUses(s, l.Name)
+			}
+		}
+		okInline := false
+		switch next.(type) {
+		case *Assign, *ExprStmt, *Return, *Let:
+			okInline = total == 1 && countUses(next, l.Name) == 1
+		case *If:
+			okInline = total == 1 && countUsesInCond(next.(*If).Cond, l.Name) == 1
+		}
+		if !okInline {
+			i++
+			continue
+		}
+		stmts[i+1] = substStmt(next, l.Name, l.Value)
+		stmts = append(stmts[:i], stmts[i+1:]...)
+		// Retry the same position: a chain let t0 = f(); let t1 = t0;
+		// return t1; should collapse completely.
+		if i > 0 {
+			i--
+		}
+	}
+	// Drop unused locals introduced for branch/loop materialization.
+	usesAll := map[string]int{}
+	for _, s := range stmts {
+		collectUses(s, usesAll)
+	}
+	for i := 0; i < len(stmts); {
+		l, ok := stmts[i].(*Let)
+		if !ok || l.Name == "" || strings.HasPrefix(l.Name, "$") {
+			i++
+			continue
+		}
+		if usesAll[l.Name] == 0 && (l.Value == nil || pureExpr(l.Value)) {
+			delete(usesAll, l.Name)
+			stmts = append(stmts[:i], stmts[i+1:]...)
+			continue
+		}
+		i++
+	}
+	// Drop pure temporaries that ended up unused.
+	for i := 0; i < len(stmts); {
+		l, ok := stmts[i].(*Let)
+		if !ok || !strings.HasPrefix(l.Name, "$t") || l.Value == nil || !pureExpr(l.Value) {
+			i++
+			continue
+		}
+		uses := 0
+		for j, s := range stmts {
+			if j != i {
+				uses += countUses(s, l.Name)
+			}
+		}
+		if uses == 0 {
+			stmts = append(stmts[:i], stmts[i+1:]...)
+			continue
+		}
+		i++
+	}
+	return stmts
+}
+
+func collectUses(s Stmt, out map[string]int) {
+	switch x := s.(type) {
+	case *Let:
+		addUses(x.Value, out)
+	case *Assign:
+		addUses(x.Target, out)
+		addUses(x.Value, out)
+	case *ExprStmt:
+		addUses(x.Value, out)
+	case *Return:
+		addUses(x.Value, out)
+	case *If:
+		addUses(x.Cond, out)
+		for _, st := range x.Then {
+			collectUses(st, out)
+		}
+		for _, st := range x.Else {
+			collectUses(st, out)
+		}
+	case *While:
+		addUses(x.Cond, out)
+		for _, st := range x.Body {
+			collectUses(st, out)
+		}
+	}
+}
+
+func addUses(e Expr, out map[string]int) {
+	switch x := e.(type) {
+	case *Var:
+		out[x.Name]++
+	case *Prop:
+		addUses(x.Obj, out)
+	case *Index:
+		addUses(x.Obj, out)
+		addUses(x.Idx, out)
+	case *Call:
+		addUses(x.Callee, out)
+		for _, a := range x.Args {
+			addUses(a, out)
+		}
+	case *New:
+		addUses(x.Callee, out)
+		for _, a := range x.Args {
+			addUses(a, out)
+		}
+	case *Bin:
+		addUses(x.L, out)
+		addUses(x.R, out)
+	case *Un:
+		addUses(x.X, out)
+	case *Ternary:
+		addUses(x.Cond, out)
+		addUses(x.Then, out)
+		addUses(x.Else, out)
+	case *ObjectLit:
+		for _, f := range x.Fields {
+			addUses(f.Value, out)
+		}
+	case *ArrayLit:
+		for _, el := range x.Elems {
+			addUses(el, out)
+		}
+	case *Await:
+		addUses(x.X, out)
+	}
+}
+
+func countUses(s Stmt, name string) int {
+	switch x := s.(type) {
+	case *Let:
+		return countUsesInExpr(x.Value, name)
+	case *Assign:
+		return countUsesInExpr(x.Target, name) + countUsesInExpr(x.Value, name)
+	case *ExprStmt:
+		return countUsesInExpr(x.Value, name)
+	case *Return:
+		return countUsesInExpr(x.Value, name)
+	case *If:
+		n := countUsesInExpr(x.Cond, name)
+		for _, st := range x.Then {
+			n += countUses(st, name)
+		}
+		for _, st := range x.Else {
+			n += countUses(st, name)
+		}
+		return n
+	case *While:
+		n := countUsesInExpr(x.Cond, name)
+		for _, st := range x.Body {
+			n += countUses(st, name)
+		}
+		return n
+	}
+	return 0
+}
+
+func countUsesInCond(e Expr, name string) int { return countUsesInExpr(e, name) }
+
+func countUsesInExpr(e Expr, name string) int {
+	switch x := e.(type) {
+	case nil:
+		return 0
+	case *Var:
+		if x.Name == name {
+			return 1
+		}
+	case *Prop:
+		return countUsesInExpr(x.Obj, name)
+	case *Index:
+		return countUsesInExpr(x.Obj, name) + countUsesInExpr(x.Idx, name)
+	case *Call:
+		n := countUsesInExpr(x.Callee, name)
+		for _, a := range x.Args {
+			n += countUsesInExpr(a, name)
+		}
+		return n
+	case *New:
+		n := countUsesInExpr(x.Callee, name)
+		for _, a := range x.Args {
+			n += countUsesInExpr(a, name)
+		}
+		return n
+	case *Bin:
+		return countUsesInExpr(x.L, name) + countUsesInExpr(x.R, name)
+	case *Un:
+		return countUsesInExpr(x.X, name)
+	case *Ternary:
+		return countUsesInExpr(x.Cond, name) + countUsesInExpr(x.Then, name) + countUsesInExpr(x.Else, name)
+	case *ObjectLit:
+		n := 0
+		for _, f := range x.Fields {
+			n += countUsesInExpr(f.Value, name)
+		}
+		return n
+	case *ArrayLit:
+		n := 0
+		for _, el := range x.Elems {
+			n += countUsesInExpr(el, name)
+		}
+		return n
+	case *Await:
+		return countUsesInExpr(x.X, name)
+	}
+	return 0
+}
+
+func substStmt(s Stmt, name string, repl Expr) Stmt {
+	switch x := s.(type) {
+	case *Let:
+		x.Value = substExpr(x.Value, name, repl)
+	case *Assign:
+		x.Target = substExpr(x.Target, name, repl)
+		x.Value = substExpr(x.Value, name, repl)
+	case *ExprStmt:
+		x.Value = substExpr(x.Value, name, repl)
+	case *Return:
+		x.Value = substExpr(x.Value, name, repl)
+	case *If:
+		x.Cond = substExpr(x.Cond, name, repl)
+		for i := range x.Then {
+			x.Then[i] = substStmt(x.Then[i], name, repl)
+		}
+		for i := range x.Else {
+			x.Else[i] = substStmt(x.Else[i], name, repl)
+		}
+	case *While:
+		x.Cond = substExpr(x.Cond, name, repl)
+		for i := range x.Body {
+			x.Body[i] = substStmt(x.Body[i], name, repl)
+		}
+	}
+	return s
+}
+
+func substExpr(e Expr, name string, repl Expr) Expr {
+	switch x := e.(type) {
+	case nil:
+		return nil
+	case *Var:
+		if x.Name == name {
+			return repl
+		}
+	case *Prop:
+		x.Obj = substExpr(x.Obj, name, repl)
+	case *Index:
+		x.Obj = substExpr(x.Obj, name, repl)
+		x.Idx = substExpr(x.Idx, name, repl)
+	case *Call:
+		x.Callee = substExpr(x.Callee, name, repl)
+		for i := range x.Args {
+			x.Args[i] = substExpr(x.Args[i], name, repl)
+		}
+	case *New:
+		x.Callee = substExpr(x.Callee, name, repl)
+		for i := range x.Args {
+			x.Args[i] = substExpr(x.Args[i], name, repl)
+		}
+	case *Bin:
+		x.L = substExpr(x.L, name, repl)
+		x.R = substExpr(x.R, name, repl)
+	case *Un:
+		x.X = substExpr(x.X, name, repl)
+	case *Ternary:
+		x.Cond = substExpr(x.Cond, name, repl)
+		x.Then = substExpr(x.Then, name, repl)
+		x.Else = substExpr(x.Else, name, repl)
+	case *ObjectLit:
+		for i := range x.Fields {
+			x.Fields[i].Value = substExpr(x.Fields[i].Value, name, repl)
+		}
+	case *ArrayLit:
+		for i := range x.Elems {
+			x.Elems[i] = substExpr(x.Elems[i], name, repl)
+		}
+	case *Await:
+		x.X = substExpr(x.X, name, repl)
+	}
+	return e
+}
+
+func pureExpr(e Expr) bool {
+	switch x := e.(type) {
+	case nil, *Const, *Var, *Raw:
+		return true
+	case *Prop:
+		return pureExpr(x.Obj)
+	case *Index:
+		return pureExpr(x.Obj) && pureExpr(x.Idx)
+	case *Call, *New, *Await:
+		return false
+	case *Bin:
+		return pureExpr(x.L) && pureExpr(x.R)
+	case *Un:
+		return pureExpr(x.X)
+	case *Ternary:
+		return pureExpr(x.Cond) && pureExpr(x.Then) && pureExpr(x.Else)
+	case *ObjectLit, *ArrayLit:
+		// Identity-bearing; never inline or drop, references may be mutated.
+		return false
+	}
+	return false
+}

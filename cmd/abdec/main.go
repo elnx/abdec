@@ -1,0 +1,189 @@
+// Command abdec decompiles OpenHarmony ArkTS bytecode (.abc) and HAP/HSP
+// archives into an ArkTS-project-shaped source tree.
+package main
+
+import (
+	"encoding/json"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/elnx/abdec/internal/abc"
+	"github.com/elnx/abdec/internal/decomp"
+	"github.com/elnx/abdec/internal/hap"
+	"github.com/elnx/abdec/internal/project"
+)
+
+var version = "dev"
+
+type abcReport struct {
+	Source   string   `json:"source"`
+	Version  string   `json:"version"`
+	Classes  int      `json:"classes"`
+	Methods  int      `json:"methods"`
+	Files    int      `json:"files"`
+	Warnings []string `json:"warnings,omitempty"`
+}
+
+type report struct {
+	Tool      string      `json:"tool"`
+	Version   string      `json:"version"`
+	Input     string      `json:"input"`
+	Kind      string      `json:"kind"`
+	Module    string      `json:"module,omitempty"`
+	Started   string      `json:"started"`
+	ElapsedMS int64       `json:"elapsed_ms"`
+	ABC       []abcReport `json:"abc"`
+	Outputs   []string    `json:"outputs"`
+}
+
+func main() {
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, "abdec:", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	in := flag.String("in", "", "input .abc, .hap, .hsp file or directory")
+	out := flag.String("out", "", "output project directory")
+	module := flag.String("module", "entry", "default module directory when the ABC has no source info")
+	showVersion := flag.Bool("version", false, "print version")
+	flag.Parse()
+	if *showVersion {
+		fmt.Println(version)
+		return nil
+	}
+	if *in == "" || *out == "" {
+		flag.Usage()
+		return fmt.Errorf("-in and -out are required")
+	}
+	start := time.Now()
+	w := project.New(*out)
+	rep := report{Tool: "abdec", Version: version, Input: *in, Started: start.Format(time.RFC3339)}
+	info, err := os.Stat(*in)
+	if err != nil {
+		return err
+	}
+	if info.IsDir() {
+		rep.Kind = "directory"
+		if err := decompileDir(*in, w, &rep, *module); err != nil {
+			return err
+		}
+	} else {
+		data, err := os.ReadFile(*in)
+		if err != nil {
+			return err
+		}
+		switch {
+		case len(data) >= 8 && string(data[:5]) == "PANDA":
+			rep.Kind = "abc"
+			if err := decompileABC(data, filepath.Base(*in), w, &rep, *module); err != nil {
+				return err
+			}
+			_ = w.WriteRaw(filepath.Join("_abc", filepath.Base(*in)), data)
+		case hap.IsHAP(data):
+			rep.Kind = "hap"
+			if err := decompileHAP(*in, w, &rep, *module); err != nil {
+				return err
+			}
+		default:
+			return fmt.Errorf("unrecognized input (expected PANDA bytecode or ZIP/HAP)")
+		}
+	}
+	rep.ElapsedMS = time.Since(start).Milliseconds()
+	rep.Outputs = w.Written()
+	if err := writeReport(w, &rep); err != nil {
+		return err
+	}
+	fmt.Printf("abdec: %d abc file(s), %d output file(s), %d ms\n", len(rep.ABC), len(rep.Outputs), rep.ElapsedMS)
+	for _, a := range rep.ABC {
+		fmt.Printf("  %-40s abc %-10s classes=%-5d methods=%-6d files=%d\n", a.Source, a.Version, a.Classes, a.Methods, a.Files)
+	}
+	return nil
+}
+
+func decompileABC(data []byte, name string, w *project.Writer, rep *report, module string) error {
+	f, err := abc.Open(data)
+	if err != nil {
+		return fmt.Errorf("%s: %w", name, err)
+	}
+	files, stats, warnings := decomp.BuildProject(f, name, module)
+	if err := w.Add(files, name); err != nil {
+		return err
+	}
+	rep.ABC = append(rep.ABC, abcReport{
+		Source: name, Version: f.Header.VersionString(), Classes: stats.Classes,
+		Methods: stats.Methods, Files: stats.Files, Warnings: warnings,
+	})
+	fmt.Printf("abdec: decompiled %s (abc %s): %d classes, %d methods\n", name, f.Header.VersionString(), stats.Classes, stats.Methods)
+	return nil
+}
+
+func decompileHAP(p string, w *project.Writer, rep *report, module string) error {
+	a, err := hap.Open(p)
+	if err != nil {
+		return err
+	}
+	rep.Module = a.ModuleName
+	if err := a.Extract(w.Root); err != nil {
+		return err
+	}
+	for _, e := range a.ABCs {
+		if err := decompileABC(e.Data, e.Name, w, rep, a.ModuleName); err != nil {
+			rep.ABC = append(rep.ABC, abcReport{Source: e.Name, Warnings: []string{err.Error()}})
+			fmt.Fprintf(os.Stderr, "abdec: skipping %s: %v\n", e.Name, err)
+		}
+	}
+	return nil
+}
+
+func decompileDir(dir string, w *project.Writer, rep *report, module string) error {
+	var paths []string
+	err := filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		ext := strings.ToLower(filepath.Ext(p))
+		if ext == ".abc" || ext == ".hap" || ext == ".hsp" {
+			paths = append(paths, p)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	sort.Strings(paths)
+	for _, p := range paths {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		switch {
+		case len(data) >= 8 && string(data[:5]) == "PANDA":
+			if err := decompileABC(data, filepath.Base(p), w, rep, module); err != nil {
+				rep.ABC = append(rep.ABC, abcReport{Source: p, Warnings: []string{err.Error()}})
+			}
+		case hap.IsHAP(data):
+			if err := decompileHAP(p, w, rep, module); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func writeReport(w *project.Writer, rep *report) error {
+	data, err := json.MarshalIndent(rep, "", "  ")
+	if err != nil {
+		return err
+	}
+	return w.WriteRaw("abdec-report.json", append(data, '\n'))
+}

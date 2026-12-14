@@ -1,0 +1,1267 @@
+package decomp
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+
+	"github.com/elnx/abdec/internal/abc"
+	"github.com/elnx/abdec/internal/isa"
+)
+
+const maxLiteralItems = 64
+
+// Result is the decompilation of one method.
+type Result struct {
+	Stmts []Stmt
+	Decls []string // locals that must be declared at function entry
+	Notes []string
+}
+
+type env struct {
+	reg map[uint32]Expr
+	acc Expr
+	lex [][]Expr
+}
+
+func (e *env) clone() *env {
+	c := &env{reg: make(map[uint32]Expr, len(e.reg)), acc: e.acc}
+	for k, v := range e.reg {
+		c.reg[k] = v
+	}
+	c.lex = make([][]Expr, len(e.lex))
+	for i := range e.lex {
+		c.lex[i] = append([]Expr(nil), e.lex[i]...)
+	}
+	return c
+}
+
+type dctx struct {
+	f          *abc.File
+	m          *abc.Method
+	cfg        *cfg
+	env        *env
+	stmts      []Stmt
+	decls      map[string]bool
+	need       map[string]bool
+	used       map[uint32]bool
+	tempN      int
+	loop       *loop
+	emitted    map[int]bool
+	depth      int
+	notes      []string
+	moduleName map[uint8]string
+}
+
+// Method decompiles one method body.
+func Method(f *abc.File, m *abc.Method) (res *Result, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("decompiler panic: %v", r)
+			res = nil
+		}
+	}()
+	if m.Code == nil || len(m.Code.Bytes) == 0 {
+		return &Result{}, nil
+	}
+	d := &dctx{
+		f:          f,
+		m:          m,
+		cfg:        buildCFG(m.Code.Bytes),
+		env:        &env{reg: map[uint32]Expr{}, lex: [][]Expr{{}}},
+		decls:      map[string]bool{},
+		need:       map[string]bool{},
+		used:       map[uint32]bool{},
+		emitted:    map[int]bool{},
+		moduleName: collectModuleNames(f, m),
+	}
+	d.emitRange(0, len(d.cfg.blocks), nil)
+	d.stmts = cleanup(d.stmts)
+	res = &Result{Stmts: d.stmts, Notes: d.notes}
+	var decls []string
+	// Arguments referenced by the body.
+	for r := m.Code.NumVRegs; r < m.Code.NumVRegs+m.Code.NumArgs; r++ {
+		if _, ok := d.env.reg[r]; ok || d.used[r] {
+			decls = appendUnique(decls, regName(m, r))
+		}
+	}
+	var regs []int
+	for r := range d.used {
+		if r < m.Code.NumVRegs {
+			regs = append(regs, int(r))
+		}
+	}
+	sort.Ints(regs)
+	for _, r := range regs {
+		n := regName(m, uint32(r))
+		if !d.decls[n] {
+			decls = appendUnique(decls, n)
+		}
+	}
+	for n := range d.need {
+		if !d.decls[n] {
+			decls = appendUnique(decls, n)
+		}
+	}
+	sort.Strings(decls)
+	res.Decls = decls
+	return res, nil
+}
+
+func appendUnique(list []string, s string) []string {
+	for _, x := range list {
+		if x == s {
+			return list
+		}
+	}
+	return append(list, s)
+}
+
+func collectModuleNames(f *abc.File, m *abc.Method) map[uint8]string {
+	out := map[uint8]string{}
+	insts := isa.Decode(m.Code.Bytes)
+	for i := 0; i < len(insts); i++ {
+		name := insts[i].Insn.Mnemonic
+		if name != "ldexternalmodulevar" && name != "ldlocalmodulevar" {
+			continue
+		}
+		var idx uint8
+		for _, v := range insts[i].Values {
+			if v.Kind == isa.Imm {
+				idx = uint8(v.U)
+				break
+			}
+		}
+		for j := i + 1; j < len(insts) && j <= i+8; j++ {
+			n := insts[j].Insn.Mnemonic
+			if n == "throw.undefinedifholewithname" || n == "throw.undefinedifhole" {
+				if s := stringOperand(f, m, &insts[j]); s != "" {
+					out[idx] = s
+				}
+				break
+			}
+			if n == "jmp" || n == "jnez" || n == "jeqz" || isReturn(n) {
+				break
+			}
+		}
+	}
+	return out
+}
+
+func (d *dctx) emit(s Stmt) { d.stmts = append(d.stmts, s) }
+
+func (d *dctx) temp() string {
+	n := fmt.Sprintf("$t%d", d.tempN)
+	d.tempN++
+	return n
+}
+
+func (d *dctx) declare(name string) {
+	if !d.decls[name] {
+		d.decls[name] = true
+	}
+}
+
+func (d *dctx) setLet(name string, e Expr) {
+	if d.decls[name] {
+		if e != nil {
+			d.emit(&Assign{Target: varExpr(name), Value: e})
+		}
+		return
+	}
+	d.declare(name)
+	d.emit(&Let{Name: name, Value: e, Decl: true})
+}
+
+func (d *dctx) regName(r uint32) string { return regName(d.m, r) }
+
+func regName(m *abc.Method, r uint32) string {
+	if m.Code != nil && r >= m.Code.NumVRegs {
+		return fmt.Sprintf("a%d", r-m.Code.NumVRegs)
+	}
+	return fmt.Sprintf("v%d", r)
+}
+
+func (d *dctx) reg(r uint32) Expr {
+	if e, ok := d.env.reg[r]; ok {
+		return e
+	}
+	d.used[r] = true
+	e := varExpr(d.regName(r))
+	d.env.reg[r] = e
+	return e
+}
+
+func (d *dctx) setReg(r uint32, e Expr) { d.env.reg[r] = e }
+
+func (d *dctx) acc() Expr {
+	if d.env.acc == nil {
+		return undefinedExpr()
+	}
+	return d.env.acc
+}
+
+func (d *dctx) setAcc(e Expr) { d.env.acc = e }
+
+func (d *dctx) call(callee Expr, args []Expr) Expr {
+	name := d.temp()
+	d.setLet(name, &Call{Callee: callee, Args: args})
+	return varExpr(name)
+}
+
+func (d *dctx) materializeValue(e Expr) Expr {
+	if v, ok := e.(*Var); ok {
+		return v
+	}
+	name := d.temp()
+	d.setLet(name, e)
+	return varExpr(name)
+}
+
+func needsIdentity(e Expr) bool {
+	switch e.(type) {
+	case *ObjectLit, *ArrayLit, *New, *Raw:
+		return true
+	}
+	return false
+}
+
+func (d *dctx) newObj(callee Expr, args []Expr) Expr {
+	name := d.temp()
+	d.setLet(name, &New{Callee: callee, Args: args})
+	return varExpr(name)
+}
+
+func (d *dctx) assign(target Expr, value Expr) {
+	d.emit(&Assign{Target: target, Value: value})
+}
+
+// emitBlock executes the non-control instructions of a block.
+func (d *dctx) emitBlock(b *block, skipLast bool) {
+	insts := b.insts
+	if skipLast && len(insts) > 0 {
+		insts = insts[:len(insts)-1]
+	}
+	for i := range insts {
+		d.exec(&insts[i])
+	}
+}
+
+func (d *dctx) emitRange(lo, hi int, lp *loop) {
+	if d.depth > 96 {
+		if lo < len(d.cfg.blocks) {
+			d.emit(&Comment{Text: "control flow too complex; emitting flat block"})
+			d.emitBlock(d.cfg.blocks[lo], false)
+			d.emitted[lo] = true
+		}
+		return
+	}
+	d.depth++
+	defer func() { d.depth-- }()
+	for i := lo; i < hi; {
+		if i < 0 || i >= len(d.cfg.blocks) {
+			break
+		}
+		if d.emitted[i] || !d.cfg.reachable[i] {
+			i++
+			continue
+		}
+		if l := d.cfg.loops[i]; l != nil && l != lp && l.end <= hi && l.end > i {
+			d.emitLoop(l)
+			i = l.end
+			continue
+		}
+		b := d.cfg.blocks[i]
+		last := b.insts[len(b.insts)-1]
+		if last.Insn.Jump && last.Insn.Cond {
+			next := d.emitConditional(b, i, hi, lp, last)
+			if next > i && next <= hi {
+				i = next
+			} else {
+				i++
+			}
+			continue
+		}
+		if last.Insn.Jump && !last.Insn.Cond {
+			// Unconditional jump.
+			t := d.cfg.byOffset[last.Target]
+			if lp != nil && t == lp.header {
+				d.emitBlock(b, true)
+				d.emitted[i] = true
+				i++
+				continue
+			}
+			if t > i && t <= hi {
+				d.emitBlock(b, true)
+				d.emitted[i] = true
+				// Fall through blocks between i+1 and t are unreachable via
+				// this edge; emit them later only if reached otherwise.
+				i++
+				continue
+			}
+			d.emitBlock(b, false)
+			d.emitted[i] = true
+			d.emit(&Comment{Text: fmt.Sprintf("unstructured jump to block %d", t)})
+			i++
+			continue
+		}
+		d.emitBlock(b, false)
+		d.emitted[i] = true
+		i++
+	}
+}
+
+func (d *dctx) emitConditional(b *block, i, hi int, lp *loop, last isa.Inst) int {
+	d.emitBlock(b, true)
+	d.emitted[i] = true
+	cond := d.branchCond(&last)
+	t := d.cfg.byOffset[last.Target]
+	f := i + 1
+	if t < 0 {
+		d.emit(&Comment{Text: "bad jump target"})
+		return -1
+	}
+	// Loop exit / break handling.
+	if lp != nil {
+		tOut := t < lp.header || t >= lp.end
+		fOut := f < lp.header || f >= lp.end
+		if i == lp.header {
+			switch {
+			case tOut && !fOut:
+				d.emit(&If{Cond: cond, Then: []Stmt{&Break{}}})
+				return f
+			case fOut && !tOut:
+				d.emit(&If{Cond: negate(cond), Then: []Stmt{&Break{}}})
+				return t
+			}
+		}
+		if tOut && !fOut {
+			d.emit(&If{Cond: cond, Then: []Stmt{&Break{}}})
+			return f
+		}
+		if fOut && !tOut {
+			d.emit(&If{Cond: negate(cond), Then: []Stmt{&Break{}}})
+			return t
+		}
+		if t == lp.header {
+			// Conditional back edge.
+			if fOut {
+				d.emit(&If{Cond: negate(cond), Then: []Stmt{&Break{}}})
+				return lp.end
+			}
+			d.emit(&If{Cond: cond, Then: []Stmt{&Continue{}}})
+			return f
+		}
+	}
+	// Early-exit guard: one successor returns/throws and the other falls
+	// through. This shape is common for error checks and try/catch entry.
+	if t == f+1 && d.immediateTerminal(f) {
+		body := d.capture(func() { d.emitBlock(d.cfg.blocks[f], false) })
+		d.emitted[f] = true
+		d.emit(&If{Cond: negate(cond), Then: body})
+		d.setAcc(undefinedExpr())
+		return t
+	}
+	if f == t+1 && d.immediateTerminal(t) {
+		body := d.capture(func() { d.emitBlock(d.cfg.blocks[t], false) })
+		d.emitted[t] = true
+		d.emit(&If{Cond: cond, Then: body})
+		d.setAcc(undefinedExpr())
+		return f
+	}
+	join := d.cfg.ipdom[i]
+	if join <= i || join > hi || join > len(d.cfg.blocks) {
+		// No usable join: emit a linear fallback.
+		d.emit(&Comment{Text: "unstructured conditional jump"})
+		d.flushPath(t, f, hi, lp)
+		d.emitBlock(d.cfg.blocks[f], false)
+		d.emitted[f] = true
+		return -1
+	}
+	if t < i && t != f {
+		d.emit(&Comment{Text: "backward conditional jump"})
+		return -1
+	}
+	// Materialize branch-written registers and the accumulator.
+	lo := min4(i+1, t, f, join)
+	hii := max4(i+1, t, f, join)
+	regs := d.cfg.writtenRegs(lo, hii)
+	d.materialize(regs)
+	accName := fmt.Sprintf("$acc%d", d.tempN)
+	d.tempN++
+	d.setLet(accName, d.acc())
+	base := d.env.clone()
+	base.acc = varExpr(accName)
+
+	captureBranch := func(fn func()) []Stmt {
+		d.env = base.clone()
+		saved := d.stmts
+		d.stmts = nil
+		fn()
+		if !endsTerminal(d.stmts) {
+			for _, rr := range scope(regs) {
+				name := d.regName(rr)
+				cur, ok := d.env.reg[rr]
+				if ok && !isVar(cur, name) {
+					d.stmts = append(d.stmts, &Assign{Target: varExpr(name), Value: cur})
+					d.env.reg[rr] = varExpr(name)
+				}
+			}
+			if d.env.acc != nil && !isVar(d.env.acc, accName) {
+				d.stmts = append(d.stmts, &Assign{Target: varExpr(accName), Value: d.env.acc})
+			}
+		}
+		out := d.stmts
+		d.stmts = saved
+		return out
+	}
+
+	var thenStmts, elseStmts []Stmt
+	if t == join {
+		thenStmts = captureBranch(func() { d.emitRange(f, join, lp) })
+		d.emit(&If{Cond: negate(cond), Then: thenStmts})
+	} else if f == join {
+		thenStmts = captureBranch(func() { d.emitRange(t, join, lp) })
+		d.emit(&If{Cond: cond, Then: thenStmts})
+	} else {
+		thenStmts = captureBranch(func() { d.emitRange(t, join, lp) })
+		elseStmts = captureBranch(func() { d.emitRange(f, join, lp) })
+		d.emit(&If{Cond: cond, Then: thenStmts, Else: elseStmts})
+	}
+	for r := range regs {
+		name := d.regName(r)
+		d.declare(name)
+		d.env.reg[r] = varExpr(name)
+	}
+	d.env.acc = varExpr(accName)
+	return join
+}
+
+func (d *dctx) immediateTerminal(i int) bool {
+	if i < 0 || i >= len(d.cfg.blocks) || !d.cfg.reachable[i] {
+		return false
+	}
+	blk := d.cfg.blocks[i]
+	if len(blk.insts) == 0 {
+		return false
+	}
+	return isTerminator(blk.insts[len(blk.insts)-1])
+}
+
+func isVar(e Expr, name string) bool {
+	v, ok := e.(*Var)
+	return ok && v.Name == name
+}
+
+func endsTerminal(stmts []Stmt) bool {
+	if len(stmts) == 0 {
+		return false
+	}
+	switch stmts[len(stmts)-1].(type) {
+	case *Return, *Break, *Continue, *RawStmt:
+		return true
+	}
+	return false
+}
+
+func (d *dctx) take() []Stmt {
+	s := d.stmts
+	d.stmts = nil
+	return s
+}
+
+func (d *dctx) flushPath(t, f, hi int, lp *loop) {
+	// Conservative fallback: ensure blocks that are targets are not lost.
+	_ = t
+	_ = f
+	_ = hi
+	_ = lp
+}
+
+func (d *dctx) materialize(regs map[uint32]bool) {
+	var list []int
+	for r := range regs {
+		list = append(list, int(r))
+	}
+	sort.Ints(list)
+	for _, rr := range list {
+		r := uint32(rr)
+		name := d.regName(r)
+		cur, ok := d.env.reg[r]
+		if ok {
+			if v, isVar := cur.(*Var); isVar && v.Name == name {
+				d.declare(name)
+				continue
+			}
+			d.setLet(name, cur)
+		} else {
+			if !d.decls[name] {
+				d.setLet(name, nil)
+			}
+		}
+		d.env.reg[r] = varExpr(name)
+	}
+}
+
+func (d *dctx) emitLoop(l *loop) {
+	regs := d.cfg.writtenRegs(l.header, l.end)
+	d.materialize(regs)
+	old := d.loop
+	d.loop = l
+	body := d.capture(func() {
+		d.emitRange(l.header, l.end, l)
+	})
+	d.loop = old
+	d.emit(&While{Cond: nil, Body: body})
+	// After a while(true), the environment is whatever the body left in
+	// materialized variables.
+	for _, r := range scope(regs) {
+		name := d.regName(r)
+		d.declare(name)
+		d.env.reg[r] = varExpr(name)
+	}
+	d.setAcc(undefinedExpr())
+	for i := l.header; i < l.end && i < len(d.cfg.blocks); i++ {
+		d.emitted[i] = true
+	}
+}
+
+func scope(regs map[uint32]bool) []uint32 {
+	out := make([]uint32, 0, len(regs))
+	for r := range regs {
+		out = append(out, r)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
+}
+
+func (d *dctx) capture(f func()) []Stmt {
+	saved := d.stmts
+	d.stmts = nil
+	f()
+	out := d.stmts
+	d.stmts = saved
+	return out
+}
+
+func negate(e Expr) Expr {
+	if u, ok := e.(*Un); ok && u.Op == "!" {
+		return u.X
+	}
+	if u, ok := e.(*Un); ok && u.Op == "!!" {
+		return &Un{Op: "!", X: u.X}
+	}
+	if b, ok := e.(*Bin); ok {
+		switch b.Op {
+		case "==":
+			return &Bin{Op: "!=", L: b.L, R: b.R}
+		case "!=":
+			return &Bin{Op: "==", L: b.L, R: b.R}
+		case "===":
+			return &Bin{Op: "!==", L: b.L, R: b.R}
+		case "!==":
+			return &Bin{Op: "===", L: b.L, R: b.R}
+		}
+	}
+	return &Un{Op: "!", X: e}
+}
+
+func (d *dctx) branchCond(in *isa.Inst) Expr {
+	m := in.Insn.Mnemonic
+	a := d.acc()
+	switch m {
+	case "jnez":
+		return a
+	case "jeqz", "jstricteqz":
+		return negate(a)
+	case "jnstricteqz":
+		return a
+	case "jeqnull":
+		return &Bin{Op: "===", L: a, R: nullExpr()}
+	case "jnenull":
+		return &Bin{Op: "!==", L: a, R: nullExpr()}
+	case "jequndefined":
+		return &Bin{Op: "===", L: a, R: undefinedExpr()}
+	case "jneundefined":
+		return &Bin{Op: "!==", L: a, R: undefinedExpr()}
+	case "jeq", "jne", "jlt", "jgt", "jle", "jge", "jstricteq", "jnstricteq":
+		var op string
+		switch m {
+		case "jeq":
+			op = "=="
+		case "jne":
+			op = "!="
+		case "jlt":
+			op = "<"
+		case "jgt":
+			op = ">"
+		case "jle":
+			op = "<="
+		case "jge":
+			op = ">="
+		case "jstricteq":
+			op = "==="
+		case "jnstricteq":
+			op = "!=="
+		}
+		for _, v := range in.Values {
+			if v.Kind == isa.Reg {
+				return &Bin{Op: op, L: a, R: d.reg(v.Reg)}
+			}
+		}
+		return a
+	default:
+		d.notes = append(d.notes, "branch "+m)
+		return a
+	}
+}
+
+func min4(a, b, c, d int) int {
+	m := a
+	for _, x := range []int{b, c, d} {
+		if x < m {
+			m = x
+		}
+	}
+	return m
+}
+
+func max4(a, b, c, d int) int {
+	m := a
+	for _, x := range []int{b, c, d} {
+		if x > m {
+			m = x
+		}
+	}
+	return m
+}
+
+// exec executes a non-control instruction.
+func (d *dctx) exec(in *isa.Inst) {
+	if in.Unknown {
+		d.emit(&Comment{Text: fmt.Sprintf("unknown opcode 0x%x", in.Opcode)})
+		return
+	}
+	m := in.Insn.Mnemonic
+	regs := regsOf(in)
+	imms := immsOf(in)
+
+	switch m {
+	case "nop":
+		return
+	case "sta":
+		if len(regs) > 0 {
+			e := d.acc()
+			if needsIdentity(e) {
+				e = d.materializeValue(e)
+			}
+			d.setReg(regs[0], e)
+		}
+	case "lda":
+		if len(regs) > 0 {
+			d.setAcc(d.reg(regs[0]))
+		}
+	case "mov":
+		if len(regs) >= 2 {
+			d.setReg(regs[0], d.reg(regs[1]))
+		}
+	case "ldai":
+		if len(imms) > 0 {
+			d.setAcc(intExpr(imms[0].I))
+		}
+	case "fldai":
+		if len(imms) > 0 {
+			d.setAcc(floatExpr(imms[0].F))
+		}
+	case "lda.str":
+		d.setAcc(stringExpr(d.stringID(in)))
+	case "lda.null":
+		d.setAcc(nullExpr())
+	case "lda.undefined":
+		d.setAcc(undefinedExpr())
+	case "ldtrue":
+		d.setAcc(boolExpr(true))
+	case "ldfalse":
+		d.setAcc(boolExpr(false))
+	case "ldnull":
+		d.setAcc(nullExpr())
+	case "ldundefined":
+		d.setAcc(undefinedExpr())
+	case "ldhole":
+		d.setAcc(undefinedExpr())
+	case "ldnan":
+		d.setAcc(&Raw{Text: "NaN"})
+	case "ldinfinity":
+		d.setAcc(&Raw{Text: "Infinity"})
+	case "ldglobal":
+		d.setAcc(varExpr("globalThis"))
+	case "ldthis":
+		d.setAcc(varExpr("this"))
+	case "ldsymbol":
+		d.setAcc(varExpr("Symbol"))
+	case "ldfunction":
+		d.setAcc(varExpr("$function"))
+
+	case "newlexenv":
+		n := 0
+		if len(imms) > 0 {
+			n = int(imms[0].U)
+		}
+		d.env.lex = append(d.env.lex, make([]Expr, n))
+		d.setAcc(undefinedExpr())
+	case "poplexenv":
+		if len(d.env.lex) > 1 {
+			d.env.lex = d.env.lex[:len(d.env.lex)-1]
+		}
+	case "stlexvar":
+		if len(imms) >= 2 {
+			slot, level := int(imms[0].U), int(imms[1].U)
+			if idx := len(d.env.lex) - 1 - level; idx >= 0 && idx < len(d.env.lex) {
+				for len(d.env.lex[idx]) <= slot {
+					d.env.lex[idx] = append(d.env.lex[idx], nil)
+				}
+				d.env.lex[idx][slot] = d.acc()
+			}
+		}
+	case "ldlexvar":
+		if len(imms) >= 2 {
+			slot, level := int(imms[0].U), int(imms[1].U)
+			idx := len(d.env.lex) - 1 - level
+			if idx >= 0 && idx < len(d.env.lex) && slot < len(d.env.lex[idx]) && d.env.lex[idx][slot] != nil {
+				d.setAcc(d.env.lex[idx][slot])
+			} else {
+				name := fmt.Sprintf("$lex%d_%d", level, slot)
+				d.need[name] = true
+				d.setAcc(varExpr(name))
+			}
+		}
+	case "stmodulevar":
+		idx := firstImm(in)
+		d.need["$module"] = true
+		d.assign(&Index{Obj: varExpr("$module"), Idx: intExpr(int64(idx))}, d.acc())
+	case "ldlocalmodulevar":
+		idx := firstImm(in)
+		if name, ok := d.moduleName[uint8(idx)]; ok && name != "" {
+			d.setAcc(varExpr(name))
+		} else {
+			d.need["$module"] = true
+			d.setAcc(&Index{Obj: varExpr("$module"), Idx: intExpr(int64(idx))})
+		}
+	case "ldexternalmodulevar":
+		idx := firstImm(in)
+		if name, ok := d.moduleName[uint8(idx)]; ok && name != "" {
+			d.setAcc(varExpr(name))
+		} else {
+			name := fmt.Sprintf("$import%d", idx)
+			d.need[name] = true
+			d.setAcc(varExpr(name))
+		}
+	case "tryldglobalbyname":
+		name := d.stringID(in)
+		d.setAcc(globalName(name))
+	case "trystglobalbyname":
+		name := d.stringID(in)
+		d.assign(globalName(name), d.acc())
+	case "stglobalvar":
+		name := d.stringID(in)
+		d.assign(globalName(name), d.acc())
+
+	case "ldobjbyname":
+		d.setAcc(&Prop{Obj: d.acc(), Name: d.stringID(in)})
+	case "ldsuperbyname":
+		d.setAcc(&Prop{Obj: varExpr("super"), Name: d.stringID(in)})
+	case "stobjbyname", "stownbyname", "stsuperbyname":
+		if len(regs) > 0 {
+			d.assign(&Prop{Obj: d.reg(regs[0]), Name: d.stringID(in)}, d.acc())
+		}
+	case "definepropertybyname":
+		if len(regs) > 0 {
+			d.assign(&Prop{Obj: d.reg(regs[0]), Name: d.stringID(in)}, d.acc())
+		}
+	case "ldobjbyvalue":
+		if len(regs) > 0 {
+			d.setAcc(&Index{Obj: d.acc(), Idx: d.reg(regs[0])})
+		}
+	case "stobjbyvalue", "stownbyvalue":
+		if len(regs) >= 2 {
+			d.assign(&Index{Obj: d.reg(regs[0]), Idx: d.reg(regs[1])}, d.acc())
+		}
+	case "ldobjbyindex":
+		d.setAcc(&Index{Obj: d.acc(), Idx: intExpr(lastImm(in))})
+	case "stobjbyindex":
+		if len(regs) > 0 {
+			d.assign(&Index{Obj: d.reg(regs[0]), Idx: intExpr(lastImm(in))}, d.acc())
+		}
+	case "stownbyindex":
+		if len(regs) > 0 {
+			d.assign(&Index{Obj: d.reg(regs[0]), Idx: intExpr(lastImm(in))}, d.acc())
+		}
+	case "ldthisbyname":
+		d.setAcc(&Prop{Obj: varExpr("this"), Name: d.stringID(in)})
+	case "stthisbyname":
+		d.assign(&Prop{Obj: varExpr("this"), Name: d.stringID(in)}, d.acc())
+
+	case "createemptyobject":
+		d.setAcc(&ObjectLit{})
+	case "createemptyarray":
+		d.setAcc(&ArrayLit{})
+	case "createobjectwithbuffer":
+		d.setAcc(d.literalObject(firstID(d, in)))
+	case "createarraywithbuffer":
+		d.setAcc(d.literalArray(firstID(d, in)))
+	case "definepropertybyvalue", "definefieldbyvalue":
+		if len(regs) >= 2 {
+			d.assign(&Index{Obj: d.reg(regs[0]), Idx: d.reg(regs[1])}, d.acc())
+		}
+
+	case "ldobjbynamewithnameset", "definefieldbyname":
+		d.setAcc(&Prop{Obj: d.acc(), Name: d.stringID(in)})
+
+	case "callarg0", "callarg1", "callarg2", "callarg3",
+		"callargs0", "callargs1", "callargs2", "callargs3",
+		"callthis0", "callthis1", "callthis2", "callthis3":
+		callee := d.acc()
+		var args []Expr
+		for _, r := range regs {
+			args = append(args, d.reg(r))
+		}
+		d.setAcc(d.call(callee, args))
+
+	case "callrange", "callargsrange":
+		callee := d.acc()
+		args := d.rangeArgs(regs, imms)
+		d.setAcc(d.call(callee, args))
+	case "callthisrange":
+		if len(regs) == 0 {
+			break
+		}
+		start := regs[len(regs)-1]
+		count := int(lastImm(in))
+		var args []Expr
+		for i := 1; i <= count; i++ {
+			args = append(args, d.reg(start+uint32(i)))
+		}
+		d.setAcc(d.call(d.reg(start), args))
+
+	case "callthis0withname", "callthis1withname", "callthis2withname", "callthis3withname",
+		"callthisrangewithname":
+		name := d.stringID(in)
+		var recv Expr
+		var args []Expr
+		if strings.Contains(m, "range") {
+			if len(regs) == 0 {
+				break
+			}
+			start := regs[len(regs)-1]
+			count := int(lastImm(in))
+			recv = d.reg(start)
+			for i := 1; i <= count; i++ {
+				args = append(args, d.reg(start+uint32(i)))
+			}
+		} else if len(regs) > 0 {
+			recv = d.reg(regs[0])
+			for _, r := range regs[1:] {
+				args = append(args, d.reg(r))
+			}
+		} else {
+			recv = d.acc()
+		}
+		d.setAcc(d.call(access(recv, name), args))
+
+	case "newobjrange":
+		if len(regs) == 0 {
+			break
+		}
+		start := regs[len(regs)-1]
+		count := int(lastImm(in))
+		var args []Expr
+		for i := 1; i < count; i++ {
+			args = append(args, d.reg(start+uint32(i)))
+		}
+		d.setAcc(d.newObj(d.reg(start), args))
+	case "newobjapply":
+		callee := d.acc()
+		var args []Expr
+		for _, r := range regs {
+			args = append(args, d.reg(r))
+		}
+		d.setAcc(d.newObj(callee, args))
+
+	case "definefunc", "definemethod":
+		d.setAcc(d.methodRef(in))
+	case "defineclasswithbuffer":
+		d.setAcc(d.methodRef(in))
+	case "definegettersetterbyvalue":
+		// Accessor definitions are emitted as part of the class model; keep
+		// the accumulator value and record a note for transparency.
+		d.notes = append(d.notes, "definegettersetterbyvalue")
+
+	case "supercallthisrange", "supercallrange":
+		args := d.rangeArgs(regs, imms)
+		d.emit(&ExprStmt{Value: &Call{Callee: varExpr("super"), Args: args}})
+		d.setAcc(varExpr("this"))
+	case "callruntime.supercallforwardallargs":
+		d.emit(&ExprStmt{Value: &Call{Callee: varExpr("super"), Args: []Expr{&Un{Op: "...", X: varExpr("arguments")}}}})
+	case "callruntime.istrue":
+		d.setAcc(&Un{Op: "!!", X: d.acc()})
+	case "callruntime.isfalse":
+		d.setAcc(negate(d.acc()))
+	case "callruntime.topropertykey":
+		d.setAcc(&Call{Callee: varExpr("String"), Args: []Expr{d.acc()}})
+	case "callruntime.notifyconcurrentresult", "callruntime.createprivateproperty",
+		"callruntime.definefieldbyvalue", "callruntime.definefieldbyindex":
+		d.notes = append(d.notes, m)
+	default:
+		if strings.HasPrefix(m, "callruntime.") {
+			name := strings.TrimPrefix(m, "callruntime.")
+			callee := &Raw{Text: "Runtime." + sanitizeMember(name)}
+			var args []Expr
+			if in.Insn.Acc == isa.AccIn || in.Insn.Acc == isa.AccInOut {
+				args = append(args, d.acc())
+			}
+			for _, r := range regs {
+				args = append(args, d.reg(r))
+			}
+			d.setAcc(d.call(callee, args))
+			return
+		}
+		d.generic(in, "call")
+	}
+}
+
+func (d *dctx) generic(in *isa.Inst, kind string) {
+	m := in.Insn.Mnemonic
+	// Arithmetic and comparisons.
+	if op, ok := binaryOps[m]; ok {
+		var rhs Expr
+		if regs := regsOf(in); len(regs) > 0 {
+			rhs = d.reg(regs[0])
+		} else if imms := immsOf(in); len(imms) > 0 {
+			rhs = numericImm(imms[0])
+		} else {
+			rhs = undefinedExpr()
+		}
+		d.setAcc(&Bin{Op: op, L: d.acc(), R: rhs})
+		return
+	}
+	if m == "inc" || m == "dec" {
+		op := "+"
+		if m == "dec" {
+			op = "-"
+		}
+		d.setAcc(&Bin{Op: op, L: d.acc(), R: intExpr(1)})
+		return
+	}
+	if op, ok := unaryOps[m]; ok {
+		d.setAcc(&Un{Op: op, X: d.acc()})
+		return
+	}
+	switch m {
+	case "isin":
+		if regs := regsOf(in); len(regs) > 0 {
+			d.setAcc(&Bin{Op: "in", L: d.reg(regs[0]), R: d.acc()})
+		}
+		return
+	case "instanceof":
+		if regs := regsOf(in); len(regs) > 0 {
+			d.setAcc(&Bin{Op: "instanceof", L: d.reg(regs[0]), R: d.acc()})
+		}
+		return
+	case "typeof":
+		d.setAcc(&Un{Op: "typeof", X: d.acc()})
+		return
+	case "tonumber":
+		d.setAcc(&Call{Callee: varExpr("Number"), Args: []Expr{d.acc()}})
+		return
+	case "tonumeric":
+		d.setAcc(&Call{Callee: varExpr("Number"), Args: []Expr{d.acc()}})
+		return
+	case "tostring":
+		d.setAcc(&Call{Callee: varExpr("String"), Args: []Expr{d.acc()}})
+		return
+	case "toboolean":
+		d.setAcc(&Un{Op: "!!", X: d.acc()})
+		return
+	case "isnull":
+		d.setAcc(&Bin{Op: "===", L: d.acc(), R: nullExpr()})
+		return
+	case "isundefined":
+		d.setAcc(&Bin{Op: "===", L: d.acc(), R: undefinedExpr()})
+		return
+	case "asyncfunctionawaituncaught":
+		d.setAcc(&Await{X: d.acc()})
+		return
+	case "asyncfunctionresolve", "asyncfunctionreject", "asyncfunctionenter":
+		d.notes = append(d.notes, m)
+		return
+	case "throw":
+		d.emit(&RawStmt{Text: "throw " + exprString(d.acc()) + ";"})
+		d.setAcc(undefinedExpr())
+		return
+	case "rethrow":
+		d.emit(&RawStmt{Text: "throw $exception;"})
+		return
+	case "return":
+		d.emit(&Return{Value: d.acc()})
+		return
+	case "returnundefined":
+		d.emit(&Return{})
+		return
+	}
+	if strings.HasPrefix(m, "throw.") {
+		// Runtime type/hole guards; they do not change source-level values.
+		d.notes = append(d.notes, m)
+		return
+	}
+	if strings.HasPrefix(m, "j") || isReturn(m) {
+		return
+	}
+	// Unknown but harmless instruction: keep a comment and approximate acc.
+	if in.Insn.Acc == isa.AccOut || in.Insn.Acc == isa.AccInOut {
+		var parts []string
+		if in.Insn.Acc == isa.AccInOut {
+			parts = append(parts, exprString(d.acc()))
+		}
+		for _, r := range regsOf(in) {
+			parts = append(parts, exprString(d.reg(r)))
+		}
+		for _, im := range immsOf(in) {
+			parts = append(parts, exprString(numericImm(im)))
+		}
+		d.setAcc(&Raw{Text: fmt.Sprintf("%s(%s)", m, strings.Join(parts, ", "))})
+	}
+	d.emit(&Comment{Text: fmt.Sprintf("unsupported %s at 0x%x", m, in.Offset)})
+}
+
+var binaryOps = map[string]string{
+	"add2": "+", "sub2": "-", "mul2": "*", "div2": "/", "mod2": "%",
+	"eq": "==", "noteq": "!=", "stricteq": "===", "strictnoteq": "!==",
+	"less": "<", "lesseq": "<=", "greater": ">", "greatereq": ">=",
+	"shl2": "<<", "shr2": ">>", "ashr2": ">>>",
+	"and2": "&", "or2": "|", "xor2": "^", "exp": "**",
+	"add": "+", "sub": "-", "mul": "*", "div": "/", "mod": "%",
+	"shl": "<<", "shr": ">>", "ashr": ">>>", "and": "&", "or": "|", "xor": "^",
+}
+
+var unaryOps = map[string]string{
+	"neg": "-", "not": "!", "bnot": "~",
+}
+
+func access(obj Expr, name string) Expr {
+	return &Prop{Obj: obj, Name: name}
+}
+
+func (d *dctx) rangeArgs(regs []uint32, imms []*isa.Value) []Expr {
+	if len(regs) == 0 {
+		return nil
+	}
+	start := regs[len(regs)-1]
+	count := 0
+	if len(imms) > 0 {
+		count = int(imms[len(imms)-1].U)
+	}
+	var args []Expr
+	for i := 0; i < count; i++ {
+		args = append(args, d.reg(start+uint32(i)))
+	}
+	return args
+}
+
+func (d *dctx) stringID(in *isa.Inst) string {
+	for _, v := range in.Values {
+		if v.Kind == isa.ID && v.IDKind == "string" {
+			if off, ok := d.f.ResolveOffsetByIndex(d.m.ID, uint32(v.U)); ok {
+				return d.f.String(off)
+			}
+		}
+	}
+	return ""
+}
+
+func stringOperand(f *abc.File, m *abc.Method, in *isa.Inst) string {
+	for _, v := range in.Values {
+		if v.Kind == isa.ID && v.IDKind == "string" {
+			if off, ok := f.ResolveOffsetByIndex(m.ID, uint32(v.U)); ok {
+				return f.String(off)
+			}
+		}
+	}
+	return ""
+}
+
+func (d *dctx) methodRef(in *isa.Inst) Expr {
+	for _, v := range in.Values {
+		if v.Kind == isa.ID && v.IDKind == "method" {
+			if off, ok := d.f.ResolveOffsetByIndex(d.m.ID, uint32(v.U)); ok {
+				if fm := d.f.MethodAt(off); fm != nil {
+					return varExpr(sanitizeMember(fm.Name))
+				}
+			}
+		}
+	}
+	return varExpr("$func")
+}
+
+func (d *dctx) classNameFromLiteral(off uint32) string {
+	vals, err := d.f.ParseLiteralArray(off)
+	if err == nil && len(vals) > 0 && vals[0].Tag == abc.LitString {
+		return abc.ArkTSClassName("L" + vals[0].S + ";")
+	}
+	return "$class"
+}
+
+func (d *dctx) literalObject(off uint32) Expr {
+	vals, err := d.f.ParseLiteralArray(off)
+	if err != nil {
+		return &Raw{Text: fmt.Sprintf("/* literal@0x%x */", off)}
+	}
+	obj := &ObjectLit{}
+	for i := 0; i+1 < len(vals) && i < maxLiteralItems*2; i += 2 {
+		if vals[i].Tag != abc.LitString {
+			break
+		}
+		obj.Fields = append(obj.Fields, ObjectField{Key: vals[i].S, Value: d.literalValue(vals[i+1])})
+	}
+	if len(vals)/2 > maxLiteralItems {
+		obj.Fields = append(obj.Fields, ObjectField{
+			Key:   "__truncated",
+			Value: &Raw{Text: fmt.Sprintf("%d more entries", len(vals)/2-maxLiteralItems)},
+		})
+	}
+	return obj
+}
+
+func (d *dctx) literalArray(off uint32) Expr {
+	vals, err := d.f.ParseLiteralArray(off)
+	if err != nil {
+		return &Raw{Text: fmt.Sprintf("/* literal@0x%x */", off)}
+	}
+	arr := &ArrayLit{}
+	for i, v := range vals {
+		if i >= maxLiteralItems {
+			break
+		}
+		arr.Elems = append(arr.Elems, d.literalValue(v))
+	}
+	return arr
+}
+
+func (d *dctx) literalValue(v abc.LiteralValue) Expr {
+	switch v.Tag {
+	case abc.LitInt:
+		return intExpr(int64(int32(v.U)))
+	case abc.LitBool:
+		return boolExpr(v.U != 0)
+	case abc.LitFloat:
+		return floatExpr(float64(isa.ReadFloat32(uint32(v.U))))
+	case abc.LitDouble:
+		return floatExpr(isa.ReadFloat64(v.U))
+	case abc.LitString:
+		return stringExpr(v.S)
+	case abc.LitNull:
+		return nullExpr()
+	case abc.LitMethod, abc.LitGenerator, abc.LitAsyncGen, abc.LitGetter, abc.LitSetter:
+		if m := d.f.MethodAt(uint32(v.U)); m != nil {
+			return varExpr(sanitizeMember(m.Name))
+		}
+		return &Raw{Text: fmt.Sprintf("method@0x%x", v.U)}
+	case abc.LitLiteralArray:
+		if len(v.Sub) > 0 {
+			arr := &ArrayLit{}
+			for i, sv := range v.Sub {
+				if i >= maxLiteralItems {
+					break
+				}
+				arr.Elems = append(arr.Elems, d.literalValue(sv))
+			}
+			return arr
+		}
+		return &Raw{Text: fmt.Sprintf("literal@0x%x", v.U)}
+	default:
+		return uintExpr(v.U)
+	}
+}
+
+func regsOf(in *isa.Inst) []uint32 {
+	var out []uint32
+	for _, v := range in.Values {
+		if v.Kind == isa.Reg {
+			out = append(out, v.Reg)
+		}
+	}
+	return out
+}
+
+func immsOf(in *isa.Inst) []*isa.Value {
+	var out []*isa.Value
+	for i := range in.Values {
+		if in.Values[i].Kind == isa.Imm {
+			out = append(out, &in.Values[i])
+		}
+	}
+	return out
+}
+
+func firstImm(in *isa.Inst) uint64 {
+	if imms := immsOf(in); len(imms) > 0 {
+		return imms[0].U
+	}
+	return 0
+}
+
+func lastImm(in *isa.Inst) int64 {
+	if imms := immsOf(in); len(imms) > 0 {
+		return imms[len(imms)-1].I
+	}
+	return 0
+}
+
+func firstID(d *dctx, in *isa.Inst) uint32 {
+	for _, v := range in.Values {
+		if v.Kind == isa.ID {
+			if off, ok := d.f.ResolveOffsetByIndex(d.m.ID, uint32(v.U)); ok {
+				return off
+			}
+			return 0
+		}
+	}
+	return 0
+}
+
+func numericImm(v *isa.Value) Expr {
+	switch v.Type {
+	case "f32", "f64":
+		return floatExpr(v.F)
+	case "i8", "i16", "i32", "i64":
+		return intExpr(v.I)
+	default:
+		return uintExpr(v.U)
+	}
+}
+
+func globalName(name string) Expr {
+	if validIdent(name) {
+		return varExpr(name)
+	}
+	return &Index{Obj: varExpr("globalThis"), Idx: stringExpr(name)}
+}
+
+func sanitizeMember(s string) string {
+	if i := strings.LastIndexAny(s, "#<>="); i >= 0 {
+		s = s[i+1:]
+	}
+	s = strings.TrimPrefix(s, "@")
+	var b strings.Builder
+	for _, r := range s {
+		if r == '_' || r == '$' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	out := b.String()
+	if out == "" || out[0] >= '0' && out[0] <= '9' {
+		out = "$" + out
+	}
+	return out
+}

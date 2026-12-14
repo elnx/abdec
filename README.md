@@ -1,0 +1,193 @@
+# abdec
+
+`abdec` 是一个**纯 Go** 实现的鸿蒙 ArkTS 字节码（`.abc`）反编译工具。它可以读取单个 ABC 文件或 HAP/HSP 包，解析 ArkCompiler 方舟字节码、类/方法/字段/字面量等元数据，重建控制流和表达式，并按原工程的源码路径输出一个类似 ArkTS 工程的目录树。
+
+- 无 CGO、无 JDK、无外部反编译服务，`go build` 即可得到单文件可执行程序。
+- 支持 Linux / macOS / Windows 交叉编译。
+- 解析失败或遇到未实现指令时不会中断整个文件：会跳过坏方法、在输出中留注释并写入报告。
+
+> 输出的目标不是“可重新编译的原始工程”，而是**尽可能接近原始 ArkTS 语义的伪源码**。编译器降级、闭包、状态管理装饰器等会丢失部分原始写法，详见“限制”。
+
+## 构建
+
+```bash
+make build          # 输出 bin/abdec
+make test           # 单元测试
+make dist           # 输出 dist/ 下 Linux/macOS/Windows 多平台二进制
+```
+
+手工构建：
+
+```bash
+CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o abdec ./cmd/abdec
+```
+
+## 使用
+
+```bash
+# HAP / HSP
+./abdec -in HiNotePad.hap -out out
+
+# 单个 ABC
+./abdec -in modules.abc -out out
+
+# 输入目录（递归处理 .abc / .hap / .hsp）
+./abdec -in ./samples -out out
+
+# 指定没有源码信息时使用的模块目录
+./abdec -in modules.abc -out out -module entry
+```
+
+参数：
+
+| 参数 | 说明 |
+| --- | --- |
+| `-in` | 输入 `.abc`、`.hap`、`.hsp` 或目录 |
+| `-out` | 输出工程目录 |
+| `-module` | ABC 中没有 `SOURCE_FILE` 信息时使用的默认模块名，默认 `entry` |
+| `-version` | 打印版本 |
+
+运行后会输出每个 ABC 的版本、类数、方法数和写出的文件数，并生成 `abdec-report.json`。
+
+## 输出结构
+
+HAP 包会先按工程结构解包，再反编译其中的 ABC：
+
+```text
+out/
+├── entry/
+│   ├── libs/arm64-v8a/libentry.so
+│   └── src/main/
+│       ├── ets/
+│       │   ├── modules.abc              # 保留原始字节码，便于复核
+│       │   ├── entryability/EntryAbility.ets
+│       │   ├── pages/Index.ets
+│       │   └── ...
+│       ├── module.json
+│       ├── module.json5
+│       ├── resources/
+│       ├── resources.index
+│       └── ...
+├── pkg_modules/...                      # HAP 内捆绑的第三方 ABC 反编译结果
+├── _abc/                                # 直接输入 ABC 时的原始副本
+└── abdec-report.json
+```
+
+源码路径优先来自 ABC 的 `SOURCE_FILE` 元数据。例如 `entry|entry|1.0.0|src/main/ets/pages/Index.ts` 会被归一化为 `entry/src/main/ets/pages/Index.ets`。没有源码信息时，会根据类描述符推导路径。
+
+反编译结果示例：
+
+```ts
+// Decompiled by abdec from ets/modules.abc (abc 24.0.0.0)
+// Original source: entry/src/main/ets/pages/Index.ets
+// Best-effort reconstruction; the output is not guaranteed to compile.
+
+export class Index {
+  storage: any;
+  windowKey: string;
+
+  constructor(...args: any[]) {
+    this.__isShow = this.createLocalStorageLink(LocalStoragePropName.IS_SHOW_DETAIL, false, "isShow");
+    this.storage = LocalStorage.getShared();
+    // ...
+  }
+
+  $lambda(...args: any[]): any {
+    let $t0 = Logger.info($lex0_1, "startLoadWeb");
+    // ...
+  }
+}
+```
+
+## 实现概要
+
+### 1. ABC 文件解析（`internal/abc`）
+
+按 `libpandafile` 的磁盘格式实现：
+
+- 文件头、版本、类索引表、Index Section；
+- 类的内联 MUTF-8 描述符、父类、接口、`SOURCE_LANG` / `SOURCE_FILE` 等 tagged data；
+- 字段：类型编码、名称、访问标志、常量值；
+- 方法：原型、访问标志、`CODE` / `DEBUG_INFO` 等 tag、代码项、try/catch 表；
+- 字符串池：MUTF-8、ASCII 标记、NUL 终止；
+- 字面量数组：`string` / `method` / `i32` / `u1` / `null_value` / 嵌套字面量等 tag；
+- 16 位 id 操作数统一通过方法 Index 表解析（与 `ResolveOffsetByIndex` 一致）。
+
+### 2. ISA 指令表（`internal/isa`）
+
+`tools/genisa.py` 从 OpenHarmony `arkcompiler/runtime_core/isa/isa.yaml` 生成 `internal/isa/table_gen.go`，包含：
+
+- 332 个具体 opcode 编码（含 `throw.` / `wide.` / `deprecated.` / `callruntime.` 前缀）；
+- 每个字段的位偏移、位宽、操作数类型、累加器读写效果、跳转/条件跳转/返回标记；
+- 解码器按位读取（支持 4 位寄存器、跨字节字段、64 位立即数）。
+
+生成文件已提交，构建不需要 Python 或 YAML 解析器。修改 ISA 后重新生成：
+
+```bash
+python3 tools/genisa.py /path/to/arkcompiler/runtime_core/isa/isa.yaml > internal/isa/table_gen.go
+```
+
+### 3. 反编译器（`internal/decomp`）
+
+流程：
+
+1. **解码 + 基本块**：按跳转目标和跳转后指令切分基本块，建立前驱/后继。
+2. **支配关系**：计算 dominator、post-dominator、直接后支配节点，识别自然循环。
+3. **结构恢复**：恢复 `if/else`、`while (true) { ... break ... }`、早退 return 守卫；循环使用显式 `break`，避免依赖复杂的 phi 恢复。
+4. **表达式重建**：寄存器/累加器符号执行，折叠 `sta`/`lda`/`mov`/`ldobjbyname`/`stobjbyname` 等链；函数调用立即落成临时变量以保证求值顺序。
+5. **分支合并**：在汇合点把分支内写过的寄存器和累加器物化成变量；单次使用的临时变量在最后做保守内联。
+6. **源工程组织**：按 `SOURCE_FILE` 分组，输出类、字段、构造器、方法、模块初始化函数。
+
+已覆盖大部分 ArkTS 应用常见指令，包括：
+
+- 属性/索引读写、对象/数组字面量、`createobjectwithbuffer` / `createarraywithbuffer`；
+- `callarg*` / `callargs*` / `callthis*withname` / `callthisrange*` / `newobjrange` / `supercallthisrange`；
+- 算术、比较、位运算、`typeof` / `in` / `instanceof` / `await`；
+- `ldlexvar` / `stlexvar` 闭包变量、`ldexternalmodulevar` / `ldlocalmodulevar` / `stmodulevar`；
+- 字符串、整数、浮点、布尔、null/undefined 常量。
+
+未实现或无法可靠恢复的指令会输出 `// unsupported ... at 0x...` 注释，并尽量保留副作用。
+
+### 4. HAP 解包（`internal/hap`）
+
+- 使用标准库 `archive/zip`；
+- 解析根目录 `module.json` 得到模块名；
+- 保留 `resources/`、`resources.index`、`libs/`、`module.json` 等原文件；
+- `.abc` 保留在 `entry/src/main/ets/` 下供复核；
+- 所有 ZIP 路径做穿越校验。
+
+## 支持范围与限制
+
+- **动态 ArkTS ABC**：已用 ABC 24.0.0.0（OpenHarmony 6.x）真机系统应用和 SDK 文件验证。ISA 表同步到 26.0.1.0。
+- **静态 libarkfile**：版本字节中的 static 标记会被识别并拒绝，不会误解析。
+- **异常处理**：目前只做了基本的 try/catch 识别，异常表到源码级 `try/catch` 的恢复不完整；部分路径会退化为注释或线性输出。
+- **闭包/装饰器**：`#~@N>#foo`、`$lambda`、`$lex` 等编译器内部命名会保留或清洗为伪变量，不等同于原始源码。
+- **控制流**：不可归约控制流、生成器/异步状态机会输出 `unstructured ...` 注释和保守代码。
+- **不是可编译工程**：类型、可见性、装饰器、泛型、import 关系等元数据在字节码中不完整，输出主要用于阅读、审计和二次分析。
+
+## 开发
+
+```text
+cmd/abdec/           CLI
+internal/abc/        ABC 解析
+internal/isa/        ISA 表与指令解码
+internal/disasm/     pandasm 风格文本输出（调试/注解用）
+internal/decomp/     基本块、控制流、表达式、源码渲染
+internal/hap/        HAP/HSP 解包
+internal/project/    输出目录管理
+tools/genisa.py      ISA 生成器
+```
+
+```bash
+make fmt
+make vet
+make test
+make dist
+```
+
+
+## 致谢
+
+- OpenHarmony `arkcompiler/runtime_core`：ABC 格式、ISA 定义与解释器语义；
+- [abc-decompiler](https://github.com/ohos-decompiler/abc-decompiler)：反编译思路参考；
+- `ark_disasm`：用于对照验证反汇编与指令编码。
