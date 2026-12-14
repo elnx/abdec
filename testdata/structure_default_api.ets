@@ -7,7 +7,7 @@ export class _GLOBAL {
   create(...args: any[]): any {
     // source: structure_beta.ts:14
     let a0 = args[0], a1 = args[1], a2 = args[2];
-    let $lex0_0: any;
+    let $lex0_0 = undefined;
     return new $lex0_0();
   }
 

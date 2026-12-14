@@ -450,17 +450,16 @@ func sameStmtSlice(a, b []Stmt) bool {
 func renameStmt(s Stmt, renames map[string]string) Stmt {
 	switch x := s.(type) {
 	case *Let:
-		name := x.Name
-		if n, ok := renames[name]; ok {
-			name = n
-		}
+		// A receiver is read-only in source, so a binding written by the
+		// method keeps its register name instead of becoming `this`.
+		name := renameBinding(x.Name, renames)
 		val := renameExpr(x.Value, renames)
 		if name == x.Name && val == x.Value {
 			return x
 		}
 		return &Let{Name: name, Type: x.Type, Value: val, Decl: x.Decl}
 	case *Assign:
-		target := renameExpr(x.Target, renames)
+		target := renameAssignTarget(x.Target, renames)
 		val := renameExpr(x.Value, renames)
 		if target == x.Target && val == x.Value {
 			return x
@@ -546,6 +545,29 @@ func renameStmt(s Stmt, renames map[string]string) Stmt {
 		return &Try{Body: body, Catches: catches}
 	}
 	return s
+}
+
+// renameBinding renames a written binding (assignment or declaration target),
+// but never turns it into `this`: a receiver cannot be assigned in source.
+func renameBinding(name string, renames map[string]string) string {
+	if n, ok := renames[name]; ok && n != "this" {
+		return n
+	}
+	return name
+}
+
+// renameAssignTarget applies the rewrite to an assignment target. Property and
+// index targets may freely use `this` as their object; only a bare receiver
+// target keeps its register name.
+func renameAssignTarget(e Expr, renames map[string]string) Expr {
+	ne := renameExpr(e, renames)
+	if _, ok := e.(*Var); !ok {
+		return ne
+	}
+	if v, ok := ne.(*Var); ok && v.Name == "this" {
+		return e
+	}
+	return ne
 }
 
 func renameExpr(e Expr, renames map[string]string) Expr {
