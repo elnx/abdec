@@ -311,17 +311,20 @@ func TestCatchAllFinallyKeepsHandlerAndContinuation(t *testing.T) {
 	}
 }
 
-func TestElidedHandlerDoesNotBecomeUnconditionalCode(t *testing.T) {
+func TestEmptyTryBodyKeepsExecutableCatch(t *testing.T) {
 	src := decompileTryMethod(t, "../../testdata/try_nested.abc", "#*#cont")
-	if strings.Contains(src, "try {") {
-		t.Fatalf("empty protected range still emitted a try:\n%s", src)
+	if !strings.Contains(src, "// protected range folded into following statement") {
+		t.Fatalf("folded protected range is not marked:\n%s", src)
 	}
-	if strings.Contains(src, "return -1;") {
-		t.Fatalf("dead handler was emitted as unconditional code:\n%s", src)
+	if !strings.Contains(src, "return -1;") {
+		t.Fatalf("executable catch body was dropped:\n%s", src)
 	}
-	marker := strings.Index(src, "// catch (any) elided")
+	if strings.Contains(src, "unstructured catch") {
+		t.Fatalf("catch was emitted outside its try:\n%s", src)
+	}
+	catches := strings.Index(src, "} catch ($exception: any) {")
 	cont := strings.Index(src, "return 2 * (1 + a3);")
-	if marker < 0 || cont < 0 || cont < marker {
-		t.Fatalf("normal continuation is missing after the elided handler:\n%s", src)
+	if catches < 0 || cont < 0 || cont < catches {
+		t.Fatalf("normal continuation is missing after the catch:\n%s", src)
 	}
 }

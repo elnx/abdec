@@ -26,11 +26,23 @@ func (d *dctx) emitTry(start, ti, hi int, lp *loop) int {
 	})
 	normal := d.env.clone()
 	if len(body) == 0 {
-		// Nothing inside the protected range produced a statement (class
-		// definitions and lexical-environment plumbing are modelled
-		// elsewhere). An empty try block carries no structure, so keep the
-		// handler as a marker and continue with the normal code instead.
-		d.emitEmptyTryHandlers(reg)
+		// Nothing inside the protected range produced a statement. That is
+		// expected for class definitions and lexical-environment plumbing,
+		// which are modelled elsewhere, and for values folded into the
+		// following statement. A bare try would be empty, but dropping an
+		// executable handler would lose audit-relevant code. Keep the handler
+		// under a comment-only protected body unless every catch just
+		// rethrows the exception, in which case plain propagation is
+		// equivalent and the marker is enough.
+		if d.allRethrow(reg) {
+			d.emitEmptyTryHandlers(reg)
+		} else {
+			catches := d.buildCatches(reg, base)
+			d.emit(&Try{
+				Body:    []Stmt{&Comment{Text: "protected range folded into following statement"}},
+				Catches: catches,
+			})
+		}
 		d.env = normal
 		next := reg.blockEnd
 		if next <= start {
@@ -38,6 +50,20 @@ func (d *dctx) emitTry(start, ti, hi int, lp *loop) int {
 		}
 		return next
 	}
+	catches := d.buildCatches(reg, base)
+	d.env = normal
+	d.emit(&Try{Body: body, Catches: catches})
+	next := reg.blockEnd
+	if next <= start {
+		next = start + 1
+	}
+	return next
+}
+
+// buildCatches emits the handler ranges of a structured try and returns the
+// catch clauses. A catch may be entered at any point in the protected range,
+// so every handler starts from the environment captured at try entry.
+func (d *dctx) buildCatches(reg *tryRegion, base *env) []Catch {
 	catches := make([]Catch, 0, len(reg.catches))
 	for _, h := range reg.catches {
 		end := d.handlerEnd(h)
@@ -56,13 +82,7 @@ func (d *dctx) emitTry(start, ti, hi int, lp *loop) int {
 		})
 		catches = append(catches, Catch{Type: h.typeName, Param: "$exception", Body: hb})
 	}
-	d.env = normal
-	d.emit(&Try{Body: body, Catches: catches})
-	next := reg.blockEnd
-	if next <= start {
-		next = start + 1
-	}
-	return next
+	return catches
 }
 
 // emitTryBody emits blocks [lo,hi) as the protected body of a try. Try
@@ -243,10 +263,50 @@ func (d *dctx) emitUnstructuredTry(start int, reg *tryRegion, hi int, lp *loop) 
 	return next
 }
 
+// allRethrow reports whether every handler of a region merely rethrows the
+// caught exception and therefore needs no protected body to be meaningful.
+func (d *dctx) allRethrow(reg *tryRegion) bool {
+	for _, h := range reg.catches {
+		if !d.rethrowOnly(h) {
+			return false
+		}
+	}
+	return len(reg.catches) > 0
+}
+
+// rethrowOnly reports whether a handler merely binds the caught exception and
+// rethrows it, with no other side effect.
+func (d *dctx) rethrowOnly(h tryCatch) bool {
+	if h.start < 0 || h.end <= h.start || h.end > len(d.cfg.blocks) {
+		return false
+	}
+	sawThrow := false
+	for b := h.start; b < h.end; b++ {
+		for _, in := range d.cfg.blocks[b].insts {
+			if in.Unknown || in.Insn == nil {
+				return false
+			}
+			if sawThrow {
+				return false
+			}
+			switch in.Insn.Mnemonic {
+			case "throw":
+				sawThrow = true
+			case "sta", "mov", "lda", "ldai", "ldundefined", "ldhole", "ldnull",
+				"lda.str", "poplexenv", "newlexenv", "stlexvar", "ldlexvar":
+			default:
+				return false
+			}
+		}
+	}
+	return sawThrow
+}
+
 // emitEmptyTryHandlers marks the handlers of a protected range that produced
-// no statements. Nothing inside the range can be represented as protected
-// code, so the try is dropped entirely; the handler is kept as a marker and
-// its blocks are consumed so they are not emitted as unconditional code.
+// no statements when every handler merely rethrows. Without the try the
+// exception propagates the same way, so the try is dropped, the handler is
+// kept as a marker, and its blocks are consumed so they are not emitted as
+// unconditional code.
 func (d *dctx) emitEmptyTryHandlers(reg *tryRegion) {
 	for _, h := range reg.catches {
 		if h.start < 0 || h.end <= h.start {
