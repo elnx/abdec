@@ -207,10 +207,11 @@ func TestReceiverIsNeverAnAssignmentTarget(t *testing.T) {
 
 // lexSlotFixtureMethod is one method of the synthetic closure-capture fixture.
 type lexSlotFixtureMethod struct {
-	name     string
-	code     []byte
-	numVRegs uint32
-	numArgs  uint32
+	name      string
+	code      []byte
+	numVRegs  uint32
+	numArgs   uint32
+	debugInfo *abc.DebugInfo
 }
 
 // Synthetic bytecode for the closure-capture tests. The encodings come from the
@@ -227,6 +228,14 @@ func lexStLexVar(level, slot int) []byte { return []byte{0x3d, byte(level | slot
 func lexLda(reg int) []byte { return []byte{0x60, byte(reg)} }
 
 func lexSta(reg int) []byte { return []byte{0x61, byte(reg)} }
+
+// lexMov emits the 8-bit mov form (0x45, dst, src).
+func lexMov(dst, src int) []byte { return []byte{0x45, byte(dst), byte(src)} }
+
+// lexLdObjByName emits ldobjbyname with a 16-bit string-id table index.
+func lexLdObjByName(stringIndex int) []byte {
+	return []byte{0x42, 0x00, byte(stringIndex), byte(stringIndex >> 8)}
+}
 
 func lexRet() []byte { return []byte{0x64} }
 
@@ -261,7 +270,7 @@ func lexSlotFixtureFile(t *testing.T, methods ...lexSlotFixtureMethod) (*abc.Fil
 		captured = 0x60
 		other    = 0x70
 	)
-	data := make([]byte, 0x80)
+	data := make([]byte, 0x400)
 	putString := func(off int, s string) {
 		data[off] = byte(len(s)<<1 | 1) // uleb tag: UTF-16 length plus ASCII flag
 		copy(data[off+1:], s)
@@ -275,9 +284,10 @@ func lexSlotFixtureFile(t *testing.T, methods ...lexSlotFixtureMethod) (*abc.Fil
 	byOffset := map[uint32]*abc.Method{}
 	for i, fm := range methods {
 		m := &abc.Method{
-			ID:      uint32(i),
-			ClassID: 0,
-			Name:    fm.name,
+			ID:        uint32(i),
+			ClassID:   0,
+			Name:      fm.name,
+			DebugInfo: fm.debugInfo,
 			Code: &abc.Code{
 				NumVRegs: fm.numVRegs,
 				NumArgs:  fm.numArgs,
@@ -303,7 +313,7 @@ func lexSlotFixtureFile(t *testing.T, methods ...lexSlotFixtureMethod) (*abc.Fil
 
 // lexCaptureSlot returns the name recorded for one slot of a method's captured
 // environment, failing the test when the chain is missing.
-func lexCaptureSlot(t *testing.T, info *classLexInfo, m *abc.Method, level, slot int) string {
+func lexCaptureSlot(t *testing.T, info *closureGraph, m *abc.Method, level, slot int) string {
 	t.Helper()
 	chain := info.captures[m.ID]
 	if chain == nil || level >= len(chain.levels) {
@@ -331,7 +341,7 @@ func TestCapturedRegisterNameFromDefiningMethod(t *testing.T) {
 		lexSlotFixtureMethod{name: "#~@1>#outer", code: outer, numVRegs: 5},
 		lexSlotFixtureMethod{name: "#~@1>@2**#inner", code: inner, numVRegs: 2},
 	)
-	info := buildClassLexInfo(f, c)
+	info := buildClosureGraph(f, c)
 	if got := lexCaptureSlot(t, info, c.Methods[1], 0, 0); got != "a3" {
 		t.Fatalf("captured slot = %q, want a3", got)
 	}
@@ -347,7 +357,8 @@ func TestCapturedRegisterNameFromDefiningMethod(t *testing.T) {
 // TestCapturedNameCollidesWithTargetArgument covers a capture named after the
 // defining method's register that is also one of the target method's own
 // arguments. The lambda's own a3 is its inferred receiver, so emitting the
-// captured a3 would be rewritten to this. The slot must stay explicit instead.
+// captured a3 would be rewritten to this. The capture must use a deterministic
+// safe alias instead.
 func TestCapturedNameCollidesWithTargetArgument(t *testing.T) {
 	outer := lexConcat(lexNewEnv(1), lexLda(8), lexStLexVar(0, 0), lexDefineFunc(3), lexRet())
 	inner := lexConcat(lexLdLexVar(0, 0), lexRet())
@@ -357,27 +368,41 @@ func TestCapturedNameCollidesWithTargetArgument(t *testing.T) {
 	)
 	// The defining method's capture is still traced correctly; only emitting a
 	// name that the lambda itself binds is unsafe.
-	info := buildClassLexInfo(f, c)
+	info := buildClosureGraph(f, c)
 	if got := lexCaptureSlot(t, info, c.Methods[1], 0, 0); got != "a3" {
 		t.Fatalf("captured slot = %q, want a3", got)
 	}
 	d, stmts := lexSlotRead(f, c.Methods[1], 0, 0)
-	if got, want := exprString(d.acc()), "$lex0_0"; got != want {
+	const alias = "$capture_a3"
+	if got, want := exprString(d.acc()), alias; got != want {
 		t.Fatalf("colliding capture = %s, want %s", got, want)
 	}
-	if !strings.Contains(stmts, "let $lex0_0 = undefined;") {
-		t.Fatalf("colliding capture is not explicitly initialized:\n%s", stmts)
+	if !strings.Contains(stmts, "let "+alias+": any;") {
+		t.Fatalf("colliding capture alias is not declared:\n%s", stmts)
+	}
+	if strings.Contains(stmts, "$lex") {
+		t.Fatalf("colliding capture kept an unknown placeholder:\n%s", stmts)
+	}
+	fresh := newTestDctx()
+	fresh.f, fresh.m = f, c.Methods[1]
+	if !fresh.lexNameCollides("a3") || fresh.lexNameCollides(alias) {
+		t.Fatalf("alias %s is not distinct from target argument a3", alias)
 	}
 	res, err := Method(f, c.Methods[1])
 	if err != nil {
 		t.Fatalf("decompile colliding lambda: %v", err)
 	}
 	out := StmtsToString(res.Stmts)
-	if strings.Contains(out, "a3") || strings.Contains(out, "this(") {
-		t.Fatalf("colliding capture leaked into the lambda body:\n%s", out)
+	if strings.Contains(out, "this(") {
+		t.Fatalf("colliding capture leaked into a this call:\n%s", out)
 	}
-	if !strings.Contains(out, "$lex0_0") {
-		t.Fatalf("colliding capture lost its explicit placeholder:\n%s", out)
+	if !strings.Contains(out, alias) {
+		t.Fatalf("colliding capture lost its safe alias:\n%s", out)
+	}
+	for _, tok := range identTokens(out) {
+		if tok == "a3" || tok == "this" {
+			t.Fatalf("colliding capture leaked target binding %q into the lambda body:\n%s", tok, out)
+		}
 	}
 }
 
@@ -393,7 +418,7 @@ func TestUnrelatedGuardDoesNotNameCapture(t *testing.T) {
 		lexSlotFixtureMethod{name: "#~@1>@2**#inner", code: inner, numVRegs: 2},
 		lexSlotFixtureMethod{name: "#~@1>#other", code: unrelated, numVRegs: 2},
 	)
-	info := buildClassLexInfo(f, c)
+	info := buildClosureGraph(f, c)
 	if got := lexCaptureSlot(t, info, c.Methods[1], 0, 0); got != "a3" {
 		t.Fatalf("captured slot = %q, want a3", got)
 	}
@@ -425,7 +450,7 @@ func TestGuardValueCapturedByLambda(t *testing.T) {
 		lexSlotFixtureMethod{name: "#~@1>#outer", code: outer, numVRegs: 3},
 		lexSlotFixtureMethod{name: "#~@1>@2**#inner", code: inner, numVRegs: 2},
 	)
-	info := buildClassLexInfo(f, c)
+	info := buildClosureGraph(f, c)
 	if got := lexCaptureSlot(t, info, c.Methods[1], 0, 0); got != "captured" {
 		t.Fatalf("captured slot = %q, want captured", got)
 	}
@@ -447,7 +472,7 @@ func TestUnknownCaptureStaysExplicit(t *testing.T) {
 		lexSlotFixtureMethod{name: "#~@1>#outer", code: outer, numVRegs: 2},
 		lexSlotFixtureMethod{name: "#~@1>@2**#inner", code: inner, numVRegs: 2},
 	)
-	info := buildClassLexInfo(f, c)
+	info := buildClosureGraph(f, c)
 	if got := lexCaptureSlot(t, info, c.Methods[1], 0, 1); got != "" {
 		t.Fatalf("unknown slot resolved to %q", got)
 	}
@@ -472,7 +497,7 @@ func TestNestedCapturePropagates(t *testing.T) {
 		lexSlotFixtureMethod{name: "#~@1>@2*#mid", code: mid, numVRegs: 2},
 		lexSlotFixtureMethod{name: "#~@1>@2**#leaf", code: leaf, numVRegs: 2},
 	)
-	info := buildClassLexInfo(f, c)
+	info := buildClosureGraph(f, c)
 	if got := lexCaptureSlot(t, info, c.Methods[2], 0, 0); got != "a3" {
 		t.Fatalf("nested captured slot = %q, want a3", got)
 	}

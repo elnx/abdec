@@ -1,0 +1,490 @@
+package decomp
+
+import (
+	"encoding/binary"
+	"strings"
+	"testing"
+
+	"github.com/elnx/abdec/internal/abc"
+)
+
+// TestCollidingCaptureAliasCoexistsWithTargetArgument renders a lambda that
+// both reads a colliding outer capture and accesses its own a3 argument. The
+// receiver rewrite turns the target's a3 into this, while the captured value
+// keeps its distinct alias.
+func TestCollidingCaptureAliasCoexistsWithTargetArgument(t *testing.T) {
+	outer := lexConcat(lexNewEnv(1), lexLda(8), lexStLexVar(0, 0), lexDefineFunc(3), lexRet())
+	inner := lexConcat(
+		lexLdLexVar(0, 0),
+		lexSta(0),
+		lexLda(8), // target's own a3 (NumVRegs=5)
+		lexLdObjByName(1),
+		lexSta(1),
+		lexLda(0),
+		[]byte{0x2a, 0x00, 0x01}, // callarg1 0, v1
+		lexRet(),
+	)
+	f, c := lexSlotFixtureFile(t,
+		lexSlotFixtureMethod{name: "#~@1>#outer", code: outer, numVRegs: 5, numArgs: 5},
+		lexSlotFixtureMethod{name: "#~@1>@2**#inner", code: inner, numVRegs: 5, numArgs: 4},
+	)
+	res, err := Method(f, c.Methods[1])
+	if err != nil {
+		t.Fatalf("decompile colliding lambda: %v", err)
+	}
+	cache := newMethodCache()
+	cache.m[c.Methods[1]] = &methodEntry{res: res}
+	var b strings.Builder
+	renderMethodBody(&b, f, c.Methods[1], cache)
+	out := b.String()
+	if !strings.Contains(out, "let $capture_a3: any;") {
+		t.Fatalf("missing capture alias declaration:\n%s", out)
+	}
+	if !strings.Contains(out, "this.other") {
+		t.Fatalf("target receiver was not rewritten to this:\n%s", out)
+	}
+	if !strings.Contains(out, "$capture_a3(this.other)") {
+		t.Fatalf("capture read did not use its alias:\n%s", out)
+	}
+	if strings.Contains(out, "this(") || strings.Contains(out, "args[3]") {
+		t.Fatalf("colliding capture used the receiver binding:\n%s", out)
+	}
+	for _, tok := range identTokens(out) {
+		if tok == "a3" {
+			t.Fatalf("bare target argument a3 leaked into rendered body:\n%s", out)
+		}
+	}
+}
+
+// TestCapturedDebugLocalNameUsesFrameRegister checks that debug locals map to
+// raw frame registers (v3), not to relative argument indexes, and that an
+// argument register does not inherit a same-numbered local's name.
+func TestCapturedDebugLocalNameUsesFrameRegister(t *testing.T) {
+	outer := lexConcat(
+		lexNewEnv(2),
+		lexLda(3),
+		lexStLexVar(0, 0),
+		lexLda(8), // outer a3 (NumVRegs=5)
+		lexStLexVar(0, 1),
+		lexDefineFunc(3),
+		lexRet(),
+	)
+	inner := lexConcat(lexLdLexVar(0, 0), lexRet())
+	dbg := &abc.DebugInfo{Locals: []abc.LocalVariable{
+		{Name: "v3name", Register: 3, StartPC: 2},
+	}}
+	f, c := lexSlotFixtureFile(t,
+		lexSlotFixtureMethod{name: "#~@1>#outer", code: outer, numVRegs: 5, numArgs: 4, debugInfo: dbg},
+		lexSlotFixtureMethod{name: "#~@1>@2**#inner", code: inner, numVRegs: 2},
+	)
+	graph := buildClosureGraph(f, c)
+	if got := lexCaptureSlot(t, graph, c.Methods[1], 0, 0); got != "v3name" {
+		t.Fatalf("slot 0 = %q, want v3name", got)
+	}
+	if got := lexCaptureSlot(t, graph, c.Methods[1], 0, 1); got != "a3" {
+		t.Fatalf("slot 1 = %q, want a3", got)
+	}
+}
+
+// TestCapturedDebugLocalNameRanges checks that register reuse is resolved by
+// the live PC range of each debug local.
+func TestCapturedDebugLocalNameRanges(t *testing.T) {
+	outer := lexConcat(
+		lexNewEnv(2),
+		lexLda(3),
+		lexStLexVar(0, 0),
+		lexLda(3),
+		lexStLexVar(0, 1),
+		lexDefineFunc(3),
+		lexRet(),
+	)
+	inner := lexConcat(lexLdLexVar(0, 0), lexRet())
+	dbg := &abc.DebugInfo{Locals: []abc.LocalVariable{
+		{Name: "first", Register: 3, StartPC: 0, EndPC: 6},
+		{Name: "second", Register: 3, StartPC: 6},
+	}}
+	f, c := lexSlotFixtureFile(t,
+		lexSlotFixtureMethod{name: "#~@1>#outer", code: outer, numVRegs: 5, numArgs: 4, debugInfo: dbg},
+		lexSlotFixtureMethod{name: "#~@1>@2**#inner", code: inner, numVRegs: 2},
+	)
+	graph := buildClosureGraph(f, c)
+	if got := lexCaptureSlot(t, graph, c.Methods[1], 0, 0); got != "first" {
+		t.Fatalf("slot 0 = %q, want first", got)
+	}
+	if got := lexCaptureSlot(t, graph, c.Methods[1], 0, 1); got != "second" {
+		t.Fatalf("slot 1 = %q, want second", got)
+	}
+}
+
+// TestCapturedDebugLocalAmbiguousStaysFallback checks that overlapping debug
+// names for one register do not guess a binding.
+func TestCapturedDebugLocalAmbiguousStaysFallback(t *testing.T) {
+	outer := lexConcat(lexNewEnv(1), lexLda(3), lexStLexVar(0, 0), lexDefineFunc(3), lexRet())
+	inner := lexConcat(lexLdLexVar(0, 0), lexRet())
+	dbg := &abc.DebugInfo{Locals: []abc.LocalVariable{
+		{Name: "first", Register: 3},
+		{Name: "second", Register: 3},
+	}}
+	f, c := lexSlotFixtureFile(t,
+		lexSlotFixtureMethod{name: "#~@1>#outer", code: outer, numVRegs: 5, numArgs: 4, debugInfo: dbg},
+		lexSlotFixtureMethod{name: "#~@1>@2**#inner", code: inner, numVRegs: 2},
+	)
+	graph := buildClosureGraph(f, c)
+	if got := lexCaptureSlot(t, graph, c.Methods[1], 0, 0); got != "v3" {
+		t.Fatalf("ambiguous debug local produced %q, want fallback v3", got)
+	}
+}
+
+// TestCapturedDebugParamName checks positional parameter names are mapped to
+// argument registers only when the parameter list covers all arguments.
+func TestCapturedDebugParamName(t *testing.T) {
+	outer := lexConcat(lexNewEnv(1), lexLda(8), lexStLexVar(0, 0), lexDefineFunc(3), lexRet())
+	inner := lexConcat(lexLdLexVar(0, 0), lexRet())
+	f, c := lexSlotFixtureFile(t,
+		lexSlotFixtureMethod{
+			name: "#~@1>#outer", code: outer, numVRegs: 5, numArgs: 4,
+			debugInfo: &abc.DebugInfo{Params: []string{"f0", "f1", "f2", "payload"}},
+		},
+		lexSlotFixtureMethod{name: "#~@1>@2**#inner", code: inner, numVRegs: 2},
+	)
+	graph := buildClosureGraph(f, c)
+	if got := lexCaptureSlot(t, graph, c.Methods[1], 0, 0); got != "payload" {
+		t.Fatalf("parameter capture = %q, want payload", got)
+	}
+
+	f2, c2 := lexSlotFixtureFile(t,
+		lexSlotFixtureMethod{
+			name: "#~@1>#outer", code: outer, numVRegs: 5, numArgs: 4,
+			debugInfo: &abc.DebugInfo{Params: []string{"payload"}},
+		},
+		lexSlotFixtureMethod{name: "#~@1>@2**#inner", code: inner, numVRegs: 2},
+	)
+	graph2 := buildClosureGraph(f2, c2)
+	if got := lexCaptureSlot(t, graph2, c2.Methods[1], 0, 0); got != "a3" {
+		t.Fatalf("mismatched parameter list produced %q, want fallback a3", got)
+	}
+}
+
+// lexAttachTestModule installs a module record with one regular import, one
+// namespace import and one local export on the fixture class.
+func lexAttachTestModule(t *testing.T, f *abc.File, c *abc.Class) {
+	t.Helper()
+	const (
+		xOff     = 0x180
+		nsOff    = 0x190
+		localOff = 0x1a0
+		defOff   = 0x1b0
+		expOff   = 0x1c0
+		reqOff   = 0x1d0
+		recOff   = 0x300
+	)
+	put := func(off int, s string) {
+		f.Data[off] = byte(len(s)<<1 | 1)
+		copy(f.Data[off+1:], s)
+	}
+	put(xOff, "X")
+	put(nsOff, "ns")
+	put(localOff, "localValue")
+	put(defOff, "def")
+	put(expOff, "exported")
+	put(reqOff, "./m")
+	pos := uint32(recOff)
+	u32 := func(v uint32) {
+		binary.LittleEndian.PutUint32(f.Data[pos:], v)
+		pos += 4
+	}
+	u16 := func(v uint16) {
+		binary.LittleEndian.PutUint16(f.Data[pos:], v)
+		pos += 2
+	}
+	u32(0) // literal count
+	u32(1) // requests
+	u32(reqOff)
+	u32(1) // regular imports
+	u32(xOff)
+	u32(defOff)
+	u16(0)
+	u32(1) // namespace imports
+	u32(nsOff)
+	u16(0)
+	u32(1) // local exports
+	u32(localOff)
+	u32(expOff)
+	u32(0) // indirect exports
+	u32(0) // star exports
+	c.Fields = append(c.Fields, &abc.Field{
+		Name:  "moduleRecordIdx",
+		Value: &abc.FieldValue{Kind: "u32", Uint: recOff},
+	})
+	f.Header.FileSize = uint32(len(f.Data))
+}
+
+// TestCapturedModuleAndGlobalNames checks module, lazy-module, namespace and
+// global operands stored into a closure environment become capture names.
+func TestCapturedModuleAndGlobalNames(t *testing.T) {
+	outer := lexConcat(
+		lexNewEnv(5),
+		[]byte{0x7e, 0x00}, // ldexternalmodulevar 0
+		lexStLexVar(0, 0),
+		[]byte{0xfb, 0x15, 0x00}, // callruntime.ldlazymodulevar 0
+		lexStLexVar(0, 1),
+		[]byte{0x7d, 0x00}, // ldlocalmodulevar 0
+		lexStLexVar(0, 2),
+		[]byte{0x7b, 0x00}, // getmodulenamespace 0
+		lexStLexVar(0, 3),
+		[]byte{0x3f, 0x00, 0x04, 0x00}, // tryldglobalbyname id 4 ("Promise")
+		lexStLexVar(0, 4),
+		lexDefineFunc(3),
+		lexRet(),
+	)
+	inner := lexConcat(lexLdLexVar(0, 0), lexRet())
+	f, c := lexSlotFixtureFile(t,
+		lexSlotFixtureMethod{name: "#~@1>#outer", code: outer, numVRegs: 5, numArgs: 5},
+		lexSlotFixtureMethod{name: "#~@1>@2**#inner", code: inner, numVRegs: 2},
+	)
+	// String id 4 sits after the two fixture strings and two methods.
+	const promiseOff = 0x120
+	f.Data[promiseOff] = byte(len("Promise")<<1 | 1)
+	copy(f.Data[promiseOff+1:], "Promise")
+	binary.LittleEndian.PutUint32(f.Data[0x30:], promiseOff)
+	lexAttachTestModule(t, f, c)
+
+	graph := buildClosureGraph(f, c)
+	want := []string{"X", "X", "localValue", "ns", "Promise"}
+	for slot, name := range want {
+		if got := lexCaptureSlot(t, graph, c.Methods[1], 0, slot); got != name {
+			t.Fatalf("capture slot %d = %q, want %q", slot, got, name)
+		}
+	}
+}
+
+// TestCapturedModuleWithoutRecordStaysExplicit checks that missing module
+// metadata leaves module operands unresolved instead of inventing names.
+func TestCapturedModuleWithoutRecordStaysExplicit(t *testing.T) {
+	outer := lexConcat(
+		lexNewEnv(1),
+		[]byte{0x7e, 0x00}, // ldexternalmodulevar 0
+		lexStLexVar(0, 0),
+		lexDefineFunc(3),
+		lexRet(),
+	)
+	inner := lexConcat(lexLdLexVar(0, 0), lexRet())
+	f, c := lexSlotFixtureFile(t,
+		lexSlotFixtureMethod{name: "#~@1>#outer", code: outer, numVRegs: 3},
+		lexSlotFixtureMethod{name: "#~@1>@2**#inner", code: inner, numVRegs: 2},
+	)
+	graph := buildClosureGraph(f, c)
+	if got := lexCaptureSlot(t, graph, c.Methods[1], 0, 0); got != "" {
+		t.Fatalf("module capture without record resolved to %q", got)
+	}
+	_, stmts := lexSlotRead(f, c.Methods[1], 0, 0)
+	if !strings.Contains(stmts, "let $lex0_0 = undefined;") {
+		t.Fatalf("unknown module capture is not explicitly initialized:\n%s", stmts)
+	}
+}
+
+// TestCollidingCaptureAliasesDistinctSlots checks that two colliding slots
+// with the same original name get distinct aliases and that repeated reads of
+// one slot declare it once.
+func TestCollidingCaptureAliasesDistinctSlots(t *testing.T) {
+	outer := lexConcat(
+		lexNewEnv(2),
+		lexLda(8),
+		lexStLexVar(0, 0),
+		lexLda(8),
+		lexStLexVar(0, 1),
+		lexDefineFunc(3),
+		lexRet(),
+	)
+	inner := lexConcat(
+		lexLdLexVar(0, 0),
+		lexSta(0),
+		lexLdLexVar(0, 1),
+		lexSta(1),
+		lexLdLexVar(0, 0),
+		lexSta(2),
+		lexRet(),
+	)
+	f, c := lexSlotFixtureFile(t,
+		lexSlotFixtureMethod{name: "#~@1>#outer", code: outer, numVRegs: 5, numArgs: 5},
+		lexSlotFixtureMethod{name: "#~@1>@2**#inner", code: inner, numVRegs: 5, numArgs: 4},
+	)
+	res, err := Method(f, c.Methods[1])
+	if err != nil {
+		t.Fatalf("decompile: %v", err)
+	}
+	out := StmtsToString(res.Stmts)
+	if !strings.Contains(out, "$capture_a3") || !strings.Contains(out, "$capture_a3_l0s1") {
+		t.Fatalf("missing distinct capture aliases:\n%s", out)
+	}
+	if got := strings.Count(out, "let $capture_a3: any;"); got != 1 {
+		t.Fatalf("alias declared %d times, want 1:\n%s", got, out)
+	}
+	if strings.Contains(out, "$lex") {
+		t.Fatalf("colliding slots left unknown placeholders:\n%s", out)
+	}
+}
+
+// TestDefineClassWithBufferRecordsMethodCaptures checks that class methods
+// referenced by a class literal array capture the defining environment.
+func TestDefineClassWithBufferRecordsMethodCaptures(t *testing.T) {
+	outer := lexConcat(
+		lexNewEnv(1),
+		lexLda(8),
+		lexStLexVar(0, 0),
+		lexDefineClassWithBuffer(4),
+		lexRet(),
+	)
+	inner := lexConcat(lexLdLexVar(0, 0), lexRet())
+	f, c := lexSlotFixtureFile(t,
+		lexSlotFixtureMethod{name: "#&@1=#outer", code: outer, numVRegs: 5, numArgs: 5},
+		lexSlotFixtureMethod{name: "#&@1>#inner", code: inner, numVRegs: 5, numArgs: 4},
+	)
+	const arrayOff = 0x160
+	pos := arrayOff
+	binary.LittleEndian.PutUint32(f.Data[pos:], 2) // two count units per literal
+	pos += 4
+	f.Data[pos] = 0x06 // LiteralTag LitMethod
+	binary.LittleEndian.PutUint32(f.Data[pos+1:], 0x1010)
+	binary.LittleEndian.PutUint32(f.Data[0x30:], arrayOff)
+
+	graph := buildClosureGraph(f, c)
+	if got := lexCaptureSlot(t, graph, c.Methods[1], 0, 0); got != "a3" {
+		t.Fatalf("class method capture = %q, want a3", got)
+	}
+	d, stmts := lexSlotRead(f, c.Methods[1], 0, 0)
+	if got, want := exprString(d.acc()), "$capture_a3"; got != want {
+		t.Fatalf("class method capture read = %s, want %s", got, want)
+	}
+	if !strings.Contains(stmts, "let $capture_a3: any;") {
+		t.Fatalf("class method capture alias not declared:\n%s", stmts)
+	}
+}
+
+// TestSuperCallReceiverCaptureAlias covers the constructor shape where the
+// receiver is first stored from a register and later overwritten by the super
+// call result.
+func TestSuperCallReceiverCaptureAlias(t *testing.T) {
+	outer := lexConcat(
+		lexNewEnv(1),
+		lexLda(6), // receiver argument a2 with NumVRegs=4
+		lexStLexVar(0, 0),
+		[]byte{0x32, 0x00, 0x00, 0x00}, // supercallthisrange 0, 0, v0
+		lexSta(0),
+		lexLda(0),
+		lexStLexVar(0, 0),
+		lexDefineFunc(3),
+		lexRet(),
+	)
+	inner := lexConcat(lexLdLexVar(0, 0), lexRet())
+	f, c := lexSlotFixtureFile(t,
+		lexSlotFixtureMethod{name: "#&@1=#outer", code: outer, numVRegs: 4, numArgs: 3},
+		lexSlotFixtureMethod{name: "#&@1>#inner", code: inner, numVRegs: 3, numArgs: 3},
+	)
+	graph := buildClosureGraph(f, c)
+	if got := lexCaptureSlot(t, graph, c.Methods[1], 0, 0); got != "this" {
+		t.Fatalf("receiver capture = %q, want this", got)
+	}
+	d, stmts := lexSlotRead(f, c.Methods[1], 0, 0)
+	if got, want := exprString(d.acc()), "$capture_this"; got != want {
+		t.Fatalf("receiver capture read = %s, want %s", got, want)
+	}
+	if !strings.Contains(stmts, "let $capture_this: any;") {
+		t.Fatalf("receiver capture alias not declared:\n%s", stmts)
+	}
+	if strings.Contains(stmts, "$lex") || strings.Contains(stmts, "this(") {
+		t.Fatalf("receiver capture leaked or stayed unknown:\n%s", stmts)
+	}
+}
+
+// TestCreateObjectLiteralRecordsMethodCaptures checks that callbacks embedded
+// in createobjectwithbuffer capture the defining environment.
+func TestCreateObjectLiteralRecordsMethodCaptures(t *testing.T) {
+	outer := lexConcat(
+		lexNewEnv(1),
+		lexLda(8),
+		lexStLexVar(0, 0),
+		[]byte{0x07, 0x00, 0x04, 0x00}, // createobjectwithbuffer 0, literal id 4
+		lexRet(),
+	)
+	inner := lexConcat(lexLdLexVar(0, 0), lexRet())
+	f, c := lexSlotFixtureFile(t,
+		lexSlotFixtureMethod{name: "#~@0#outer", code: outer, numVRegs: 5, numArgs: 5},
+		lexSlotFixtureMethod{name: "#~@0>#callback", code: inner, numVRegs: 5, numArgs: 4},
+	)
+	const arrayOff = 0x160
+	pos := arrayOff
+	binary.LittleEndian.PutUint32(f.Data[pos:], 2)
+	pos += 4
+	f.Data[pos] = 0x06 // LiteralTag LitMethod
+	binary.LittleEndian.PutUint32(f.Data[pos+1:], 0x1010)
+	binary.LittleEndian.PutUint32(f.Data[0x30:], arrayOff)
+
+	graph := buildClosureGraph(f, c)
+	if got := lexCaptureSlot(t, graph, c.Methods[1], 0, 0); got != "a3" {
+		t.Fatalf("callback capture = %q, want a3", got)
+	}
+	d, stmts := lexSlotRead(f, c.Methods[1], 0, 0)
+	if got, want := exprString(d.acc()), "$capture_a3"; got != want {
+		t.Fatalf("callback capture read = %s, want %s", got, want)
+	}
+	if !strings.Contains(stmts, "let $capture_a3: any;") {
+		t.Fatalf("callback capture alias not declared:\n%s", stmts)
+	}
+}
+
+// lexDefineClassWithBuffer emits defineclasswithbuffer whose method operand is
+// the fixture's second method (index 3) and whose literal array is litID.
+func lexDefineClassWithBuffer(litID int) []byte {
+	return []byte{0x35, 0x00, 0x03, 0x00, byte(litID), byte(litID >> 8), 0x00, 0x00, 0x00}
+}
+
+// TestUnrelatedScopeNamesDoNotNameOtherMethods verifies that scope-names
+// arrays only name the environment they create, never another method's
+// capture.
+func TestUnrelatedScopeNamesDoNotNameOtherMethods(t *testing.T) {
+	named := lexConcat(lexNewEnvWithName(4), lexRet())
+	reader := lexConcat(lexLdLexVar(0, 0), lexRet())
+	f, c := lexSlotFixtureFile(t,
+		lexSlotFixtureMethod{name: "named", code: named, numVRegs: 2},
+		lexSlotFixtureMethod{name: "reader", code: reader, numVRegs: 2},
+	)
+	const (
+		nameOff  = 0x140
+		arrayOff = 0x160
+	)
+	f.Data[nameOff] = byte(len("stolen")<<1 | 1)
+	copy(f.Data[nameOff+1:], "stolen")
+	// Literal array encoding: pair count (2 per literal), then
+	// [LitInt 1, LitString "stolen", LitInt 0].
+	pos := arrayOff
+	binary.LittleEndian.PutUint32(f.Data[pos:], 6)
+	pos += 4
+	putLit := func(tag byte, value uint32) {
+		f.Data[pos] = tag
+		binary.LittleEndian.PutUint32(f.Data[pos+1:], value)
+		pos += 5
+	}
+	putLit(0x02, 1)
+	putLit(0x05, nameOff)
+	putLit(0x02, 0)
+	// Index entry 4 (after two strings and two methods) resolves the literal.
+	binary.LittleEndian.PutUint32(f.Data[0x30:], arrayOff)
+
+	graph := buildClosureGraph(f, c)
+	if graph.captures[c.Methods[1].ID] != nil {
+		t.Fatalf("unread method gained a capture chain")
+	}
+	_, stmts := lexSlotRead(f, c.Methods[1], 0, 0)
+	if strings.Contains(stmts, "stolen") {
+		t.Fatalf("unrelated scope name leaked into reader:\n%s", stmts)
+	}
+	if !strings.Contains(stmts, "let $lex0_0 = undefined;") {
+		t.Fatalf("reader capture is not explicit:\n%s", stmts)
+	}
+}
+
+// lexNewEnvWithName emits newlexenvwithname 0 referencing the given id.
+func lexNewEnvWithName(id int) []byte {
+	return []byte{0xb6, 0x00, byte(id), byte(id >> 8)}
+}
