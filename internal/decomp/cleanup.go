@@ -515,6 +515,8 @@ func substStmt(s Stmt, name string, repl Expr) Stmt {
 		}
 	case *Throw:
 		x.Value = substExpr(x.Value, name, repl)
+	case *Label, *Goto:
+		// Control-flow markers carry no expressions to rewrite.
 	case *Try:
 		for i := range x.Body {
 			x.Body[i] = substStmt(x.Body[i], name, repl)

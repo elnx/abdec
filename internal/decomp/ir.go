@@ -540,6 +540,37 @@ func (c *Comment) writeStmt(b *strings.Builder, indent int) {
 	b.WriteByte('\n')
 }
 
+// Label marks a control-flow target that could not be expressed with
+// structured statements. Note renders as a trailing comment and explains why
+// the label exists (for example "unstructured entry").
+type Label struct {
+	Name string
+	Note string
+}
+
+func (l *Label) writeStmt(b *strings.Builder, indent int) {
+	writeIndent(b, indent)
+	b.WriteString(l.Name)
+	b.WriteByte(':')
+	if l.Note != "" {
+		b.WriteString(" // ")
+		b.WriteString(l.Note)
+	}
+	b.WriteByte('\n')
+}
+
+// Goto is an explicit jump to a Label. The decompiler only emits it when the
+// structured reconstruction is impossible, so the emitted source keeps the
+// original control flow auditable instead of silently dropping a branch.
+type Goto struct{ Name string }
+
+func (g *Goto) writeStmt(b *strings.Builder, indent int) {
+	writeIndent(b, indent)
+	b.WriteString("goto ")
+	b.WriteString(g.Name)
+	b.WriteString(";\n")
+}
+
 // RawStmt is emitted verbatim (used for diagnostics and rare intrinsics).
 type RawStmt struct{ Text string }
 

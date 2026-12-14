@@ -37,24 +37,31 @@ func (e *env) clone() *env {
 }
 
 type dctx struct {
-	f           *abc.File
-	m           *abc.Method
-	cfg         *cfg
-	env         *env
-	stmts       []Stmt
-	decls       map[string]bool
-	need        map[string]bool
-	used        map[uint32]bool
-	tempN       int
-	loop        *loop
-	emitted     map[int]bool
-	tryEmitted  []bool
-	handled     map[int]bool
-	depth       int
-	notes       []string
-	moduleName  map[uint8]string
-	localNames  map[uint8]string
-	exportNames map[uint8]string
+	f          *abc.File
+	m          *abc.Method
+	cfg        *cfg
+	env        *env
+	stmts      []Stmt
+	decls      map[string]bool
+	need       map[string]bool
+	used       map[uint32]bool
+	tempN      int
+	loop       *loop
+	emitted    map[int]bool
+	tryEmitted []bool
+	handled    map[int]bool
+	// labels holds jump targets pre-seeded from a previous emission pass;
+	// jumpLabels collects the targets discovered by the current pass.
+	// suppressLabels hides a loop-header label inside the loop body, where it
+	// would be printed at the wrong position.
+	labels         map[int]bool
+	jumpLabels     map[int]bool
+	suppressLabels map[int]bool
+	depth          int
+	notes          []string
+	moduleName     map[uint8]string
+	localNames     map[uint8]string
+	exportNames    map[uint8]string
 }
 
 // Method decompiles one method body.
@@ -68,22 +75,7 @@ func Method(f *abc.File, m *abc.Method) (res *Result, err error) {
 	if m.Code == nil || len(m.Code.Bytes) == 0 {
 		return &Result{}, nil
 	}
-	d := &dctx{
-		f:           f,
-		m:           m,
-		cfg:         buildCFG(f, m.Code.Bytes, m.Code.TryBlocks),
-		env:         &env{reg: map[uint32]Expr{}, lex: [][]Expr{{}}},
-		decls:       map[string]bool{},
-		need:        map[string]bool{},
-		used:        map[uint32]bool{},
-		emitted:     map[int]bool{},
-		tryEmitted:  make([]bool, len(m.Code.TryBlocks)),
-		handled:     map[int]bool{},
-		moduleName:  collectModuleNames(f, m),
-		localNames:  collectLocalModuleNames(f, m),
-		exportNames: collectExportNames(f, m),
-	}
-	d.emitRange(0, len(d.cfg.blocks), nil)
+	d := decompileMethod(f, m)
 	d.stmts = cleanup(d.stmts)
 	d.stmts = d.recoverShortCircuit(d.stmts)
 	d.stmts = d.reduceTemps(d.stmts)
@@ -112,6 +104,56 @@ func Method(f *abc.File, m *abc.Method) (res *Result, err error) {
 	sort.Strings(decls)
 	res.Decls = decls
 	return res, nil
+}
+
+// newDctx prepares a decompilation context for one emission pass. Each pass
+// gets its own maps, so a second pass with pre-seeded labels starts clean.
+func newDctx(f *abc.File, m *abc.Method) *dctx {
+	return &dctx{
+		f:           f,
+		m:           m,
+		cfg:         buildCFG(f, m.Code.Bytes, m.Code.TryBlocks),
+		env:         &env{reg: map[uint32]Expr{}, lex: [][]Expr{{}}},
+		decls:       map[string]bool{},
+		need:        map[string]bool{},
+		used:        map[uint32]bool{},
+		emitted:     map[int]bool{},
+		tryEmitted:  make([]bool, len(m.Code.TryBlocks)),
+		handled:     map[int]bool{},
+		moduleName:  collectModuleNames(f, m),
+		localNames:  collectLocalModuleNames(f, m),
+		exportNames: collectExportNames(f, m),
+	}
+}
+
+// decompileMethod emits the method body with block labels. A backward label
+// target is emitted before the jump that references it is discovered, so a
+// pass that leaves a goto unresolved is re-run with its targets pre-seeded.
+// Structured methods collect no targets and are emitted exactly once,
+// unchanged.
+func decompileMethod(f *abc.File, m *abc.Method) *dctx {
+	d := newDctx(f, m)
+	d.emitAll()
+	if missing := d.missingLabels(); len(missing) > 0 {
+		labels := make(map[int]bool, len(d.jumpLabels))
+		maps.Copy(labels, d.jumpLabels)
+		next := newDctx(f, m)
+		next.labels = labels
+		next.emitAll()
+		if missing := next.missingLabels(); len(missing) > 0 {
+			next.fixupLabels(missing)
+		}
+		d = next
+	}
+	return d
+}
+
+// emitAll runs the structured walk and then the coverage pass that emits every
+// reachable block left out of the structured reconstruction.
+func (d *dctx) emitAll() {
+	d.emitRange(0, len(d.cfg.blocks), nil)
+	d.emitCoverage()
+	d.verifyCoverage()
 }
 
 func appendUnique(list []string, s string) []string {
@@ -294,6 +336,7 @@ func (d *dctx) assign(target Expr, value Expr) {
 
 // emitBlock executes the non-control instructions of a block.
 func (d *dctx) emitBlock(b *block, skipLast bool) {
+	d.emitLabel(b.index, "")
 	insts := b.insts
 	if skipLast && len(insts) > 0 {
 		insts = insts[:len(insts)-1]
@@ -380,6 +423,7 @@ func (d *dctx) emitRange(lo, hi int, lp *loop) {
 				// emit them later only if another edge reaches them.
 			default:
 				d.emit(&Comment{Text: fmt.Sprintf("unstructured jump to block %d", t)})
+				d.emit(d.gotoStmt(t))
 			}
 			i++
 			continue
@@ -453,15 +497,15 @@ func (d *dctx) emitConditional(b *block, i, hi int, lp *loop, last isa.Inst) int
 	}
 	join := d.cfg.ipdom[i]
 	if join <= i || join > hi || join > len(d.cfg.blocks) {
-		// No usable join: emit a linear fallback.
-		d.emit(&Comment{Text: "unstructured conditional jump"})
-		d.flushPath(t, f, hi, lp)
-		d.emitBlock(d.cfg.blocks[f], false)
-		d.emitted[f] = true
+		// No usable join: flushPath emits the condition and both successors.
+		d.flushPath(cond, t, f, hi, lp)
 		return -1
 	}
 	if t < i && t != f {
+		// Irreducible backward edge: no structured form exists, but the edge
+		// must stay visible.
 		d.emit(&Comment{Text: "backward conditional jump"})
+		d.emitExplicitConditional(cond, t, f)
 		return -1
 	}
 	// Materialize branch-written registers and the accumulator.
@@ -540,7 +584,7 @@ func endsTerminal(stmts []Stmt) bool {
 		return false
 	}
 	switch stmts[len(stmts)-1].(type) {
-	case *Return, *Throw, *Break, *Continue, *RawStmt:
+	case *Return, *Throw, *Break, *Continue, *Goto, *RawStmt:
 		return true
 	}
 	return false
@@ -550,14 +594,6 @@ func (d *dctx) take() []Stmt {
 	s := d.stmts
 	d.stmts = nil
 	return s
-}
-
-func (d *dctx) flushPath(t, f, hi int, lp *loop) {
-	// Conservative fallback: ensure blocks that are targets are not lost.
-	_ = t
-	_ = f
-	_ = hi
-	_ = lp
 }
 
 func (d *dctx) materialize(regs map[uint32]bool) {
@@ -677,11 +713,21 @@ func loopStatement(body []Stmt) Stmt {
 func (d *dctx) emitLoop(l *loop) {
 	regs := d.cfg.writtenRegs(l.header, l.end)
 	d.materialize(regs)
+	// A jump that cannot become a continue lands on the loop header, so the
+	// label belongs before the loop statement, not inside the body.
+	headerLabel := d.needsLabel(l.header)
+	if headerLabel {
+		if d.suppressLabels == nil {
+			d.suppressLabels = map[int]bool{}
+		}
+		d.suppressLabels[l.header] = true
+	}
 	old := d.loop
 	d.loop = l
 	body := d.capture(func() {
 		d.emitRange(l.header, l.end, l)
 	})
+	delete(d.suppressLabels, l.header)
 	// Straight-line local writes stay symbolic while a block is emitted.
 	// Materialize them at the loop backedge, before the trailing continue, or
 	// the body would appear empty and the loop would lose its computations.
@@ -716,6 +762,9 @@ func (d *dctx) emitLoop(l *loop) {
 	st := loopStatement(body)
 	st = d.recoverFor(st)
 	st = d.recoverForOf(st)
+	if headerLabel {
+		d.emitLabel(l.header, "")
+	}
 	d.emit(st)
 	// After a while(true), the environment is whatever the body left in
 	// materialized variables.
@@ -725,9 +774,6 @@ func (d *dctx) emitLoop(l *loop) {
 		d.env.reg[r] = varExpr(name)
 	}
 	d.setAcc(undefinedExpr())
-	for i := l.header; i < l.end && i < len(d.cfg.blocks); i++ {
-		d.emitted[i] = true
-	}
 }
 
 func scope(regs map[uint32]bool) []uint32 {
