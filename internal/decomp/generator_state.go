@@ -165,34 +165,35 @@ func classifyGeneratorResumeGuard(s *If) (generatorGuardKind, int64, bool, bool)
 
 // probeGeneratorGuardBlock checks whether block bi is a terminal guard body
 // (throw/return of the resumed value), optionally reached through a chain of
-// unconditional-jump trampoline blocks. It evaluates the terminal block
-// against a scratch copy so the real emission state is untouched.
-func (d *dctx) probeGeneratorGuardBlock(guardBlock, bi int) (generatorGuardKind, []int, bool) {
+// unconditional-jump trampoline blocks. It returns the resumed value so callers
+// can tell await results from true generator yields. It evaluates the terminal
+// block against a scratch copy so the real emission state is untouched.
+func (d *dctx) probeGeneratorGuardBlock(guardBlock, bi int) (generatorGuardKind, Expr, []int, bool) {
 	var chain []int
 	prev := guardBlock
 	cur := bi
 	for range 8 {
 		if cur < 0 || cur >= len(d.cfg.blocks) || cur == guardBlock || d.emitted[cur] {
-			return generatorGuardNone, nil, false
+			return generatorGuardNone, nil, nil, false
 		}
 		b := d.cfg.blocks[cur]
 		if len(b.insts) == 0 {
-			return generatorGuardNone, nil, false
+			return generatorGuardNone, nil, nil, false
 		}
 		for _, p := range b.pred {
 			if p != prev {
-				return generatorGuardNone, nil, false
+				return generatorGuardNone, nil, nil, false
 			}
 		}
 		last := b.insts[len(b.insts)-1]
 		if last.Insn != nil && last.Insn.Jump && !last.Insn.Cond {
 			te := len(b.insts) - 1
 			if !onlyNoopInstructions(b.insts[:te]) {
-				return generatorGuardNone, nil, false
+				return generatorGuardNone, nil, nil, false
 			}
 			next := d.cfg.blockAtOffset(last.Target)
 			if next < 0 {
-				return generatorGuardNone, nil, false
+				return generatorGuardNone, nil, nil, false
 			}
 			chain = append(chain, cur)
 			prev = cur
@@ -202,12 +203,12 @@ func (d *dctx) probeGeneratorGuardBlock(guardBlock, bi int) (generatorGuardKind,
 		break
 	}
 	if cur < 0 || cur >= len(d.cfg.blocks) || d.emitted[cur] {
-		return generatorGuardNone, nil, false
+		return generatorGuardNone, nil, nil, false
 	}
 	b := d.cfg.blocks[cur]
 	for _, p := range b.pred {
 		if p != prev {
-			return generatorGuardNone, nil, false
+			return generatorGuardNone, nil, nil, false
 		}
 	}
 	probe := *d
@@ -228,20 +229,20 @@ func (d *dctx) probeGeneratorGuardBlock(guardBlock, bi int) (generatorGuardKind,
 	probe.depth = d.depth + 1
 	probe.emitBlock(b, false)
 	if len(probe.stmts) != 1 {
-		return generatorGuardNone, nil, false
+		return generatorGuardNone, nil, nil, false
 	}
 	chain = append(chain, cur)
 	switch s := probe.stmts[0].(type) {
 	case *Throw:
 		if isGeneratorResumeValue(s.Value) {
-			return generatorGuardThrow, chain, true
+			return generatorGuardThrow, s.Value, chain, true
 		}
 	case *Return:
 		if isGeneratorResumeValue(s.Value) {
-			return generatorGuardReturn, chain, true
+			return generatorGuardReturn, s.Value, chain, true
 		}
 	}
-	return generatorGuardNone, nil, false
+	return generatorGuardNone, nil, nil, false
 }
 
 // onlyNoopInstructions reports whether a trampoline block contains only nop
@@ -256,17 +257,34 @@ func onlyNoopInstructions(insts []isa.Inst) bool {
 	return true
 }
 
+// suppressGeneratorGuardMarker reports whether a reduced resume guard needs no
+// audit marker. In async methods the resumed value is an await result
+// (`$awaitN`): source `await` already propagates rejections, so the compiler
+// throw/return dispatch is state-machine machinery rather than generator
+// semantics. True generator yields resume through `$resume` and keep their
+// markers, including in async generators.
+func (d *dctx) suppressGeneratorGuardMarker(value Expr) bool {
+	if !d.isAsyncMethod() {
+		return false
+	}
+	v, ok := value.(*Var)
+	return ok && isAwaitResultName(v.Name)
+}
+
 // tryGeneratorResumeGuard recognizes a resume guard at the conditional branch
 // of block i. It consumes the guard's terminal successor, emits an explicit
-// marker for the throw/return path, and returns the normal successor block.
+// marker for the throw/return path unless it is await machinery, and returns
+// the normal successor block.
 func (d *dctx) tryGeneratorResumeGuard(i int, cond Expr, t, f int) (normal int, keepMode, ok bool) {
 	// Target branch is the guard body: cond itself is the resume comparison.
 	if _, mode, isConst, ok := resumeGuardComparison(cond); ok {
-		if kind, blocks, ok := d.probeGeneratorGuardBlock(i, t); ok {
+		if kind, value, blocks, ok := d.probeGeneratorGuardBlock(i, t); ok {
 			for _, bi := range blocks {
 				d.emitted[bi] = true
 			}
-			d.emit(&Comment{Text: generatorGuardMarker(kind, mode, isConst)})
+			if !d.suppressGeneratorGuardMarker(value) {
+				d.emit(&Comment{Text: generatorGuardMarker(kind, mode, isConst)})
+			}
 			d.setAcc(undefinedExpr())
 			// A generator emits the return guard immediately before the throw
 			// guard reusing the same mode register; keep the binding until the
@@ -277,11 +295,13 @@ func (d *dctx) tryGeneratorResumeGuard(i int, cond Expr, t, f int) (normal int, 
 	// Fallthrough branch is the guard body: !cond is the resume comparison.
 	guardCond := negate(cond)
 	if _, mode, isConst, ok := resumeGuardComparison(guardCond); ok {
-		if kind, blocks, ok := d.probeGeneratorGuardBlock(i, f); ok {
+		if kind, value, blocks, ok := d.probeGeneratorGuardBlock(i, f); ok {
 			for _, bi := range blocks {
 				d.emitted[bi] = true
 			}
-			d.emit(&Comment{Text: generatorGuardMarker(kind, mode, isConst)})
+			if !d.suppressGeneratorGuardMarker(value) {
+				d.emit(&Comment{Text: generatorGuardMarker(kind, mode, isConst)})
+			}
 			d.setAcc(undefinedExpr())
 			return t, kind == generatorGuardReturn, true
 		}

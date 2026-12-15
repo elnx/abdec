@@ -140,10 +140,12 @@ func (d *dctx) suspendGeneratorValue(in *isa.Inst) Expr {
 }
 
 // finishGenerator performs the generator/async lowering pass over the emitted
-// method body: it removes compiler resume guards, replaces them with explicit
-// markers for the reduced throw()/return() paths, and drops synthetic marker
-// declarations once nothing references them. It runs before the generic
-// cleanup/temp passes so those passes cannot rewrite guard operands first.
+// method body: it removes compiler resume guards, replaces true generator
+// throw()/return() paths with explicit markers, and drops synthetic marker
+// declarations once nothing references them. Async await guards are removed
+// without markers because source await already propagates rejections. It runs
+// before the generic cleanup/temp passes so those passes cannot rewrite guard
+// operands first.
 //
 // Residual state-machine semantics: removing a guard for the throw path loses
 // the compiler's `.throw()` injection at that suspension point. The marker
@@ -165,7 +167,8 @@ func (d *dctx) finishGenerator(stmts []Stmt) []Stmt {
 }
 
 // pruneGeneratorGuards removes compiler resume-mode guards from every nested
-// statement list and leaves a marker comment in their place.
+// statement list and leaves a marker comment in their place unless they are
+// async await machinery.
 func (d *dctx) pruneGeneratorGuards(stmts []Stmt) []Stmt {
 	out := make([]Stmt, 0, len(stmts))
 	for _, s := range stmts {
@@ -174,7 +177,9 @@ func (d *dctx) pruneGeneratorGuards(stmts []Stmt) []Stmt {
 			x.Then = d.pruneGeneratorGuards(x.Then)
 			x.Else = d.pruneGeneratorGuards(x.Else)
 			if kind, mode, isConst, ok := classifyGeneratorResumeGuard(x); ok {
-				out = append(out, &Comment{Text: generatorGuardMarker(kind, mode, isConst)})
+				if !d.suppressGeneratorGuardMarker(generatorGuardValue(x.Then[0])) {
+					out = append(out, &Comment{Text: generatorGuardMarker(kind, mode, isConst)})
+				}
 				continue
 			}
 		case *While:
@@ -200,6 +205,18 @@ func (d *dctx) pruneGeneratorGuards(stmts []Stmt) []Stmt {
 		out = append(out, s)
 	}
 	return out
+}
+
+// generatorGuardValue returns the thrown or returned expression of a single-
+// statement resume guard body.
+func generatorGuardValue(stmt Stmt) Expr {
+	switch s := stmt.(type) {
+	case *Throw:
+		return s.Value
+	case *Return:
+		return s.Value
+	}
+	return nil
 }
 
 // isGeneratorResumeGuard reports whether an if statement is one of the

@@ -97,8 +97,8 @@ func TestGeneratorAsyncMethodKeepsAwait(t *testing.T) {
 	if strings.Contains(got, "$resume") || strings.Contains(got, "$resumeMode") {
 		t.Fatalf("resume marker leaked into async method:\n%s", got)
 	}
-	if !strings.Contains(got, "generator.throw(): throws the resumed value") {
-		t.Fatalf("async await throw path marker missing:\n%s", got)
+	if strings.Contains(got, "generator.throw()") || strings.Contains(got, "generator.return()") {
+		t.Fatalf("async await kept a resume guard marker:\n%s", got)
 	}
 }
 
