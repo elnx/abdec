@@ -1167,3 +1167,189 @@ func TestRegionFallbackKeepsFixtureBranchesAndExits(t *testing.T) {
 		}
 	}
 }
+
+// TestConstantCond covers the literal evaluator used by flushPath. Anything
+// that can change value at runtime must stay unknown so its guard remains
+// visible and its side effects are never folded away.
+func TestConstantCond(t *testing.T) {
+	cases := []struct {
+		name  string
+		cond  Expr
+		value bool
+		known bool
+	}{
+		{"true", boolExpr(true), true, true},
+		{"false", boolExpr(false), false, true},
+		{"double true", &Un{Op: "!!", X: boolExpr(true)}, true, true},
+		{"double false", &Un{Op: "!!", X: boolExpr(false)}, false, true},
+		{"not undefined", &Un{Op: "!", X: undefinedExpr()}, true, true},
+		{"not null", &Un{Op: "!", X: nullExpr()}, true, true},
+		{"not zero", &Un{Op: "!", X: intExpr(0)}, true, true},
+		{"not one", &Un{Op: "!", X: intExpr(1)}, false, true},
+		{"not empty string", &Un{Op: "!", X: stringExpr("")}, true, true},
+		{"not string", &Un{Op: "!", X: stringExpr("x")}, false, true},
+		{"undefined equal", &Bin{Op: "==", L: undefinedExpr(), R: undefinedExpr()}, true, true},
+		{"undefined strict equal", &Bin{Op: "===", L: undefinedExpr(), R: undefinedExpr()}, true, true},
+		{"undefined not equal", &Bin{Op: "!=", L: undefinedExpr(), R: undefinedExpr()}, false, true},
+		{"undefined strict not equal", &Bin{Op: "!==", L: undefinedExpr(), R: undefinedExpr()}, false, true},
+		{"nan", &Const{Text: "NaN"}, false, false},
+		{"infinity", &Const{Text: "Infinity"}, false, false},
+		{"variable", varExpr("c"), false, false},
+		{"property", &Prop{Obj: varExpr("iter"), Name: "done"}, false, false},
+		{"call", &Call{Callee: varExpr("next")}, false, false},
+		{"mixed equality", &Bin{Op: "===", L: varExpr("c"), R: nullExpr()}, false, false},
+		{"different literals", &Bin{Op: "===", L: nullExpr(), R: undefinedExpr()}, false, false},
+		{"short circuit", &Bin{Op: "&&", L: boolExpr(true), R: boolExpr(false)}, false, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			value, known := constantCond(c.cond)
+			if value != c.value || known != c.known {
+				t.Fatalf("constantCond(%s) = (%t, %t), want (%t, %t)",
+					exprString(c.cond), value, known, c.value, c.known)
+			}
+		})
+	}
+}
+
+// flushPathBlocks is a four-block CFG for the literal-guard cases: the
+// conditional at block 0 targets block 2 and falls through to block 1.
+func flushPathBlocks() []*block {
+	return []*block{jumpBlock(0, 2), jumpBlock(1, 3), jumpBlock(2, 3), jumpBlock(3, 3)}
+}
+
+// TestFlushPathDropsDeadConstantGuard verifies that a constantly false guard
+// leaves no diagnostic and no dead alternative: control simply falls through.
+func TestFlushPathDropsDeadConstantGuard(t *testing.T) {
+	cases := []struct {
+		name string
+		cond Expr
+	}{
+		{"false", boolExpr(false)},
+		{"not one", &Un{Op: "!", X: intExpr(1)}},
+		{"not string", &Un{Op: "!", X: stringExpr("x")}},
+		{"undefined strict not equal", &Bin{Op: "!==", L: undefinedExpr(), R: undefinedExpr()}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			d := loopTestCtx(flushPathBlocks())
+			if next := d.flushPath(c.cond, 2, 1, 1, nil); next != 1 {
+				t.Fatalf("flushPath returned %d, want fallthrough 1", next)
+			}
+			if got := StmtsToString(d.stmts); got != "" {
+				t.Fatalf("dead guard emitted statements:\n%s", got)
+			}
+			if len(d.jumpLabels) != 0 {
+				t.Fatalf("dead guard recorded jump targets: %v", d.jumpLabels)
+			}
+		})
+	}
+}
+
+// TestFlushPathKeepsDeadCloseFlagMarker pins the one dead guard that keeps its
+// diagnostic: iterator-close recovery recognizes the compiler's always-false
+// close flag, so removing it would lose that evidence.
+func TestFlushPathKeepsDeadCloseFlagMarker(t *testing.T) {
+	d := loopTestCtx(flushPathBlocks())
+	cond := &Un{Op: "!!", X: boolExpr(false)}
+	if next := d.flushPath(cond, 2, 1, 1, nil); next != -1 {
+		t.Fatalf("flushPath returned %d, want -1", next)
+	}
+	got := StmtsToString(d.stmts)
+	if want := "// unstructured conditional jump: if (!!false) goto block 2\n"; got != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// TestFlushPathFoldsConstantTrueGuard verifies that a constantly true guard
+// keeps its target edge as an unconditional jump instead of an if whose other
+// arm is dead.
+func TestFlushPathFoldsConstantTrueGuard(t *testing.T) {
+	cases := []struct {
+		name string
+		cond Expr
+	}{
+		{"true", boolExpr(true)},
+		{"double true", &Un{Op: "!!", X: boolExpr(true)}},
+		{"not undefined", &Un{Op: "!", X: undefinedExpr()}},
+		{"not null", &Un{Op: "!", X: nullExpr()}},
+		{"not zero", &Un{Op: "!", X: intExpr(0)}},
+		{"not empty string", &Un{Op: "!", X: stringExpr("")}},
+		{"undefined equal", &Bin{Op: "==", L: undefinedExpr(), R: undefinedExpr()}},
+		{"undefined strict equal", &Bin{Op: "===", L: undefinedExpr(), R: undefinedExpr()}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			d := loopTestCtx(flushPathBlocks())
+			if next := d.flushPath(c.cond, 2, 1, 1, nil); next != -1 {
+				t.Fatalf("flushPath returned %d, want -1", next)
+			}
+			if got, want := StmtsToString(d.stmts), "goto $L2;\n"; got != want {
+				t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+			}
+			if !d.jumpLabels[2] {
+				t.Fatalf("taken target was not recorded as a jump target: %v", d.jumpLabels)
+			}
+		})
+	}
+}
+
+// TestFlushPathFoldsConstantTrueLoopEdge verifies that a literal guard keeps
+// its loop semantics: a header target is a continue and a loop exit is a
+// break.
+func TestFlushPathFoldsConstantTrueLoopEdge(t *testing.T) {
+	blocks := []*block{jumpBlock(0, 1), jumpBlock(1, 2), jumpBlock(2, 2)}
+
+	d, l := newLoopTestCtx(blocks)
+	d.loopStack = []*loop{l}
+	if next := d.flushPath(boolExpr(true), 0, 1, 2, l); next != -1 {
+		t.Fatalf("header guard returned %d, want -1", next)
+	}
+	if got, want := StmtsToString(d.stmts), "continue;\n"; got != want {
+		t.Fatalf("header guard got:\n%s\nwant:\n%s", got, want)
+	}
+
+	d, l = newLoopTestCtx(blocks)
+	d.loopStack = []*loop{l}
+	if next := d.flushPath(boolExpr(true), 2, 1, 1, l); next != -1 {
+		t.Fatalf("exit guard returned %d, want -1", next)
+	}
+	if got, want := StmtsToString(d.stmts), "break;\n"; got != want {
+		t.Fatalf("exit guard got:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// TestFlushPathKeepsUnknownConditionMarker verifies that a condition that
+// depends on runtime state, including a call that may have side effects, still
+// takes the existing diagnostic path.
+func TestFlushPathKeepsUnknownConditionMarker(t *testing.T) {
+	jnez := flowInsn("jnez")
+	jmp := flowInsn("jmp")
+	blocks := []*block{
+		{index: 0, start: 0, insts: []isa.Inst{{Offset: 0, Insn: jnez, Target: 2}}, succ: []int{2, 1}},
+		{index: 1, start: 1, insts: []isa.Inst{{Offset: 1, Insn: jmp, Target: 2}}, pred: []int{0, 3}, succ: []int{2}},
+		{index: 2, start: 2, insts: []isa.Inst{{Offset: 2, Insn: jmp, Target: 2}}, pred: []int{0, 1}},
+		{index: 3, start: 3, insts: []isa.Inst{{Offset: 3, Insn: jmp, Target: 1}}, succ: []int{1}},
+	}
+	cases := []struct {
+		name string
+		cond Expr
+		text string
+	}{
+		{"property", &Prop{Obj: varExpr("iter"), Name: "done"}, "// unstructured conditional jump: if (iter.done) goto block 2"},
+		{"call", &Call{Callee: varExpr("next")}, "// unstructured conditional jump: if (next()) goto block 2"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			d := loopTestCtx(blocks)
+			d.cfg.ipdom = []int{-1, -1, -1, -1}
+			if next := d.flushPath(c.cond, 2, 1, 4, nil); next != -1 {
+				t.Fatalf("flushPath returned %d, want -1", next)
+			}
+			got := StmtsToString(d.stmts)
+			if !strings.Contains(got, c.text) {
+				t.Fatalf("missing %q in:\n%s", c.text, got)
+			}
+		})
+	}
+}

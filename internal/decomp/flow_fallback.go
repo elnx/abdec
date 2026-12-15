@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -302,8 +303,81 @@ func (d *dctx) fixupLabels(missing []int) {
 	}
 }
 
+// constTruth reports the truthiness of a literal primitive. It accepts only
+// text that is unambiguously a literal (keywords, quoted strings, and numeric
+// literals); named primitives such as Infinity or NaN stay unknown because a
+// local binding could shadow them and NaN is never equal to itself.
+func constTruth(c *Const) (value, ok bool) {
+	switch c.Text {
+	case "true":
+		return true, true
+	case "false", "undefined", "null":
+		return false, true
+	}
+	if strings.HasPrefix(c.Text, `"`) || strings.HasPrefix(c.Text, `'`) {
+		s, err := strconv.Unquote(c.Text)
+		if err != nil {
+			return false, false
+		}
+		return s != "", true
+	}
+	if c.Text == "" || !strings.ContainsRune("0123456789+-.", rune(c.Text[0])) {
+		return false, false
+	}
+	f, err := strconv.ParseFloat(c.Text, 64)
+	if err != nil {
+		return false, false
+	}
+	return f != 0, true
+}
+
+// constantCond evaluates a condition built only from literals. It is used by
+// flushPath alone: the structured emitters keep their diagnostics because
+// recovery passes recognize compiler guards by their tested expression. Every
+// variable, property, call, or compound expression is unknown, so a side
+// effect is never folded away.
+func constantCond(cond Expr) (value, ok bool) {
+	switch x := cond.(type) {
+	case *Const:
+		return constTruth(x)
+	case *Un:
+		switch x.Op {
+		case "!":
+			v, ok := constantCond(x.X)
+			if !ok {
+				return false, false
+			}
+			return !v, true
+		case "!!":
+			return constantCond(x.X)
+		}
+	case *Bin:
+		switch x.Op {
+		case "==", "===", "!=", "!==":
+			l, lok := x.L.(*Const)
+			r, rok := x.R.(*Const)
+			if !lok || !rok || l.Text != r.Text {
+				return false, false
+			}
+			if _, ls := constTruth(l); !ls {
+				return false, false
+			}
+			if _, rs := constTruth(r); !rs {
+				return false, false
+			}
+			equal := x.Op == "==" || x.Op == "==="
+			return equal, true
+		}
+	}
+	return false, false
+}
+
 // flushPath emits the successors of a conditional that has no usable join. The
-// tested condition always stays visible.
+// tested condition stays visible unless it is a literal: a constantly false
+// guard has no live taken edge and is dropped, and a constantly true guard
+// becomes the unconditional edge itself. The compiler's always-false
+// iterator-close flag is the exception: its diagnostic is the evidence
+// iterator-close recovery keys on, so the forward fallback keeps it.
 //
 // A forward target is emitted later by the linear walk (coverage emits it if
 // no enclosing range reaches it). When the fallthrough blocks [f,t) form a
@@ -324,11 +398,60 @@ func (d *dctx) flushPath(cond Expr, t, f, hi int, lp *loop) int {
 		if next, ok := d.emitForwardConditional(cond, i, t, hi, lp); ok {
 			return next
 		}
+		if taken, ok := constantCond(cond); ok && !deadCloseFlag(cond) {
+			return d.flushConstantPath(taken, t, f, lp)
+		}
 		d.emit(&Comment{Text: fmt.Sprintf("unstructured conditional jump: if (%s) goto block %d", exprString(cond), t)})
 		return -1
 	}
+	if taken, ok := constantCond(cond); ok {
+		return d.flushConstantPath(taken, t, f, lp)
+	}
 	d.emit(&Comment{Text: "unstructured conditional jump"})
 	d.emitExplicitConditional(cond, t, f)
+	return -1
+}
+
+// deadCloseFlag reports the compiler's always-false iterator-close flag. The
+// diagnostic for that guard is the evidence iterator-close recovery uses, so
+// the forward fallback keeps it rather than folding the dead edge away.
+func deadCloseFlag(cond Expr) bool {
+	return exprString(cond) == "!!false"
+}
+
+// flushConstantPath emits the single live edge of a literal condition. A false
+// condition falls through to f, so no marker or statement is needed; a true
+// condition jumps to t with the same break/continue/goto forms the ordinary
+// unconditional jump uses. The condition block was already emitted, so these
+// helpers never duplicate its side effects.
+func (d *dctx) flushConstantPath(taken bool, t, f int, lp *loop) int {
+	if !taken {
+		// The taken edge is dead: control always reaches the fallthrough.
+		return f
+	}
+	if t < 0 || t >= len(d.cfg.blocks) {
+		d.emit(&Comment{Text: "unstructured conditional jump"})
+		return -1
+	}
+	if t == f {
+		// Both edges reach the same block; the fallthrough is implicit.
+		return f
+	}
+	if lp != nil {
+		switch {
+		case t == lp.header:
+			d.emit(&Continue{})
+			return -1
+		case !lp.body.has(t):
+			if st, ok := d.ancestorLoopJump(lp, t); ok {
+				d.emit(st)
+			} else {
+				d.emit(&Break{})
+			}
+			return -1
+		}
+	}
+	d.emit(d.gotoStmt(t))
 	return -1
 }
 
