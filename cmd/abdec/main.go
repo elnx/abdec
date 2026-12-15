@@ -30,6 +30,7 @@ type abcReport struct {
 	Files                 int                   `json:"files"`
 	UnsupportedComments   int                   `json:"unsupported_comments"`
 	UnknownOpcodeComments int                   `json:"unknown_opcode_comments"`
+	IRMethods             int                   `json:"ir_methods,omitempty"`
 	NativeImports         []decomp.NativeImport `json:"native_imports,omitempty"`
 	Warnings              []string              `json:"warnings,omitempty"`
 }
@@ -127,9 +128,10 @@ func decompileABC(data []byte, name string, w *project.Writer, rep *report, modu
 		Source: name, Version: f.Header.VersionString(), Classes: stats.Classes,
 		Methods: stats.Methods, Files: stats.Files,
 		UnsupportedComments: stats.UnsupportedComments, UnknownOpcodeComments: stats.UnknownOpcodeComments,
+		IRMethods:     stats.IRMethods,
 		NativeImports: stats.NativeImports, Warnings: warnings,
 	})
-	fmt.Printf("abdec: decompiled %s (abc %s): %d classes, %d methods\n", name, f.Header.VersionString(), stats.Classes, stats.Methods)
+	fmt.Printf("abdec: decompiled %s (abc %s): %d classes, %d methods (%d via IR)\n", name, f.Header.VersionString(), stats.Classes, stats.Methods, stats.IRMethods)
 	return nil
 }
 

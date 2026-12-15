@@ -280,3 +280,49 @@ func TestIRCallThisRendering(t *testing.T) {
 		t.Fatalf("callthis receiver was lost:\n%s", got)
 	}
 }
+
+// TestIRBackendIntegration checks the Method switch, not just decompileIR:
+// a supported method goes through the IR backend by default and through the
+// legacy emitter when ABDEC_IR=0.
+func TestIRBackendIntegration(t *testing.T) {
+	f := irOpenFixture(t, "../../testdata/temp_reduce.abc")
+	m := irFixtureMethod(t, f, "#*#pureChain")
+
+	t.Setenv("ABDEC_IR", "0")
+	res, err := Method(f, m)
+	if err != nil {
+		t.Fatalf("legacy Method: %v", err)
+	}
+	if res.IR {
+		t.Fatal("legacy backend reported IR")
+	}
+
+	t.Setenv("ABDEC_IR", "1")
+	res, err = Method(f, m)
+	if err != nil {
+		t.Fatalf("IR Method: %v", err)
+	}
+	if !res.IR {
+		t.Fatal("IR-capable method used the legacy emitter")
+	}
+	if got, want := StmtsToString(res.Stmts), "return 2 * (1 + a3);\n"; got != want {
+		t.Fatalf("IR output:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// TestIRBuildStatsCountsBackend verifies the migration coverage counter used
+// by the CLI report. It must never exceed the rendered method count.
+func TestIRBuildStatsCountsBackend(t *testing.T) {
+	t.Setenv("ABDEC_IR", "1")
+	f := irOpenFixture(t, "../../testdata/temp_reduce.abc")
+	_, stats, _ := BuildProjectWithWorkers(f, "temp_reduce.abc", "entry", 1)
+	if stats.Methods == 0 {
+		t.Fatal("fixture rendered no methods")
+	}
+	if stats.IRMethods == 0 {
+		t.Fatalf("no method used the IR backend: %+v", stats)
+	}
+	if stats.IRMethods > stats.Methods {
+		t.Fatalf("IR methods %d exceed methods %d", stats.IRMethods, stats.Methods)
+	}
+}

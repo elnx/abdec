@@ -28,5 +28,6 @@ func decompileIR(f *abc.File, m *abc.Method) (*dctx, bool) {
 	if !emitIR(d, meth) {
 		return nil, false
 	}
+	d.ir = true
 	return d, true
 }

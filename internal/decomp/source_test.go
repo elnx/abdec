@@ -856,3 +856,21 @@ func TestRenameStmtsTraversesDoWhileAndTry(t *testing.T) {
 		t.Fatalf("argPropertyUses = %v, want a1 counted twice", counts)
 	}
 }
+
+// TestMethodRefNameConstructorUsesClass covers a constructor reference: the
+// definition renders as "constructor", but constructing the class must use the
+// class name, not the pseudo-name "constructor".
+func TestMethodRefNameConstructorUsesClass(t *testing.T) {
+	c := &abc.Class{ID: 0x40, Name: "ProbeRunner", Methods: []*abc.Method{
+		{ID: 0x41, ClassID: 0x40, Name: "#~@0=#ProbeRunner"},
+	}}
+	f := &abc.File{Frozen: true, ClassByID: map[uint32]*abc.Class{c.ID: c}}
+	for _, m := range []*abc.Method{
+		c.Methods[0],
+		{ID: 0x41, ClassID: 0x40, Name: "#~@0=#ProbeRunner"},
+	} {
+		if got := methodRefName(f, m); got != "ProbeRunner" {
+			t.Fatalf("constructor reference = %q, want %q", got, "ProbeRunner")
+		}
+	}
+}

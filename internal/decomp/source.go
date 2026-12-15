@@ -39,6 +39,10 @@ type BuildStats struct {
 	// source strings that happen to contain the word "unsupported".
 	UnsupportedComments   int
 	UnknownOpcodeComments int
+	// IRMethods counts methods produced by the value-IR backend. It is the
+	// migration coverage signal; unsupported methods still use the legacy
+	// emitter.
+	IRMethods int
 }
 
 type sourceGroup struct {
@@ -113,6 +117,7 @@ type groupBuild struct {
 	file                  SourceFile
 	classes               int
 	methods               int
+	irMethods             int
 	native                []NativeImport
 	imports               []abc.ModuleImport
 	exports               []abc.ModuleExport
@@ -183,6 +188,7 @@ func BuildProjectWithWorkers(f *abc.File, abcName, defaultModule string, workers
 		r := &results[i]
 		stats.Classes += r.classes
 		stats.Methods += r.methods
+		stats.IRMethods += r.irMethods
 		stats.Files++
 		stats.UnsupportedComments += r.unsupportedComments
 		stats.UnknownOpcodeComments += r.unknownOpcodeComments
@@ -687,6 +693,9 @@ func renderClass(b *strings.Builder, f *abc.File, c *abc.Class, seen map[string]
 			continue
 		}
 		stats.methods++
+		if e := cache.get(f, m); e.res != nil && e.res.IR {
+			stats.irMethods++
+		}
 		ctor := m.IsConstructor() || mn == "constructor"
 		if ctor {
 			fmt.Fprintf(b, "  %sconstructor(...args: any[]) {\n", accessModifier(m.AccessFlags))
@@ -880,12 +889,20 @@ type methodNames struct {
 	byID  map[uint32]string
 }
 
+// classMethodNamesCache memoizes the class-level name map. Classes are fully
+// parsed before decompilation starts (abc.Open freezes the file), and the
+// returned maps are read-only, so concurrent method references may share it.
+var classMethodNamesCache sync.Map // map[*abc.Class]methodNames
+
 // classMethodNames assigns the name renderClass emits for every method
 // definition of c. Iteration, the skipped records and methodDisplayName's
 // per-class duplicate numbering are shared with renderClass, so method
 // references resolved through methodRef always match a definition of the same
 // class.
 func classMethodNames(c *abc.Class) methodNames {
+	if cached, ok := classMethodNamesCache.Load(c); ok {
+		return cached.(methodNames)
+	}
 	names := methodNames{
 		byPtr: make(map[*abc.Method]string, len(c.Methods)),
 		byID:  make(map[uint32]string, len(c.Methods)),
@@ -904,6 +921,7 @@ func classMethodNames(c *abc.Class) methodNames {
 			names.byID[m.ID] = n
 		}
 	}
+	classMethodNamesCache.Store(c, names)
 	return names
 }
 

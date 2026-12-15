@@ -26,6 +26,8 @@ type Result struct {
 	// method's debug info. Names without an entry are rendered as any.
 	DeclTypes map[string]string
 	Notes     []string
+	// IR reports that the value-IR backend produced this method.
+	IR bool
 }
 
 type env struct {
@@ -107,6 +109,9 @@ type dctx struct {
 	// flow is the shared liveness model, built on the first query. It decides
 	// which merged registers and accumulator a join still observes.
 	flow *dataflow
+	// ir reports that the value-IR backend produced this method rather than
+	// the legacy emitter. It surfaces migration coverage in BuildStats.
+	ir bool
 }
 
 // emitRangeSpan records one active emitRange span [lo,hi).
@@ -125,9 +130,12 @@ func Method(f *abc.File, m *abc.Method) (res *Result, err error) {
 	if m.Code == nil || len(m.Code.Bytes) == 0 {
 		return &Result{}, nil
 	}
-	d := decompileMethod(f, m)
+	d, ok := tryDecompileIR(f, m)
+	if !ok {
+		d = decompileMethod(f, m)
+	}
 	runPostPasses(d)
-	res = &Result{Stmts: d.stmts, Notes: d.notes}
+	res = &Result{Stmts: d.stmts, Notes: d.notes, IR: d.ir}
 	res.Decls, res.DeclTypes = d.resultDecls()
 	d.annotateTypes(res)
 	return res, nil
@@ -1785,7 +1793,20 @@ func (d *dctx) methodRef(in *isa.Inst) Expr {
 func methodRefName(f *abc.File, m *abc.Method) string {
 	if f != nil {
 		if c := f.ClassAt(m.ClassID); c != nil {
+			// A constructor definition renders as "constructor", but a
+			// reference to it constructs the class: new ProbeRunner(), not
+			// new constructor(). The class name is also the source-level
+			// declaration a reader searches for.
+			if m.IsConstructor() && c.Name != "" {
+				return sanitizeMember(c.Name)
+			}
 			if n, ok := classMethodNames(c).lookup(m); ok {
+				if n != "constructor" {
+					return n
+				}
+				if c.Name != "" {
+					return sanitizeMember(c.Name)
+				}
 				return n
 			}
 		}
