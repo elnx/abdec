@@ -1037,6 +1037,27 @@ func referencedNames(stmts []Stmt) map[string]bool {
 	return names
 }
 
+// dropReceiverAliasStmts removes top-level receiver alias initializers that
+// are rendered as this. Nested aliases are not inferred by receiverAliases,
+// so only the top-level list is filtered.
+func dropReceiverAliasStmts(stmts []Stmt, aliases map[string]bool) []Stmt {
+	out := make([]Stmt, 0, len(stmts))
+	for _, s := range stmts {
+		switch x := s.(type) {
+		case *Let:
+			if aliases[x.Name] {
+				continue
+			}
+		case *Assign:
+			if v, ok := x.Target.(*Var); ok && aliases[v.Name] {
+				continue
+			}
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
 func renderMethodBody(b *strings.Builder, f *abc.File, m *abc.Method, cache *methodCache) {
 	e := cache.get(f, m)
 	if e.err != nil {
@@ -1052,7 +1073,11 @@ func renderMethodBody(b *strings.Builder, f *abc.File, m *abc.Method, cache *met
 	// applied to a copy-on-write tree so the cached Result stays pristine and
 	// repeated rendering produces identical output.
 	rewrite := planBodyRewrite(m, r)
-	stmts := renameStmts(r.Stmts, rewrite.renames)
+	baseStmts := r.Stmts
+	if len(rewrite.aliases) > 0 {
+		baseStmts = dropReceiverAliasStmts(baseStmts, rewrite.aliases)
+	}
+	stmts := renameStmts(baseStmts, rewrite.renames)
 	if comment := debugSourceComment(m.DebugInfo); comment != "" {
 		b.WriteString("    ")
 		b.WriteString(comment)
@@ -1096,7 +1121,7 @@ func renderMethodBody(b *strings.Builder, f *abc.File, m *abc.Method, cache *met
 	}
 	var locals []string
 	for _, d := range r.Decls {
-		if !argNames[d] {
+		if !argNames[d] && !rewrite.aliases[d] {
 			locals = append(locals, d)
 		}
 	}

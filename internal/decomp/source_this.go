@@ -19,6 +19,9 @@ type bodyRewrite struct {
 	// skipArg is the argument index bound to "this", or -1 when the receiver
 	// was not inferred.
 	skipArg int
+	// aliases are lexical/capture cells that hold the receiver argument and are
+	// rendered as this. Their declaration and top-level init are dropped.
+	aliases map[string]bool
 }
 
 // planBodyRewrite infers the hidden receiver and resolves source parameter
@@ -58,6 +61,16 @@ func planBodyRewrite(m *abc.Method, r *Result) bodyRewrite {
 	if recv >= 0 {
 		w.renames[argVarName(recv)] = "this"
 		w.skipArg = recv
+		for alias, idx := range receiverAliases(r.Stmts, n) {
+			if idx != recv || raw[alias] || alias == argVarName(recv) {
+				continue
+			}
+			if w.aliases == nil {
+				w.aliases = map[string]bool{}
+			}
+			w.aliases[alias] = true
+			w.renames[alias] = "this"
+		}
 	}
 	if hasParams {
 		for i, name := range names {
@@ -113,11 +126,85 @@ func inferReceiver(m *abc.Method, stmts []Stmt, n int, raw map[string]bool) (int
 	return best, true
 }
 
+// receiverAliases finds top-level capture/lex cells initialized from an
+// argument and never reassigned. The IR lex fallback may store the hidden
+// receiver into such a cell before using it as an object; treating it as the
+// receiver lets the source rewrite render this and drop the silent cell.
+func receiverAliases(stmts []Stmt, n int) map[string]int {
+	defs := map[string]int{}
+	var count func([]Stmt)
+	count = func(list []Stmt) {
+		for _, s := range list {
+			switch x := s.(type) {
+			case *Let:
+				if x.Name != "" && x.Value != nil {
+					defs[x.Name]++
+				}
+			case *Assign:
+				if v, ok := x.Target.(*Var); ok {
+					defs[v.Name]++
+				}
+			case *If:
+				count(x.Then)
+				count(x.Else)
+			case *While:
+				count(x.Body)
+			case *DoWhile:
+				count(x.Body)
+			case *For:
+				count(x.Init)
+				count(x.Post)
+				count(x.Body)
+			case *ForOf:
+				count(x.Body)
+			case *Switch:
+				for _, c := range x.Cases {
+					count(c.Body)
+				}
+			case *Try:
+				count(x.Body)
+				for _, c := range x.Catches {
+					count(c.Body)
+				}
+				count(x.Finally)
+			}
+		}
+	}
+	count(stmts)
+	out := map[string]int{}
+	for _, s := range stmts {
+		switch x := s.(type) {
+		case *Let:
+			v, ok := x.Value.(*Var)
+			if !ok || defs[x.Name] != 1 {
+				continue
+			}
+			if i, ok := argIndex(v.Name, n); ok && x.Name != argVarName(i) {
+				out[x.Name] = i
+			}
+		case *Assign:
+			left, ok := x.Target.(*Var)
+			if !ok || defs[left.Name] != 1 {
+				continue
+			}
+			v, ok := x.Value.(*Var)
+			if !ok {
+				continue
+			}
+			if i, ok := argIndex(v.Name, n); ok && left.Name != argVarName(i) {
+				out[left.Name] = i
+			}
+		}
+	}
+	return out
+}
+
 // argDirectCallees reports arguments invoked directly as a call or
 // construction callee. Such an argument holds a function value, not the
 // receiver object.
 func argDirectCallees(stmts []Stmt, n int) []bool {
 	called := make([]bool, n)
+	aliases := receiverAliases(stmts, n)
 	walkBody(stmts, func(e Expr) {
 		var callee Expr
 		switch x := e.(type) {
@@ -133,6 +220,8 @@ func argDirectCallees(stmts []Stmt, n int) []bool {
 			return
 		}
 		if i, ok := argIndex(v.Name, n); ok {
+			called[i] = true
+		} else if i, ok := aliases[v.Name]; ok {
 			called[i] = true
 		}
 	}, nil)
@@ -168,6 +257,7 @@ func debugThisArg(m *abc.Method, n int) (int, bool) {
 // visited too. Plain operand uses do not count.
 func argPropertyUses(stmts []Stmt, n int) []int {
 	counts := make([]int, n)
+	aliases := receiverAliases(stmts, n)
 	walkBody(stmts, func(e Expr) {
 		var obj Expr
 		switch x := e.(type) {
@@ -183,6 +273,8 @@ func argPropertyUses(stmts []Stmt, n int) []int {
 			return
 		}
 		if i, ok := argIndex(v.Name, n); ok {
+			counts[i]++
+		} else if i, ok := aliases[v.Name]; ok {
 			counts[i]++
 		}
 	}, nil)

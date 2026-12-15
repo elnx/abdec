@@ -500,6 +500,27 @@ func TestInferReceiverPropertyAccessBeatsOperands(t *testing.T) {
 	}
 }
 
+func TestInferReceiverFollowsCaptureAlias(t *testing.T) {
+	m := &abc.Method{Name: "beginRun", Code: &abc.Code{NumArgs: 3}}
+	stmts := []Stmt{
+		&Let{Name: "$capture_a2", Decl: true},
+		&Assign{Target: varExpr("$capture_a2"), Value: varExpr("a2")},
+		&ExprStmt{Value: propExpr("$capture_a2", "running")},
+	}
+	recv, ok := inferReceiver(m, stmts, 3, rawIdentRefs(stmts))
+	if !ok || recv != 2 {
+		t.Fatalf("receiver = %d, %v; want 2, true", recv, ok)
+	}
+	w := planBodyRewrite(m, &Result{Stmts: stmts})
+	if w.skipArg != 2 || w.renames["$capture_a2"] != "this" || !w.aliases["$capture_a2"] {
+		t.Fatalf("rewrite = %+v; want skipArg=2 and capture alias -> this", w)
+	}
+	out := dropReceiverAliasStmts(stmts, w.aliases)
+	if len(out) != 1 {
+		t.Fatalf("alias init/decl not dropped: %s", StmtsToString(out))
+	}
+}
+
 func TestInferReceiverTiePrefersHigherIndex(t *testing.T) {
 	m := &abc.Method{Name: "run", Code: &abc.Code{NumArgs: 3}}
 	stmts := []Stmt{
