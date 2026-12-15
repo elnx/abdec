@@ -1,0 +1,281 @@
+package decomp
+
+// This file renders the value IR back to the existing Expr/Stmt AST. Pure
+// values are inlined at their uses. Values whose evaluation must stay at a
+// specific point (calls, new, awaits, property/index reads, conversions and
+// object identities) are materialized into compiler temporaries in program
+// order. Register copies are transparent: they only exist to give each write a
+// distinct value ID.
+
+// irEmitter renders one lifted method.
+type irEmitter struct {
+	d *dctx
+}
+
+// emitIR materializes the planned values and emits the effect statements of
+// meth into d.stmts. It returns false only for a malformed IR instruction.
+func emitIR(d *dctx, meth *irMethod) bool {
+	if d == nil || meth == nil {
+		return false
+	}
+	irPlanMaterialization(meth)
+	e := &irEmitter{d: d}
+	for _, b := range meth.Blocks {
+		for _, in := range b.Insns {
+			if !e.emitInsn(in) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// irPlanMaterialization decides which values get a temporary. The rules are:
+//
+//   - effectful instructions always execute at their definition point;
+//   - ordered values (property/index reads, conversions) are hoisted when
+//     they are used more than once or when an effectful instruction separates
+//     their definition from every use;
+//   - object/array identities are hoisted when they are used more than once,
+//     because inlining would create two objects.
+//
+// Register copies are looked through, so a property read stored into a
+// register and consumed after a call is still hoisted before the call.
+func irPlanMaterialization(meth *irMethod) {
+	for _, v := range meth.Values {
+		in := v.Def
+		if in == nil || in.op == irOpCopy {
+			continue
+		}
+		if in.effect {
+			v.materialize = true
+			continue
+		}
+		if !v.ordered && !v.identity {
+			continue
+		}
+		uses := v.effectiveUses()
+		if len(uses) == 0 {
+			continue
+		}
+		if len(uses) > 1 {
+			v.materialize = true
+			continue
+		}
+		if v.identity {
+			// An object literal used as a store target must be materialized:
+			// "{} .x = 1" is not valid statement syntax.
+			switch uses[0].op {
+			case irOpStoreProp, irOpStoreIndex:
+				v.materialize = true
+				continue
+			}
+		}
+		first := uses[0].index
+		for _, b := range meth.Blocks {
+			for _, other := range b.Insns {
+				if other.index > in.index && other.index < first && other.effect {
+					v.materialize = true
+					break
+				}
+			}
+		}
+	}
+}
+
+func (e *irEmitter) emitInsn(in *irInsn) bool {
+	switch in.op {
+	case irOpStoreProp:
+		if len(in.args) < 2 {
+			return false
+		}
+		e.d.emit(&Assign{
+			Target: &Prop{Obj: e.expr(in.args[0]), Name: in.name},
+			Value:  e.expr(in.args[1]),
+		})
+	case irOpStoreIndex:
+		if len(in.args) < 3 {
+			return false
+		}
+		e.d.emit(&Assign{
+			Target: &Index{Obj: e.expr(in.args[0]), Idx: e.expr(in.args[1])},
+			Value:  e.expr(in.args[2]),
+		})
+	case irOpStoreGlobal:
+		if len(in.args) < 1 {
+			return false
+		}
+		e.d.emit(&Assign{Target: globalName(in.name), Value: e.expr(in.args[0])})
+	case irOpStoreModule:
+		if len(in.args) < 1 {
+			return false
+		}
+		var target Expr
+		if in.name != "" {
+			target = &Prop{Obj: varExpr("exports"), Name: in.name}
+		} else {
+			target = &Index{Obj: varExpr("$module"), Idx: intExpr(in.imm)}
+		}
+		e.d.emit(&Assign{Target: target, Value: e.expr(in.args[0])})
+	case irOpThrow:
+		var value Expr
+		if len(in.args) > 0 {
+			value = e.expr(in.args[0])
+		}
+		e.d.emit(&Throw{Value: value})
+	case irOpReturn:
+		if len(in.args) == 0 {
+			e.d.emit(&Return{})
+		} else {
+			e.d.emit(&Return{Value: e.expr(in.args[0])})
+		}
+	case irOpEffect:
+		e.d.emit(&ExprStmt{Value: in.expr})
+	case irOpCall, irOpNew, irOpAwait:
+		if !in.effect {
+			if in.result != nil && in.result.materialize {
+				e.materialize(in)
+			}
+			return true
+		}
+		if in.result == nil || len(in.result.effectiveUses()) == 0 {
+			e.d.emit(&ExprStmt{Value: e.valueExpr(in)})
+			return true
+		}
+		e.materialize(in)
+	default:
+		if in.result != nil && in.result.materialize {
+			e.materialize(in)
+		}
+	}
+	return true
+}
+
+// materialize emits a Let for the value defined by in. The expression is built
+// before the name is assigned so recursive rendering cannot observe the
+// temporary it is defining.
+func (e *irEmitter) materialize(in *irInsn) {
+	v := in.result
+	if v == nil || v.hasName {
+		return
+	}
+	expr := e.valueExpr(in)
+	name := e.d.temp()
+	v.name = name
+	v.hasName = true
+	e.d.setLet(name, expr)
+}
+
+// valueExpr renders the direct expression produced by in. Infinite recursion
+// is impossible because every value is defined before its uses.
+func (e *irEmitter) valueExpr(in *irInsn) Expr {
+	switch in.op {
+	case irOpCall:
+		return e.callExpr(in)
+	case irOpNew:
+		if len(in.args) == 0 {
+			return &Raw{Text: "new /* missing callee */"}
+		}
+		return &New{Callee: e.expr(in.args[0]), Args: e.exprs(in.args[1:])}
+	case irOpAwait:
+		if len(in.args) == 0 {
+			return &Await{X: undefinedExpr()}
+		}
+		return &Await{X: e.expr(in.args[0])}
+	}
+	return e.expr(in.result)
+}
+
+// expr renders a value. A materialized value is a plain variable reference;
+// everything else is inlined recursively.
+func (e *irEmitter) expr(v *irValue) Expr {
+	if v == nil {
+		return undefinedExpr()
+	}
+	if v.hasName {
+		return varExpr(v.name)
+	}
+	in := v.Def
+	if in == nil {
+		return undefinedExpr()
+	}
+	switch in.op {
+	case irOpConst:
+		return in.expr
+	case irOpReg:
+		return varExpr(in.name)
+	case irOpCopy:
+		if len(in.args) == 0 {
+			return undefinedExpr()
+		}
+		return e.expr(in.args[0])
+	case irOpBin:
+		if len(in.args) < 2 {
+			return undefinedExpr()
+		}
+		return &Bin{Op: in.name, L: e.expr(in.args[0]), R: e.expr(in.args[1])}
+	case irOpUn:
+		if len(in.args) == 0 {
+			return undefinedExpr()
+		}
+		return &Un{Op: in.name, X: e.expr(in.args[0])}
+	case irOpProp:
+		if len(in.args) == 0 {
+			return undefinedExpr()
+		}
+		return &Prop{Obj: e.expr(in.args[0]), Name: in.name}
+	case irOpIndex:
+		if len(in.args) < 2 {
+			return undefinedExpr()
+		}
+		return &Index{Obj: e.expr(in.args[0]), Idx: e.expr(in.args[1])}
+	case irOpObject, irOpArray:
+		return in.expr
+	case irOpMethod:
+		if in.name != "" {
+			return varExpr(in.name)
+		}
+		return in.expr
+	case irOpCall, irOpNew, irOpAwait:
+		return e.valueExpr(in)
+	}
+	return undefinedExpr()
+}
+
+func (e *irEmitter) exprs(values []*irValue) []Expr {
+	if len(values) == 0 {
+		return nil
+	}
+	out := make([]Expr, len(values))
+	for i, v := range values {
+		out[i] = e.expr(v)
+	}
+	return out
+}
+
+// callExpr reconstructs a call. For callthis* the callee and receiver are
+// separate when the callee is a plain function: f.call(this, args). When the
+// callee is a property/index read, the receiver is already the object of that
+// access and rendering f.m(args) keeps the method-call shape.
+func (e *irEmitter) callExpr(in *irInsn) Expr {
+	if in.name != "" {
+		return &Call{Callee: &Prop{Obj: e.expr(in.recv), Name: in.name}, Args: e.exprs(in.args)}
+	}
+	if len(in.args) == 0 {
+		return &Call{}
+	}
+	callee := e.expr(in.args[0])
+	args := e.exprs(in.args[1:])
+	if in.recv != nil {
+		switch callee.(type) {
+		case *Prop, *Index:
+			return &Call{Callee: callee, Args: args}
+		default:
+			return &Call{
+				Callee: &Prop{Obj: callee, Name: "call"},
+				Args:   append([]Expr{e.expr(in.recv)}, args...),
+			}
+		}
+	}
+	return &Call{Callee: callee, Args: args}
+}
