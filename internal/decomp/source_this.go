@@ -79,7 +79,9 @@ func argVarName(i int) string { return fmt.Sprintf("a%d", i) }
 // new target, then this), so `this` is usually one of a0..aN-1. Debug info
 // names the receiver register when available; otherwise the argument used most
 // often as the object of a property/index access or assignment wins, with a
-// higher argument index breaking ties.
+// higher argument index breaking ties. An argument invoked directly as a
+// function is never treated as the receiver, even when debug info names it
+// "this".
 func inferReceiver(m *abc.Method, stmts []Stmt, n int, raw map[string]bool) (int, bool) {
 	if n <= 0 || m.Name == "func_main_0" {
 		return 0, false
@@ -88,16 +90,17 @@ func inferReceiver(m *abc.Method, stmts []Stmt, n int, raw map[string]bool) (int
 	if m.IsConstructor() && stmtsUseThis(stmts) {
 		return 0, false
 	}
+	called := argDirectCallees(stmts, n)
 	if idx, ok := debugThisArg(m, n); ok {
-		if !raw[argVarName(idx)] {
-			return idx, true
+		if called[idx] || raw[argVarName(idx)] {
+			return 0, false
 		}
-		return 0, false
+		return idx, true
 	}
 	counts := argPropertyUses(stmts, n)
 	best := -1
 	for i := range n {
-		if counts[i] == 0 {
+		if counts[i] == 0 || called[i] {
 			continue
 		}
 		if best < 0 || counts[i] >= counts[best] {
@@ -108,6 +111,32 @@ func inferReceiver(m *abc.Method, stmts []Stmt, n int, raw map[string]bool) (int
 		return 0, false
 	}
 	return best, true
+}
+
+// argDirectCallees reports arguments invoked directly as a call or
+// construction callee. Such an argument holds a function value, not the
+// receiver object.
+func argDirectCallees(stmts []Stmt, n int) []bool {
+	called := make([]bool, n)
+	walkBody(stmts, func(e Expr) {
+		var callee Expr
+		switch x := e.(type) {
+		case *Call:
+			callee = x.Callee
+		case *New:
+			callee = x.Callee
+		default:
+			return
+		}
+		v, ok := callee.(*Var)
+		if !ok {
+			return
+		}
+		if i, ok := argIndex(v.Name, n); ok {
+			called[i] = true
+		}
+	}, nil)
+	return called
 }
 
 // debugThisArg returns the argument index of the debug-info local named

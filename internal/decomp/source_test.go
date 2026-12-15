@@ -385,6 +385,57 @@ func TestInferReceiverCountsIndexAccess(t *testing.T) {
 	}
 }
 
+func TestInferReceiverRejectsDirectCallCallee(t *testing.T) {
+	m := &abc.Method{Name: "$lambda", Code: &abc.Code{NumArgs: 3}}
+	stmts := []Stmt{
+		&Let{Name: "$t0", Decl: true, Value: propExpr("a2", "enable")},
+		&If{Cond: propExpr("a2", "settings"), Then: []Stmt{
+			&Try{
+				Body: []Stmt{&ExprStmt{Value: &Call{Callee: varExpr("a2"), Args: []Expr{boolExpr(true)}}}},
+				Catches: []Catch{{Param: "$e", Body: []Stmt{
+					&While{Cond: boolExpr(true), Body: []Stmt{&ExprStmt{Value: propExpr("a2", "other")}}},
+				}}},
+			},
+		}},
+	}
+	if recv, ok := inferReceiver(m, stmts, 3, rawIdentRefs(stmts)); ok {
+		t.Fatalf("receiver = %d; want none when argument is called directly", recv)
+	}
+}
+
+func TestInferReceiverRejectsCalledDebugThis(t *testing.T) {
+	m := &abc.Method{
+		Name: "run",
+		Code: &abc.Code{NumArgs: 3},
+		DebugInfo: &abc.DebugInfo{Locals: []abc.LocalVariable{
+			{Name: "this", Register: 2},
+		}},
+	}
+	stmts := []Stmt{&ExprStmt{Value: &Call{Callee: varExpr("a2"), Args: []Expr{boolExpr(true)}}}}
+	if recv, ok := inferReceiver(m, stmts, 3, rawIdentRefs(stmts)); ok {
+		t.Fatalf("receiver = %d; want none for directly called debug this", recv)
+	}
+}
+
+func TestRenderMethodBodyDoesNotRewriteCalledArg(t *testing.T) {
+	m := &abc.Method{Name: "$lambda", Code: &abc.Code{NumArgs: 3}}
+	res := &Result{Stmts: []Stmt{
+		&Let{Name: "$t0", Decl: true, Value: &Call{Callee: varExpr("a2"), Args: []Expr{boolExpr(true)}}},
+		&ExprStmt{Value: propExpr("a2", "enable")},
+	}}
+	cache := newMethodCache()
+	cache.m[m] = &methodEntry{res: res}
+	var b strings.Builder
+	renderMethodBody(&b, nil, m, cache)
+	got := b.String()
+	want := "    let a0 = args[0], a1 = args[1], a2 = args[2];\n" +
+		"    let $t0 = a2(true);\n" +
+		"    a2.enable;\n"
+	if got != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+	}
+}
+
 func TestInferReceiverNoCandidate(t *testing.T) {
 	m := &abc.Method{Name: "run", Code: &abc.Code{NumArgs: 3}}
 	stmts := []Stmt{
