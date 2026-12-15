@@ -277,10 +277,11 @@ func TestRenderMethodBodyUsesDeclTypes(t *testing.T) {
 	cache.m[m] = &methodEntry{res: &Result{
 		Decls:     []string{"total", "other"},
 		DeclTypes: map[string]string{"total": "number"},
+		Stmts:     []Stmt{&Return{Value: varExpr("a0")}},
 	}}
 	var b strings.Builder
 	renderMethodBody(&b, nil, m, cache)
-	want := "    let a0 = args[0];\n    let total: number, other: any;\n"
+	want := "    let a0 = args[0];\n    let total: number, other: any;\n    return a0;\n"
 	if b.String() != want {
 		t.Fatalf("got:\n%s\nwant:\n%s", b.String(), want)
 	}

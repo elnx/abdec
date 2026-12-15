@@ -1769,12 +1769,28 @@ func (d *dctx) methodRef(in *isa.Inst) Expr {
 		if v.Kind == isa.ID && v.IDKind == "method" {
 			if off, ok := d.f.ResolveOffsetByIndex(d.m.ID, uint32(v.U)); ok {
 				if fm := d.f.MethodAt(off); fm != nil {
-					return varExpr(sanitizeMember(fm.Name))
+					return varExpr(methodRefName(d.f, fm))
 				}
 			}
 		}
 	}
 	return varExpr("$func")
+}
+
+// methodRefName returns the name a method reference must use for m. renderClass
+// names definitions per class (duplicates numbered), so a reference resolved
+// with sanitizeMember alone can point at a name no class defines, e.g. a
+// compiler-generated lambda. When the owning class is known, reuse its map;
+// methods whose class is unavailable keep the previous sanitized name.
+func methodRefName(f *abc.File, m *abc.Method) string {
+	if f != nil {
+		if c := f.ClassAt(m.ClassID); c != nil {
+			if n, ok := classMethodNames(c).lookup(m); ok {
+				return n
+			}
+		}
+	}
+	return sanitizeMember(m.Name)
 }
 
 func (d *dctx) classNameFromLiteral(off uint32) string {

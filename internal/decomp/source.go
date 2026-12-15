@@ -680,16 +680,10 @@ func renderClass(b *strings.Builder, f *abc.File, c *abc.Class, seen map[string]
 		b.WriteByte('\n')
 	}
 
-	usedNames := map[string]int{}
+	names := classMethodNames(c)
 	for _, m := range c.Methods {
-		if m.Name == "func_main_0" {
-			continue
-		}
-		if strings.Contains(m.Name, "static_initializer") {
-			continue
-		}
-		mn := methodDisplayName(m, usedNames)
-		if mn == "" {
+		mn, ok := names.byPtr[m]
+		if !ok {
 			continue
 		}
 		stats.methods++
@@ -878,6 +872,60 @@ func inferType(e Expr) string {
 	return "any"
 }
 
+// methodNames maps the methods of one class to the names renderClass emits.
+// MethodAt parses a fresh *abc.Method for an entity id, so references cannot
+// rely on pointer identity alone: the same definition is also reachable by ID.
+type methodNames struct {
+	byPtr map[*abc.Method]string
+	byID  map[uint32]string
+}
+
+// classMethodNames assigns the name renderClass emits for every method
+// definition of c. Iteration, the skipped records and methodDisplayName's
+// per-class duplicate numbering are shared with renderClass, so method
+// references resolved through methodRef always match a definition of the same
+// class.
+func classMethodNames(c *abc.Class) methodNames {
+	names := methodNames{
+		byPtr: make(map[*abc.Method]string, len(c.Methods)),
+		byID:  make(map[uint32]string, len(c.Methods)),
+	}
+	used := map[string]int{}
+	for _, m := range c.Methods {
+		if methodNameSkipped(m) {
+			continue
+		}
+		n := methodDisplayName(m, used)
+		if n == "" {
+			continue
+		}
+		names.byPtr[m] = n
+		if m.ID != 0 {
+			names.byID[m.ID] = n
+		}
+	}
+	return names
+}
+
+// lookup returns the rendered name of m, whether m is the parsed definition or
+// a separate parse of the same method entity.
+func (n methodNames) lookup(m *abc.Method) (string, bool) {
+	if s, ok := n.byPtr[m]; ok {
+		return s, true
+	}
+	if m.ID != 0 {
+		if s, ok := n.byID[m.ID]; ok {
+			return s, true
+		}
+	}
+	return "", false
+}
+
+// methodNameSkipped reports whether renderClass omits a method definition.
+func methodNameSkipped(m *abc.Method) bool {
+	return m.Name == "func_main_0" || strings.Contains(m.Name, "static_initializer")
+}
+
 func methodDisplayName(m *abc.Method, used map[string]int) string {
 	n := m.Name
 	if n == "" {
@@ -908,6 +956,29 @@ func methodDisplayName(m *abc.Method, used map[string]int) string {
 	return n
 }
 
+// referencedNames collects the variable names the rendered statements read.
+// Raw text is rendered verbatim, so identifiers mentioned there count as reads
+// as well.
+func referencedNames(stmts []Stmt) map[string]bool {
+	names := map[string]bool{}
+	collectRaw := func(text string) {
+		for _, tok := range identTokens(text) {
+			names[tok] = true
+		}
+	}
+	walkBody(stmts, func(e Expr) {
+		switch x := e.(type) {
+		case *Var:
+			names[x.Name] = true
+		case *Raw:
+			collectRaw(x.Text)
+		case *ProtocolExpr:
+			collectRaw(exprString(x))
+		}
+	}, collectRaw)
+	return names
+}
+
 func renderMethodBody(b *strings.Builder, f *abc.File, m *abc.Method, cache *methodCache) {
 	e := cache.get(f, m)
 	if e.err != nil {
@@ -929,15 +1000,18 @@ func renderMethodBody(b *strings.Builder, f *abc.File, m *abc.Method, cache *met
 		b.WriteByte('\n')
 	}
 	// ArkTS passes arguments in the argument registers a0..a(N-1), so bind
-	// every one of them to the variadic parameter list. The inferred receiver
-	// is rendered as this instead of being bound. Decls may already contain
-	// some aN names; those are skipped to avoid duplicate lets.
+	// the ones the rendered body reads to the variadic parameter list. An
+	// alias no statement references is dropped: it only documents the arity.
+	// The inferred receiver is rendered as this instead of being bound. Decls
+	// may already contain some aN names; those are skipped to avoid duplicate
+	// lets.
 	argNames := map[string]bool{}
-	if m.Code != nil {
+	if m.Code != nil && m.Code.NumArgs > 0 {
 		n := int(m.Code.NumArgs)
+		read := referencedNames(stmts)
 		var binds []string
 		for i := range n {
-			orig := fmt.Sprintf("a%d", i)
+			orig := argVarName(i)
 			argNames[orig] = true
 			if i == rewrite.skipArg {
 				continue
@@ -945,6 +1019,9 @@ func renderMethodBody(b *strings.Builder, f *abc.File, m *abc.Method, cache *met
 			name := orig
 			if renamed, ok := rewrite.renames[orig]; ok {
 				name = renamed
+			}
+			if !read[name] {
+				continue
 			}
 			binds = append(binds, fmt.Sprintf("%s = args[%d]", name, i))
 		}

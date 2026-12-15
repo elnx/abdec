@@ -140,10 +140,30 @@ func TestBuildProjectWorkerCountDoesNotChangeOutput(t *testing.T) {
 func TestRenderMethodBodyBindsArgs(t *testing.T) {
 	m := &abc.Method{Code: &abc.Code{NumArgs: 2}}
 	cache := newMethodCache()
-	cache.m[m] = &methodEntry{res: &Result{Decls: []string{"a0", "a1", "v0"}}}
+	cache.m[m] = &methodEntry{res: &Result{
+		Decls: []string{"a0", "a1", "v0"},
+		Stmts: []Stmt{&Return{Value: &Bin{Op: "+", L: varExpr("a0"), R: varExpr("a1")}}},
+	}}
 	var b strings.Builder
 	renderMethodBody(&b, nil, m, cache)
-	want := "    let a0 = args[0], a1 = args[1];\n    let v0: any;\n"
+	want := "    let a0 = args[0], a1 = args[1];\n    let v0: any;\n    return a0 + a1;\n"
+	if b.String() != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", b.String(), want)
+	}
+}
+
+// TestRenderMethodBodyOmitsUnusedArgAliases checks that only argument aliases
+// the rendered body reads are bound. Unread arguments stay reachable through
+// the args[] parameter model.
+func TestRenderMethodBodyOmitsUnusedArgAliases(t *testing.T) {
+	m := &abc.Method{Code: &abc.Code{NumArgs: 4}}
+	cache := newMethodCache()
+	cache.m[m] = &methodEntry{res: &Result{
+		Stmts: []Stmt{&Return{Value: &Bin{Op: "*", L: varExpr("a3"), R: intExpr(2)}}},
+	}}
+	var b strings.Builder
+	renderMethodBody(&b, nil, m, cache)
+	want := "    let a3 = args[3];\n    return a3 * 2;\n"
 	if b.String() != want {
 		t.Fatalf("got:\n%s\nwant:\n%s", b.String(), want)
 	}
@@ -152,10 +172,15 @@ func TestRenderMethodBodyBindsArgs(t *testing.T) {
 func TestRenderMethodBodyArgsOnlyDecls(t *testing.T) {
 	m := &abc.Method{Code: &abc.Code{NumArgs: 2}}
 	cache := newMethodCache()
-	cache.m[m] = &methodEntry{res: &Result{Decls: []string{"a0", "a1"}}}
+	cache.m[m] = &methodEntry{res: &Result{
+		Decls: []string{"a0", "a1"},
+		Stmts: []Stmt{&Return{Value: varExpr("a1")}},
+	}}
 	var b strings.Builder
 	renderMethodBody(&b, nil, m, cache)
-	want := "    let a0 = args[0], a1 = args[1];\n"
+	// a0 is an argument alias, so it is never declared as a local, and it is
+	// not bound either because the body does not read it.
+	want := "    let a1 = args[1];\n    return a1;\n"
 	if b.String() != want {
 		t.Fatalf("got:\n%s\nwant:\n%s", b.String(), want)
 	}
@@ -170,6 +195,103 @@ func TestRenderMethodBodyNoArgs(t *testing.T) {
 	want := "    let v0: any, a0: any;\n"
 	if b.String() != want {
 		t.Fatalf("got:\n%s\nwant:\n%s", b.String(), want)
+	}
+}
+
+// TestClassMethodNamesShareDefinitionAndReference checks that method
+// references reuse the names renderClass emits, including compiler-generated
+// lambda names and the per-class duplicate numbering.
+func TestClassMethodNamesShareDefinitionAndReference(t *testing.T) {
+	c := &abc.Class{ID: 0x20, Name: "Widget", Methods: []*abc.Method{
+		{ID: 0x21, ClassID: 0x20, Name: "#*#run"},
+		{ID: 0x22, ClassID: 0x20, Name: "#*#makeAdder"},
+		{ID: 0x23, ClassID: 0x20, Name: "nickname"},
+		{ID: 0x24, ClassID: 0x20, Name: "nickname"},
+		{ID: 0x25, ClassID: 0x20, Name: "func_main_0"},
+	}}
+	f := &abc.File{Frozen: true, ClassByID: map[uint32]*abc.Class{c.ID: c}}
+	cache := newMethodCache()
+	for _, m := range c.Methods {
+		cache.m[m] = &methodEntry{res: &Result{}}
+	}
+	var b strings.Builder
+	renderClass(&b, f, c, map[string]int{}, cache, &groupBuild{})
+	out := b.String()
+	wantNames := []string{"$lambda", "$lambda_2", "nickname", "nickname_2"}
+	for _, n := range wantNames {
+		decl := "  " + n + "(...args: any[]): any {"
+		if !strings.Contains(out, decl) {
+			t.Fatalf("missing definition %q:\n%s", decl, out)
+		}
+	}
+	if strings.Contains(out, "func_main_0(") {
+		t.Fatalf("module initializer rendered as a method:\n%s", out)
+	}
+	// MethodAt parses fresh methods for the same entity ids, so references
+	// must resolve by id as well as by pointer.
+	for i, want := range wantNames {
+		ref := &abc.Method{ID: c.Methods[i].ID, ClassID: c.ID, Name: c.Methods[i].Name}
+		if got := methodRefName(f, ref); got != want {
+			t.Fatalf("reference to %q = %q, want %q", ref.Name, got, want)
+		}
+		if got := methodRefName(f, c.Methods[i]); got != want {
+			t.Fatalf("definition reference to %q = %q, want %q", ref.Name, got, want)
+		}
+	}
+}
+
+// TestLambdaReferenceMatchesDefinition renders a fixture whose module
+// initializer exposes a compiler-generated lambda. The reference used to be
+// sanitizeMember("#*#run") = "run", while the class defines "$lambda".
+func TestLambdaReferenceMatchesDefinition(t *testing.T) {
+	data, err := os.ReadFile("../../testdata/closure.abc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := abc.Open(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, _, warnings := BuildProjectWithWorkers(f, "closure.abc", "entry", 1)
+	if len(warnings) != 0 {
+		t.Fatalf("warnings: %v", warnings)
+	}
+	if len(files) != 1 {
+		t.Fatalf("files = %d, want 1", len(files))
+	}
+	src := string(files[0].Content)
+	if !strings.Contains(src, "  $lambda(...args: any[]): any {") {
+		t.Fatalf("lambda definition missing:\n%s", src)
+	}
+	if !strings.Contains(src, "exports.run = $lambda;") {
+		t.Fatalf("lambda reference does not match its definition:\n%s", src)
+	}
+	if strings.Contains(src, "exports.run = run;") {
+		t.Fatalf("reference kept the undefined sanitized name:\n%s", src)
+	}
+}
+
+// TestMethodRefNameFallsBackSafely covers references whose owning class is not
+// part of the parsed file: they keep the previous sanitized name instead of
+// guessing a definition name.
+func TestMethodRefNameFallsBackSafely(t *testing.T) {
+	c := &abc.Class{ID: 0x30, Name: "Other", Methods: []*abc.Method{
+		{ID: 0x31, ClassID: 0x30, Name: "helper"},
+	}}
+	f := &abc.File{Frozen: true, ClassByID: map[uint32]*abc.Class{c.ID: c}}
+	orphan := &abc.Method{ID: 0x99, ClassID: 0x99, Name: "#*#lost"}
+	if got := methodRefName(f, orphan); got != "lost" {
+		t.Fatalf("orphan reference = %q, want %q", got, "lost")
+	}
+	if got := methodRefName(nil, orphan); got != "lost" {
+		t.Fatalf("reference without a file = %q, want %q", got, "lost")
+	}
+	if got := methodRefName(f, &abc.Method{Name: "#*#"}); got != "$" {
+		t.Fatalf("unnamed lambda reference = %q, want %q", got, "$")
+	}
+	// A method of another parsed class uses that class's rendered names.
+	if got := methodRefName(f, &abc.Method{ID: 0x31, ClassID: 0x30, Name: "helper"}); got != "helper" {
+		t.Fatalf("cross-class reference = %q, want %q", got, "helper")
 	}
 }
 
@@ -353,7 +475,6 @@ func TestRenderClassModifiers(t *testing.T) {
 		"  private static readonly count: number;\n" +
 		"  protected label: string;\n\n" +
 		"  private build(...args: any[]): any {\n" +
-		"    let a0 = args[0];\n" +
 		"  }\n\n" +
 		"  protected abstract compute(...args: any[]): any;\n\n" +
 		"}\n\n"
@@ -442,7 +563,7 @@ func TestRenderMethodBodyDoesNotRewriteCalledArg(t *testing.T) {
 	var b strings.Builder
 	renderMethodBody(&b, nil, m, cache)
 	got := b.String()
-	want := "    let a0 = args[0], a1 = args[1], a2 = args[2];\n" +
+	want := "    let a2 = args[2];\n" +
 		"    let $t0 = a2(true);\n" +
 		"    a2.enable;\n"
 	if got != want {
@@ -539,7 +660,7 @@ func TestRenderMethodBodyRewritesReceiver(t *testing.T) {
 	var b strings.Builder
 	renderMethodBody(&b, nil, m, cache)
 	got := b.String()
-	want := "    let a0 = args[0], a1 = args[1];\n" +
+	want := "    let a1 = args[1];\n" +
 		"    let $t0: any;\n" +
 		"    if (this.running) {\n" +
 		"      return;\n" +
@@ -567,7 +688,7 @@ func TestRenderMethodBodyModuleMainKeepsArgs(t *testing.T) {
 	cache.m[m] = &methodEntry{res: res}
 	var b strings.Builder
 	renderMethodBody(&b, nil, m, cache)
-	want := "    let a0 = args[0], a1 = args[1], a2 = args[2];\n    a2.running;\n"
+	want := "    let a2 = args[2];\n    a2.running;\n"
 	if b.String() != want {
 		t.Fatalf("got:\n%s\nwant:\n%s", b.String(), want)
 	}
@@ -618,12 +739,12 @@ func TestRenderMethodBodyRejectsUnsafeParamNames(t *testing.T) {
 				Code:      &abc.Code{NumArgs: 2},
 				DebugInfo: &abc.DebugInfo{Params: c.params},
 			}
-			res := &Result{Stmts: []Stmt{&Return{Value: varExpr("a0")}}}
+			res := &Result{Stmts: []Stmt{&Return{Value: &Bin{Op: "+", L: varExpr("a0"), R: varExpr("a1")}}}}
 			cache := newMethodCache()
 			cache.m[m] = &methodEntry{res: res}
 			var b strings.Builder
 			renderMethodBody(&b, nil, m, cache)
-			want := "    let a0 = args[0], a1 = args[1];\n    return a0;\n"
+			want := "    let a0 = args[0], a1 = args[1];\n    return a0 + a1;\n"
 			if b.String() != want {
 				t.Fatalf("got:\n%s\nwant:\n%s", b.String(), want)
 			}
@@ -663,6 +784,22 @@ func TestRenderMethodBodySkipsParamRenameMentionedByRaw(t *testing.T) {
 	var b strings.Builder
 	renderMethodBody(&b, nil, m, cache)
 	want := "    let a0 = args[0], a1 = args[1];\n    helper(a0);\n    return a1;\n"
+	if b.String() != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", b.String(), want)
+	}
+}
+
+// TestRenderMethodBodyKeepsArgAliasMentionedByRaw checks that an argument
+// alias read only through raw text is still bound: raw text is rendered
+// verbatim, so the alias cannot be treated as unused.
+func TestRenderMethodBodyKeepsArgAliasMentionedByRaw(t *testing.T) {
+	m := &abc.Method{Code: &abc.Code{NumArgs: 3}}
+	res := &Result{Stmts: []Stmt{&ExprStmt{Value: &Raw{Text: "Runtime.call(a1)"}}}}
+	cache := newMethodCache()
+	cache.m[m] = &methodEntry{res: res}
+	var b strings.Builder
+	renderMethodBody(&b, nil, m, cache)
+	want := "    let a1 = args[1];\n    Runtime.call(a1);\n"
 	if b.String() != want {
 		t.Fatalf("got:\n%s\nwant:\n%s", b.String(), want)
 	}
