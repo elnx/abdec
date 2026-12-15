@@ -86,7 +86,10 @@ func (d *dctx) nextGeneratorVar(prefix string) string {
 //   - an await already produced by asyncfunctionawaituncaught becomes
 //     `let $awaitN = <await expr>;` exactly once and is remembered as the
 //     pending resume result;
-//   - a plain value becomes `yield value`;
+//   - a plain value becomes `let $resumeN = yield value;`; the fresh name is
+//     the pending resume result. Every suspension therefore binds its own
+//     resumed value instead of sharing one unassigned marker, which would
+//     conflate the values delivered at different yield points;
 //   - undefined carries no information and is dropped;
 //   - an unresolved intrinsic (Raw) is dropped too: its text can mention
 //     temporaries that cleanup cannot traverse, so inlining it would be unsound.
@@ -109,7 +112,9 @@ func (d *dctx) suspendGenerator(in *isa.Inst) {
 		if c, ok := value.(*Const); ok && c.Text == "undefined" {
 			break
 		}
-		d.emit(&ExprStmt{Value: &Un{Op: "yield ", X: value}})
+		name := d.nextGeneratorVar("$resume")
+		d.setLet(name, &Un{Op: "yield ", X: value})
+		d.generatorPending = name
 	}
 	d.setAcc(undefinedExpr())
 }
@@ -156,6 +161,7 @@ func (d *dctx) suspendGeneratorValue(in *isa.Inst) Expr {
 // left in place so their meaning stays explicit.
 func (d *dctx) finishGenerator(stmts []Stmt) []Stmt {
 	stmts = d.pruneGeneratorGuards(stmts)
+	stmts = pruneUnusedResumeLets(stmts)
 	if len(d.need) == 0 {
 		return stmts
 	}
@@ -210,6 +216,60 @@ func (d *dctx) pruneGeneratorGuards(stmts []Stmt) []Stmt {
 	return out
 }
 
+// pruneUnusedResumeLets keeps the suspension visible when the value delivered
+// back into a yield is never read. suspendGenerator binds every plain yield to
+// a fresh `$resumeN`, which is exactly what a suspension whose result is used
+// needs; for a discarded result the same statement renders as a bare yield.
+// The read set is computed once over the whole method, because a resumed value
+// bound in a nested block can be read after it.
+func pruneUnusedResumeLets(stmts []Stmt) []Stmt {
+	reads := map[string]int{}
+	for _, s := range stmts {
+		collectUses(s, reads)
+	}
+	raw := identTokens(rawText(stmts))
+	return pruneResumeLetsList(stmts, reads, raw)
+}
+
+func pruneResumeLetsList(stmts []Stmt, reads map[string]int, raw []string) []Stmt {
+	out := make([]Stmt, 0, len(stmts))
+	for _, s := range stmts {
+		switch x := s.(type) {
+		case *If:
+			x.Then = pruneResumeLetsList(x.Then, reads, raw)
+			x.Else = pruneResumeLetsList(x.Else, reads, raw)
+		case *While:
+			x.Body = pruneResumeLetsList(x.Body, reads, raw)
+		case *DoWhile:
+			x.Body = pruneResumeLetsList(x.Body, reads, raw)
+		case *For:
+			x.Init = pruneResumeLetsList(x.Init, reads, raw)
+			x.Post = pruneResumeLetsList(x.Post, reads, raw)
+			x.Body = pruneResumeLetsList(x.Body, reads, raw)
+		case *ForOf:
+			x.Body = pruneResumeLetsList(x.Body, reads, raw)
+		case *Switch:
+			for i := range x.Cases {
+				x.Cases[i].Body = pruneResumeLetsList(x.Cases[i].Body, reads, raw)
+			}
+		case *Try:
+			x.Body = pruneResumeLetsList(x.Body, reads, raw)
+			for i := range x.Catches {
+				x.Catches[i].Body = pruneResumeLetsList(x.Catches[i].Body, reads, raw)
+			}
+			x.Finally = pruneResumeLetsList(x.Finally, reads, raw)
+		case *Let:
+			if isResumeResultName(x.Name) && x.Value != nil && reads[x.Name] == 0 &&
+				!slices.Contains(raw, x.Name) {
+				out = append(out, &ExprStmt{Value: x.Value})
+				continue
+			}
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
 // generatorGuardValue returns the thrown or returned expression of a single-
 // statement resume guard body.
 func generatorGuardValue(stmt Stmt) Expr {
@@ -236,12 +296,23 @@ func isGeneratorResumeValue(e Expr) bool {
 	if !ok {
 		return false
 	}
-	return v.Name == generatorResumeValue || isAwaitResultName(v.Name)
+	return v.Name == generatorResumeValue || isAwaitResultName(v.Name) || isResumeResultName(v.Name)
 }
 
 // isAwaitResultName matches the `$awaitN` names allocated by nextGeneratorVar.
 func isAwaitResultName(name string) bool {
-	rest, ok := strings.CutPrefix(name, "$await")
+	return numberedGeneratorName(name, "$await")
+}
+
+// isResumeResultName matches the `$resumeN` names allocated for the values
+// delivered back into a suspension. The stable `$resume` fallback marker is
+// matched separately because it carries no digits.
+func isResumeResultName(name string) bool {
+	return numberedGeneratorName(name, "$resume")
+}
+
+func numberedGeneratorName(name, prefix string) bool {
+	rest, ok := strings.CutPrefix(name, prefix)
 	if !ok || rest == "" {
 		return false
 	}

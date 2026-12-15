@@ -160,14 +160,18 @@ func TestSuspendGeneratorEmitsYield(t *testing.T) {
 	if !d.execGeneratorOp(testInst(0x00c3, regOperand(1))) {
 		t.Fatal("suspendgenerator not handled")
 	}
-	if got, want := StmtsToString(d.stmts), "yield v1;\n"; got != want {
+	if got, want := StmtsToString(d.stmts), "let $resume0 = yield v1;\n"; got != want {
 		t.Fatalf("statements = %q, want %q", got, want)
 	}
 	if got, want := exprString(d.acc()), "undefined"; got != want {
 		t.Fatalf("acc = %s, want %s", got, want)
 	}
-	if d.generatorPending != "" {
-		t.Fatalf("pending = %q, want empty", d.generatorPending)
+	// The fresh local is the value the consumer passes back to next().
+	if d.generatorPending != "$resume0" {
+		t.Fatalf("pending = %q, want $resume0", d.generatorPending)
+	}
+	if !d.decls["$resume0"] {
+		t.Fatal("$resume0 was not recorded as declared")
 	}
 }
 
@@ -241,7 +245,7 @@ func TestSuspendGeneratorDeprecatedUsesValueRegister(t *testing.T) {
 	if !d.execGeneratorOp(testInst(0xfc17, regOperand(1), regOperand(2))) {
 		t.Fatal("deprecated.suspendgenerator not handled")
 	}
-	if got, want := StmtsToString(d.stmts), "yield v2;\n"; got != want {
+	if got, want := StmtsToString(d.stmts), "let $resume0 = yield v2;\n"; got != want {
 		t.Fatalf("statements = %q, want %q", got, want)
 	}
 }
@@ -325,7 +329,7 @@ func TestGeneratorOpReachesHookThroughExec(t *testing.T) {
 	d := newTestDctx()
 	d.env.acc = varExpr("v1")
 	d.exec(testInst(0x00c3, regOperand(1)))
-	if got, want := StmtsToString(d.stmts), "yield v1;\n"; got != want {
+	if got, want := StmtsToString(d.stmts), "let $resume0 = yield v1;\n"; got != want {
 		t.Fatalf("statements = %q, want %q", got, want)
 	}
 }
@@ -481,5 +485,72 @@ func TestFinishGeneratorPrunesOnlyUnusedMarkers(t *testing.T) {
 	}
 	if !d.need["$resumeMode"] {
 		t.Fatal("referenced $resumeMode declaration was dropped")
+	}
+}
+
+func TestGeneratorYieldBindsDistinctResumeValues(t *testing.T) {
+	d := newTestDctx()
+	d.env.acc = varExpr("v1")
+	d.execGeneratorOp(testInst(0x00c3, regOperand(1)))
+	if got, want := d.generatorPending, "$resume0"; got != want {
+		t.Fatalf("first pending = %q, want %q", got, want)
+	}
+	d.execGeneratorOp(testInst(0x00bf))
+	if got, want := exprString(d.acc()), "$resume0"; got != want {
+		t.Fatalf("first resumed acc = %s, want %s", got, want)
+	}
+	d.env.acc = varExpr("v2")
+	d.execGeneratorOp(testInst(0x00c3, regOperand(1)))
+	if got, want := d.generatorPending, "$resume1"; got != want {
+		t.Fatalf("second pending = %q, want %q", got, want)
+	}
+	d.execGeneratorOp(testInst(0x00bf))
+	if got, want := exprString(d.acc()), "$resume1"; got != want {
+		t.Fatalf("second resumed acc = %s, want %s", got, want)
+	}
+	if got, want := StmtsToString(d.stmts), "let $resume0 = yield v1;\nlet $resume1 = yield v2;\n"; got != want {
+		t.Fatalf("statements = %q, want %q", got, want)
+	}
+}
+
+func TestPruneUnusedResumeLets(t *testing.T) {
+	stmts := []Stmt{
+		&Let{Name: "$resume0", Decl: true, Value: &Un{Op: "yield ", X: varExpr("a")}},
+		&Let{Name: "$resume1", Decl: true, Value: &Un{Op: "yield ", X: varExpr("b")}},
+		&Return{Value: varExpr("$resume1")},
+	}
+	got := StmtsToString(pruneUnusedResumeLets(stmts))
+	want := "yield a;\nlet $resume1 = yield b;\nreturn $resume1;\n"
+	if got != want {
+		t.Fatalf("pruned statements = %q, want %q", got, want)
+	}
+}
+
+func TestPruneUnusedResumeLetsKeepsNestedReads(t *testing.T) {
+	stmts := []Stmt{
+		&Let{Name: "$resume0", Decl: true, Value: &Un{Op: "yield ", X: varExpr("a")}},
+		&If{Cond: varExpr("c"), Then: []Stmt{&Return{Value: varExpr("$resume0")}}},
+	}
+	got := StmtsToString(pruneUnusedResumeLets(stmts))
+	if !strings.Contains(got, "let $resume0 = yield a;") {
+		t.Fatalf("read resume value was pruned:\n%s", got)
+	}
+	// Opaque text can mention the value, so it must be kept too.
+	raw := []Stmt{
+		&Let{Name: "$resume1", Decl: true, Value: &Un{Op: "yield ", X: varExpr("b")}},
+		&RawStmt{Text: "$resume1"},
+	}
+	if got := StmtsToString(pruneUnusedResumeLets(raw)); !strings.Contains(got, "let $resume1 = yield b;") {
+		t.Fatalf("raw-referenced resume value was pruned:\n%s", got)
+	}
+}
+
+func TestAsyncRejectWrapperElided(t *testing.T) {
+	got := decompileGeneratorFixture(t, "#*#af")
+	if strings.Contains(got, "try {") || strings.Contains(got, "catch") {
+		t.Fatalf("compiler async rejection wrapper was emitted as a source try:\n%s", got)
+	}
+	if !strings.Contains(got, "let $await0 = await foo();") || !strings.Contains(got, "return 1;") {
+		t.Fatalf("await/return path was lost:\n%s", got)
 	}
 }

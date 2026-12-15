@@ -211,3 +211,102 @@ func TestFinishGeneratorKeepsAsyncGeneratorYieldMarkers(t *testing.T) {
 		t.Fatalf("dangling declarations: %v", d.need)
 	}
 }
+
+// TestGeneratorAsyncCatchKeepsNormalContinuation pins two async-path fixes:
+// the compiler's implicit rejection wrapper is not a source try, and the inner
+// catch handler's recorded span must not swallow the function's completion
+// return on the normal path.
+func TestGeneratorAsyncCatchKeepsNormalContinuation(t *testing.T) {
+	f, m := openAbcMethod(t, generatorStateFixturePath, "#*#af2")
+	res, err := Method(f, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := StmtsToString(res.Stmts)
+	if got := strings.Count(src, "try {"); got != 1 {
+		t.Fatalf("try statements = %d, want 1 (implicit async reject wrapper elided):\n%s", got, src)
+	}
+	want := "} catch ($exception: any) {\n  console.log($exception);\n}\nreturn $await1;"
+	if !strings.Contains(src, want) {
+		t.Fatalf("catch body swallowed the normal continuation:\n%s", src)
+	}
+	if strings.Contains(src, "return $exception;") {
+		t.Fatalf("implicit async rejection was emitted as a catch:\n%s", src)
+	}
+}
+
+func TestGeneratorYieldResumeLocals(t *testing.T) {
+	f, m := openAbcMethod(t, generatorStateFixturePath, "#*#gen2")
+	res, err := Method(f, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := StmtsToString(res.Stmts)
+	for _, want := range []string{
+		"let $resume0 = yield a3;",
+		"let $resume1 = yield (1 + $resume0);",
+		"return $resume1;",
+		"yield $exception;",
+	} {
+		if !strings.Contains(src, want) {
+			t.Fatalf("missing %q:\n%s", want, src)
+		}
+	}
+	if mentionsIdent(src, "$resume") {
+		t.Fatalf("unassigned $resume fallback marker leaked:\n%s", src)
+	}
+	for _, bad := range []string{"let $resume: any;", "return $resume;"} {
+		if strings.Contains(src, bad) {
+			t.Fatalf("distinct resume values were conflated (%q):\n%s", bad, src)
+		}
+	}
+}
+
+func TestAsyncRejectHandlerClassifier(t *testing.T) {
+	f, m := openAbcMethod(t, generatorStateFixturePath, "#*#af2")
+	c := buildCFG(f, m.Code.Bytes, m.Code.TryBlocks)
+	d := newTestDctx()
+	d.cfg = c
+	var outer, inner tryCatch
+	for _, reg := range c.tries {
+		for _, h := range reg.catches {
+			switch h.start {
+			case 10:
+				outer = h
+			case 8:
+				inner = h
+			}
+		}
+	}
+	if !d.asyncRejectOnly(outer) {
+		t.Fatal("implicit async rejection handler was not classified")
+	}
+	if d.rethrowOnly(outer) {
+		t.Fatal("reject handler must not be a plain rethrow")
+	}
+	if d.asyncRejectOnly(inner) {
+		t.Fatal("user catch handler was misclassified as async rejection")
+	}
+}
+
+func TestAsyncRejectClassifierRejectsUserCatch(t *testing.T) {
+	m := probeTryMethod("user_return_catch", []byte{
+		0x00,       // ldundefined (protected start 0)
+		0x61, 0x00, // sta v0
+		0x65,       // returnundefined (protected end 4)
+		0x61, 0x00, // sta v0 (handler)
+		0x60, 0x00, // lda v0
+		0x64, // return
+	}, []abc.TryBlock{{
+		StartPC: 0,
+		Length:  4,
+		Catches: []abc.CatchBlock{{HandlerPC: 4, CodeSize: 5}},
+	}})
+	c := buildCFG(&abc.File{}, m.Code.Bytes, m.Code.TryBlocks)
+	if len(c.tries) == 0 || len(c.tries[0].catches) == 0 {
+		t.Fatal("handler metadata missing")
+	}
+	if pureAsyncRejectHandler(c, c.tries[0].catches[0]) {
+		t.Fatal("plain catch returning the exception was classified as async rejection")
+	}
+}

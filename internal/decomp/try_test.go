@@ -685,3 +685,80 @@ func TestSharedContinuationHandlerStructured(t *testing.T) {
 		t.Fatalf("shared continuation degraded to a goto:\n%s", got)
 	}
 }
+
+// sharedHandlerContinuationMethod mirrors a try table whose handler span also
+// covers the completion block that normal control flow jumps to. The handler
+// entry is distinct (so it is a real catch), but its recorded end overlaps the
+// shared continuation. Emitting the whole span as the catch body would consume
+// the continuation and drop the normal return.
+func sharedHandlerContinuationMethod() *abc.Method {
+	code := []byte{
+		0x00,       // ldundefined (protected start 0)
+		0x61, 0x00, // sta v0
+		0x4d, 0x04, // jmp +4 (to offset 7, outside the protected range)
+		0x61, 0x00, // sta v0 (handler entry at 5)
+		0x60, 0x00, // lda v0 (shared continuation, normal target 7)
+		0x64, // return
+	}
+	return probeTryMethod("shared_handler_continuation", code, []abc.TryBlock{{
+		StartPC: 0,
+		Length:  3,
+		Catches: []abc.CatchBlock{{HandlerPC: 5, CodeSize: 4}},
+	}})
+}
+
+func TestCatchBodyStopsAtSharedContinuation(t *testing.T) {
+	m := sharedHandlerContinuationMethod()
+	c := buildCFG(&abc.File{}, m.Code.Bytes, m.Code.TryBlocks)
+	h := c.tries[0].catches[0]
+	if got := c.handlerEnd(h); got != 5 {
+		t.Fatalf("handlerEnd = %d, want 5 (span covers the continuation)", got)
+	}
+	if got := c.handlerBodyEnd(h); got != 3 {
+		t.Fatalf("handlerBodyEnd = %d, want 3 (shared continuation excluded)", got)
+	}
+	if !c.sharedWithNormalFlow(3, 2, 5) {
+		t.Fatal("shared continuation block was not detected")
+	}
+	got, _ := decompileProbeTry(t, m)
+	if !strings.Contains(got, "} catch ($exception: any) {\n}") {
+		t.Fatalf("catch body was not trimmed to the handler prologue:\n%s", got)
+	}
+	if strings.Contains(got, "return $exception;") {
+		t.Fatalf("shared continuation was emitted as the catch body:\n%s", got)
+	}
+	catches := strings.Index(got, "} catch ($exception: any) {")
+	ret := strings.Index(got, "return")
+	if ret < 0 || ret < catches {
+		t.Fatalf("normal continuation after the catch was dropped:\n%s", got)
+	}
+}
+
+// TestHandlerBodyEndFixtureSharedReturn pins the real compiler shape observed
+// in the async fixture: the inner handler span covers the block that also
+// performs the function's normal completion.
+func TestHandlerBodyEndFixtureSharedReturn(t *testing.T) {
+	f, m := openAbcMethod(t, "../../testdata/generator_state.abc", "#*#af2")
+	c := buildCFG(f, m.Code.Bytes, m.Code.TryBlocks)
+	var h tryCatch
+	found := false
+	for _, reg := range c.tries {
+		for _, cand := range reg.catches {
+			if cand.start == 8 {
+				h, found = cand, true
+			}
+		}
+	}
+	if !found {
+		t.Fatal("inner af2 handler not found")
+	}
+	if got := c.handlerEnd(h); got != 10 {
+		t.Fatalf("handlerEnd = %d, want 10", got)
+	}
+	if got := c.handlerBodyEnd(h); got != 9 {
+		t.Fatalf("handlerBodyEnd = %d, want 9", got)
+	}
+	if !c.sharedWithNormalFlow(9, h.start, 10) {
+		t.Fatal("completion block was not classified as shared")
+	}
+}

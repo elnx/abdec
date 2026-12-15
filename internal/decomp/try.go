@@ -68,6 +68,21 @@ func (d *dctx) emitTry(start, ti, hi int, lp *loop) int {
 	for i := range catches {
 		catches[i].Body = dropDuplicateFinally(catches[i].Body, finally)
 	}
+	// A finally region commonly wraps the whole catch region as a nested try:
+	// the compiler's finally range starts at the outer try and covers the
+	// inner catch handler. Flattening a lone nested try restores the source's
+	// single "try { } catch (e) { } finally { }" instead of
+	// "try { try { } catch (e) { } } finally { }".
+	//
+	// Only an outer try without real catch clauses may absorb the inner ones:
+	// with an outer catch, hoisting the clauses would let it observe
+	// exceptions thrown by the inner catch body, which the nested form does
+	// not. A finally clause covers both forms identically.
+	if len(finally) > 0 && len(catches) == 0 && len(body) == 1 {
+		if inner, ok := body[0].(*Try); ok && len(inner.Finally) == 0 {
+			body, catches = inner.Body, inner.Catches
+		}
+	}
 	d.env = normal
 	next := reg.blockEnd
 	if next <= start {
@@ -105,7 +120,7 @@ func (d *dctx) buildCatches(reg *tryRegion, base *env, skip map[int]bool) []Catc
 			catches = append(catches, Catch{Type: h.typeName, Param: "$exception"})
 			continue
 		}
-		end := d.handlerEnd(h)
+		end := d.cfg.handlerBodyEnd(h)
 		// Different catch types may share one handler body. Re-emit the body
 		// for each clause so both catch blocks stay visible.
 		if d.emitted[h.start] {
@@ -311,6 +326,42 @@ func (c *cfg) handlerOnly(b, lo, hi int) bool {
 	return true
 }
 
+// handlerBodyEnd returns the exclusive end of the blocks that may be emitted
+// as a catch body. A recorded handler span can also cover the block that
+// normal control flow reaches after the try; the compiler often includes the
+// completion block in the handler range. Emitting those blocks inside the
+// catch consumes them and drops the normal continuation, so the body stops at
+// the first block that normal flow also enters. The normal walk emits the
+// shared block once, after the try.
+func (c *cfg) handlerBodyEnd(h tryCatch) int {
+	end := c.handlerEnd(h)
+	for b := h.start + 1; b < end; b++ {
+		if c.sharedWithNormalFlow(b, h.start, end) {
+			return b
+		}
+	}
+	return end
+}
+
+// sharedWithNormalFlow reports whether block b is entered from outside the
+// span [lo,hi) through normal control flow. Handler blocks are only entered
+// through the exception table, so any reachable predecessor outside the span
+// means the block is shared continuation code rather than handler code.
+func (c *cfg) sharedWithNormalFlow(b, lo, hi int) bool {
+	if b < 0 || b >= len(c.blocks) {
+		return false
+	}
+	for _, p := range c.blocks[b].pred {
+		if p >= lo && p < hi {
+			continue
+		}
+		if p >= 0 && p < len(c.reachable) && c.reachable[p] {
+			return true
+		}
+	}
+	return false
+}
+
 // emitSnapshot captures the mutable emission state that probing a protected
 // body can change. Restoring it lets the rethrow wrapper be dropped while the
 // protected range is re-emitted with the enclosing range's bound so forward
@@ -458,7 +509,7 @@ func (d *dctx) consumeRethrowHandlers(ti int) {
 			continue
 		}
 		d.handled[h.start] = true
-		for b := h.start; b < d.handlerEnd(h) && b < len(d.cfg.blocks); b++ {
+		for b := h.start; b < d.cfg.handlerBodyEnd(h) && b < len(d.cfg.blocks); b++ {
 			d.emitted[b] = true
 		}
 	}
@@ -559,11 +610,11 @@ func (d *dctx) elideUnstructuredRethrow(h tryCatch) bool {
 		base.acc = varExpr("$exception")
 		d.need["$exception"] = true
 		d.env = base
-		d.emitRange(h.start, d.handlerEnd(h), nil)
+		d.emitRange(h.start, d.cfg.handlerBodyEnd(h), nil)
 		d.env = saved
 		return true
 	}
-	for b := h.start; b < d.handlerEnd(h) && b < len(d.cfg.blocks); b++ {
+	for b := h.start; b < d.cfg.handlerBodyEnd(h) && b < len(d.cfg.blocks); b++ {
 		d.emitted[b] = true
 	}
 	return true
@@ -591,13 +642,14 @@ func (d *dctx) emitUnstructuredTry(start int, reg *tryRegion, hi int, lp *loop) 
 }
 
 // allRethrow reports whether every handler of a region merely rethrows the
-// caught exception and therefore needs no protected body to be meaningful.
+// caught exception (or is the compiler's implicit async rejection) and
+// therefore needs no protected body to be meaningful.
 func (d *dctx) allRethrow(reg *tryRegion) bool {
 	if len(reg.catches) == 0 {
 		return false
 	}
 	for _, h := range reg.catches {
-		if !d.rethrowOnly(h) {
+		if !d.rethrowOnly(h) && !d.asyncRejectOnly(h) {
 			return false
 		}
 	}
@@ -633,6 +685,66 @@ func (d *dctx) rethrowOnly(h tryCatch) bool {
 // the throw value must still trace to the caught exception.
 func (d *dctx) deadRethrow(h tryCatch) bool {
 	return pureRethrowHandler(d.cfg, h, true)
+}
+
+// asyncRejectOnly reports whether a handler is the compiler's implicit async
+// completion path: it restores the caught exception and returns the result of
+// asyncfunctionreject. An async function rejects its returned promise for any
+// uncaught exception, so this handler is source-level propagation, not a catch
+// clause the source could contain. A user catch body never receives this
+// opcode, so the classification cannot hide a real catch.
+func (d *dctx) asyncRejectOnly(h tryCatch) bool {
+	return pureAsyncRejectHandler(d.cfg, h)
+}
+
+func pureAsyncRejectHandler(c *cfg, h tryCatch) bool {
+	if c == nil || h.start < 0 || h.end <= h.start || h.end > len(c.blocks) {
+		return false
+	}
+	regEx := map[uint32]bool{}
+	sawReject, sawReturn := false, false
+	staCount, loadCount := 0, 0
+	for b := h.start; b < h.end; b++ {
+		for _, in := range c.blocks[b].insts {
+			if sawReturn {
+				return false
+			}
+			if in.Unknown || in.Insn == nil || in.Insn.Jump {
+				return false
+			}
+			m := baseMnemonic(in.Insn.Mnemonic)
+			switch m {
+			case "poplexenv":
+			case "sta":
+				if len(in.Values) < 1 || staCount > 0 || sawReject {
+					return false
+				}
+				regEx[in.Values[0].Reg] = true
+				staCount++
+			case "lda":
+				if len(in.Values) < 1 || loadCount > 0 || sawReject {
+					return false
+				}
+				if !regEx[in.Values[0].Reg] {
+					return false
+				}
+				loadCount++
+			case "asyncfunctionreject":
+				if sawReject {
+					return false
+				}
+				sawReject = true
+			case "return":
+				if !sawReject {
+					return false
+				}
+				sawReturn = true
+			default:
+				return false
+			}
+		}
+	}
+	return sawReject && sawReturn
 }
 
 func pureRethrowHandler(c *cfg, h tryCatch, allowMoves bool) bool {
@@ -715,7 +827,7 @@ func (d *dctx) emitEmptyTryHandlers(reg *tryRegion) {
 			d.handled[h.start] = true
 			d.emit(&Comment{Text: "catch (" + catchTypeLabel(h) + ") elided: protected range emitted no statements"})
 		}
-		for b := h.start; b < d.handlerEnd(h); b++ {
+		for b := h.start; b < d.cfg.handlerBodyEnd(h) && b < len(d.cfg.blocks); b++ {
 			d.emitted[b] = true
 		}
 	}
@@ -755,6 +867,6 @@ func (d *dctx) emitUnstructuredCatch(h tryCatch) {
 	base := d.env.clone()
 	base.acc = varExpr("$exception")
 	d.env = base
-	d.emitRange(h.start, d.handlerEnd(h), nil)
+	d.emitRange(h.start, d.cfg.handlerBodyEnd(h), nil)
 	d.env = saved
 }
