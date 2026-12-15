@@ -64,7 +64,7 @@ func TestProtocolFixtureApproximations(t *testing.T) {
 		{"#*#call", "args.slice(1)"},
 		{"#*#call", "a3.apply(undefined,"},
 		{"#*#apply", "a3.apply(null, a4);"},
-		{"#*#values", "getIterator(a3)"},
+		{"#*#values", "for (const v of a3)"},
 		{"#*#unmapped", "return args;"},
 		{"#~B=#B", "super(...$t0);"},
 	}

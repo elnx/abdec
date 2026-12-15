@@ -60,17 +60,18 @@ type forOfIterShape struct {
 
 // recoverForOfIterator matches the explicit iterator protocol used for for-of.
 func (d *dctx) recoverForOfIterator(lp *While) (Stmt, bool) {
-	shape, body, ok := forOfParseIterBody(lp.Body)
+	proto := newForOfProtocol(d.stmts, lp.Body)
+	shape, body, ok := forOfParseIterBody(lp.Body, proto)
 	if !ok {
 		return nil, false
 	}
-	remove, ok := d.forOfResolveIterSetup(&shape)
+	remove, ok := d.forOfResolveIterSetup(&shape, proto)
 	if !ok {
 		return nil, false
 	}
 	elem := forOfFreshName(d, body, "v")
 	newBody := make([]Stmt, 0, len(body))
-	for _, s := range forOfCleanBody(body) {
+	for _, s := range forOfCleanBody(body, proto) {
 		newBody = append(newBody, forOfSubstValueStmt(s, shape.resultName, elem))
 	}
 	newBody = forOfPruneDeadStores(d, newBody)
@@ -93,15 +94,16 @@ func (d *dctx) recoverForOfIterator(lp *While) (Stmt, bool) {
 
 // recoverForOfKeys matches for-in loops, which enumerate property names.
 func (d *dctx) recoverForOfKeys(lp *While) (Stmt, bool) {
-	shape, keyName, body, ok := forOfParseKeysBody(lp.Body)
+	proto := newForOfProtocol(d.stmts, lp.Body)
+	shape, keyName, body, ok := forOfParseKeysBody(lp.Body, proto)
 	if !ok {
 		return nil, false
 	}
-	remove, ok := d.forOfResolveKeysSetup(&shape)
+	remove, ok := d.forOfResolveKeysSetup(&shape, proto)
 	if !ok {
 		return nil, false
 	}
-	newBody := forOfPruneDeadStores(d, forOfCleanBody(body))
+	newBody := forOfPruneDeadStores(d, forOfCleanBody(body, proto))
 	if forOfMentionsStmts(newBody, shape.iterName) {
 		return nil, false
 	}
@@ -127,7 +129,7 @@ func (d *dctx) recoverForOfKeys(lp *While) (Stmt, bool) {
 // bindings, the next() result, and the done guard. Iterator-close noise after
 // the guard is dropped; a try that is not pure protocol noise is kept in the
 // body so real user statements survive.
-func forOfParseIterBody(body []Stmt) (forOfIterShape, []Stmt, bool) {
+func forOfParseIterBody(body []Stmt, proto *forOfProtocol) (forOfIterShape, []Stmt, bool) {
 	var sh forOfIterShape
 	i := 0
 	for i < len(body) {
@@ -139,7 +141,7 @@ func forOfParseIterBody(body []Stmt) (forOfIterShape, []Stmt, bool) {
 				continue
 			}
 		case *Try:
-			if forOfNeutralTry(x) {
+			if proto.neutralTry(x) {
 				i++
 				continue
 			}
@@ -213,7 +215,7 @@ func forOfParseIterBody(body []Stmt) (forOfIterShape, []Stmt, bool) {
 			i++
 			continue
 		}
-		if t, ok := body[i].(*Try); ok && forOfProtocolTry(t) {
+		if t, ok := body[i].(*Try); ok && proto.protocolTry(t) {
 			i++
 			continue
 		}
@@ -223,7 +225,7 @@ func forOfParseIterBody(body []Stmt) (forOfIterShape, []Stmt, bool) {
 }
 
 // forOfParseKeysBody splits a for-in loop into its enumeration prefix and body.
-func forOfParseKeysBody(body []Stmt) (forOfIterShape, string, []Stmt, bool) {
+func forOfParseKeysBody(body []Stmt, proto *forOfProtocol) (forOfIterShape, string, []Stmt, bool) {
 	var sh forOfIterShape
 	i := 0
 	for i < len(body) {
@@ -235,7 +237,7 @@ func forOfParseKeysBody(body []Stmt) (forOfIterShape, string, []Stmt, bool) {
 				continue
 			}
 		case *Try:
-			if forOfNeutralTry(x) {
+			if proto.neutralTry(x) {
 				i++
 				continue
 			}
@@ -307,7 +309,7 @@ func forOfParseKeysBody(body []Stmt) (forOfIterShape, string, []Stmt, bool) {
 			i++
 			continue
 		}
-		if t, ok := body[i].(*Try); ok && forOfProtocolTry(t) {
+		if t, ok := body[i].(*Try); ok && proto.protocolTry(t) {
 			i++
 			continue
 		}
@@ -424,13 +426,13 @@ func forOfIsUndefined(e Expr) bool {
 // forOfResolveIterSetup locates the iterator and iter.next bindings in d.stmts
 // and plans their removal. It fails rather than guess when a binding is shaped
 // differently.
-func (d *dctx) forOfResolveIterSetup(sh *forOfIterShape) ([]int, bool) {
+func (d *dctx) forOfResolveIterSetup(sh *forOfIterShape, proto *forOfProtocol) ([]int, bool) {
 	var remove []int
 	if sh.iterable == nil {
 		if sh.iterName == "" {
 			return nil, false
 		}
-		idx, value, ok := d.forOfFindBinding(sh.iterName, func(e Expr) bool {
+		idx, value, ok := d.forOfFindBinding(sh.iterName, proto, func(e Expr) bool {
 			_, ok := forOfIterRawArg(e)
 			return ok
 		})
@@ -446,7 +448,7 @@ func (d *dctx) forOfResolveIterSetup(sh *forOfIterShape) ([]int, bool) {
 	} else if sh.iterName == "" {
 		// The loop rebuilds the iterator with getiterator(xs).next(); a
 		// matching setup binding emitted just before the loop is optional.
-		if idx, name, ok := d.forOfFindIterSetup(sh.iterable); ok {
+		if idx, name, ok := d.forOfFindIterSetup(sh.iterable, proto); ok {
 			sh.iterName = name
 			remove = append(remove, idx)
 		}
@@ -455,7 +457,7 @@ func (d *dctx) forOfResolveIterSetup(sh *forOfIterShape) ([]int, bool) {
 		if sh.iterName == "" {
 			return nil, false
 		}
-		idx, _, ok := d.forOfFindBinding(sh.nextName, func(e Expr) bool {
+		idx, _, ok := d.forOfFindBinding(sh.nextName, proto, func(e Expr) bool {
 			p, ok := e.(*Prop)
 			return ok && p.Name == "next" && isVar(p.Obj, sh.iterName)
 		})
@@ -464,14 +466,14 @@ func (d *dctx) forOfResolveIterSetup(sh *forOfIterShape) ([]int, bool) {
 		}
 		remove = append(remove, idx)
 	}
-	return forOfPlanRemoval(d.stmts, remove), true
+	return forOfPlanRemoval(d.stmts, remove, proto), true
 }
 
 // forOfFindIterSetup finds an optional setup binding matching iterable just
 // before the loop. Only declarations, comments, and a protocol-only wrapper
 // may sit between the loop and the setup, so an unrelated older binding with
 // the same iterable is never removed.
-func (d *dctx) forOfFindIterSetup(iterable Expr) (int, string, bool) {
+func (d *dctx) forOfFindIterSetup(iterable Expr, proto *forOfProtocol) (int, string, bool) {
 	want := strings.TrimSpace(exprString(iterable))
 	for i, s := range slices.Backward(d.stmts) {
 		if name, value, ok := forOfBindStmt(s); ok {
@@ -488,10 +490,10 @@ func (d *dctx) forOfFindIterSetup(iterable Expr) (int, string, bool) {
 		case *Comment:
 			continue
 		case *Try:
-			if forOfNeutralTry(x) {
+			if proto.neutralTry(x) {
 				continue
 			}
-			return forOfFindIterSetupTry(i, x, want)
+			return forOfFindIterSetupTry(i, x, want, proto)
 		}
 		return 0, "", false
 	}
@@ -500,7 +502,7 @@ func (d *dctx) forOfFindIterSetup(iterable Expr) (int, string, bool) {
 
 // forOfFindIterSetupTry checks a try wrapper holding just the matching setup
 // binding and protocol-only handlers.
-func forOfFindIterSetupTry(idx int, t *Try, want string) (int, string, bool) {
+func forOfFindIterSetupTry(idx int, t *Try, want string, proto *forOfProtocol) (int, string, bool) {
 	name := ""
 	nonComment := 0
 	for _, s := range t.Body {
@@ -523,7 +525,7 @@ func forOfFindIterSetupTry(idx int, t *Try, want string) (int, string, bool) {
 	}
 	for _, h := range t.Catches {
 		for _, s := range h.Body {
-			if !forOfProtocolStmt(s) {
+			if !proto.protocolHandlerStmt(s, h.Param) {
 				return 0, "", false
 			}
 		}
@@ -532,14 +534,14 @@ func forOfFindIterSetupTry(idx int, t *Try, want string) (int, string, bool) {
 }
 
 // forOfResolveKeysSetup finds the getpropiterator binding for a for-in loop.
-func (d *dctx) forOfResolveKeysSetup(sh *forOfIterShape) ([]int, bool) {
+func (d *dctx) forOfResolveKeysSetup(sh *forOfIterShape, proto *forOfProtocol) ([]int, bool) {
 	if sh.iterName == "" {
 		return nil, false
 	}
 	if sh.iterable != nil {
 		return nil, true
 	}
-	idx, value, ok := d.forOfFindBinding(sh.iterName, func(e Expr) bool {
+	idx, value, ok := d.forOfFindBinding(sh.iterName, proto, func(e Expr) bool {
 		args, ok := forOfRawArgs(e, "getpropiterator")
 		return ok && len(args) == 1 && forOfArgIsExpr(args[0])
 	})
@@ -548,7 +550,7 @@ func (d *dctx) forOfResolveKeysSetup(sh *forOfIterShape) ([]int, bool) {
 	}
 	args, _ := forOfRawArgs(value, "getpropiterator")
 	sh.iterable = &Raw{Text: strings.TrimSpace(args[0])}
-	return forOfPlanRemoval(d.stmts, []int{idx}), true
+	return forOfPlanRemoval(d.stmts, []int{idx}, proto), true
 }
 
 // forOfFindBinding scans the already emitted statements backwards for the
@@ -556,7 +558,7 @@ func (d *dctx) forOfResolveKeysSetup(sh *forOfIterShape) ([]int, bool) {
 // body is just that binding (plus comments) and its handlers are protocol
 // noise; any other shape fails recognition. Scanning stops at the first
 // statement that binds the same name: using an older binding would be wrong.
-func (d *dctx) forOfFindBinding(name string, match func(Expr) bool) (int, Expr, bool) {
+func (d *dctx) forOfFindBinding(name string, proto *forOfProtocol, match func(Expr) bool) (int, Expr, bool) {
 	for i, v := range slices.Backward(d.stmts) {
 		if n, value, ok := forOfBindStmt(v); ok && n == name {
 			if !match(value) {
@@ -568,7 +570,7 @@ func (d *dctx) forOfFindBinding(name string, match func(Expr) bool) (int, Expr, 
 		if !ok {
 			continue
 		}
-		value, found, safe := forOfTryBinding(t, name)
+		value, found, safe := forOfTryBinding(t, name, proto)
 		if !found {
 			continue
 		}
@@ -583,11 +585,11 @@ func (d *dctx) forOfFindBinding(name string, match func(Expr) bool) (int, Expr, 
 // forOfTryBinding returns the binding of name inside a try body. safe is false
 // when the try contains anything besides that one binding and comments, or
 // when a handler holds non-protocol statements.
-func forOfTryBinding(t *Try, name string) (value Expr, found, safe bool) {
+func forOfTryBinding(t *Try, name string, proto *forOfProtocol) (value Expr, found, safe bool) {
 	handlersOK := true
 	for _, h := range t.Catches {
 		for _, s := range h.Body {
-			if !forOfProtocolStmt(s) {
+			if !proto.protocolHandlerStmt(s, h.Param) {
 				handlersOK = false
 			}
 		}
@@ -624,55 +626,210 @@ func forOfBindStmt(st Stmt) (string, Expr, bool) {
 	return "", nil, false
 }
 
-// forOfProtocolStmt reports whether a statement belongs to the compiler's
-// iterator close/rethrow protocol.
-func forOfProtocolStmt(st Stmt) bool {
-	switch x := st.(type) {
-	case *Comment:
+// forOfProtocol recognizes the compiler's iterator close/rethrow protocol.
+// Names starting with $ are decompiler temporaries; vN names are only treated
+// as temporaries when materialized from an iterator temporary or helper.
+// That keeps a user call such as obj.return() from being mistaken for close
+// noise while recognizing the spilled copies of iterator temporaries.
+type forOfProtocol struct {
+	temps map[string]bool
+}
+
+func newForOfProtocol(lists ...[]Stmt) *forOfProtocol {
+	p := &forOfProtocol{temps: map[string]bool{}}
+	for changed := true; changed; {
+		changed = false
+		for _, list := range lists {
+			for _, s := range list {
+				name, value, ok := forOfBindStmt(s)
+				if !ok || value == nil || p.tempName(name) {
+					continue
+				}
+				if p.protocolSource(value) {
+					p.temps[name] = true
+					changed = true
+				}
+			}
+		}
+	}
+	return p
+}
+
+func (p *forOfProtocol) tempName(name string) bool {
+	if strings.HasPrefix(name, "$") {
 		return true
-	case *Throw:
-		if x.Value == nil {
-			return true
-		}
-		v, ok := x.Value.(*Var)
-		return ok && strings.HasPrefix(v.Name, "$")
-	case *Try:
-		return forOfProtocolTry(x)
-	case *Let:
-		return forOfProtocolValue(x.Value)
-	case *Assign:
-		if _, ok := x.Target.(*Var); !ok {
-			return false
-		}
-		return forOfProtocolValue(x.Value)
-	case *ExprStmt:
-		return forOfProtocolValue(x.Value)
+	}
+	return p != nil && p.temps[name]
+}
+
+func (p *forOfProtocol) protocolSource(e Expr) bool {
+	switch x := e.(type) {
+	case *Var:
+		return p.tempName(x.Name)
+	case *Raw:
+		return forOfIsInventoryRaw(x)
+	case *Prop:
+		return x.Name == "next" && p.protocolSource(x.Obj)
 	}
 	return false
 }
 
-// forOfProtocolValue accepts the close/throw calls emitted by the protocol.
-// Receivers must be compiler temporaries; a user call on a named object inside
-// a surrounding try is not protocol noise and must be kept.
-func forOfProtocolValue(e Expr) bool {
+// protocolStmt reports whether a body statement belongs to the compiler's
+// iterator close/rethrow protocol.
+func (p *forOfProtocol) protocolStmt(st Stmt, param string) bool {
+	switch x := st.(type) {
+	case *Comment:
+		return true
+	case *Throw:
+		return p.protocolThrow(x.Value, param)
+	case *Try:
+		return p.protocolTry(x)
+	case *Let:
+		return p.protocolValue(x.Value)
+	case *Assign:
+		if _, ok := x.Target.(*Var); !ok {
+			return false
+		}
+		return p.protocolValue(x.Value)
+	case *ExprStmt:
+		return p.protocolValue(x.Value)
+	case *If:
+		return p.protocolRethrowIf(x, param)
+	}
+	return false
+}
+
+// protocolHandlerStmt additionally accepts the rethrow spellings seen in
+// compiler close handlers, such as throw vN or a constant propagated into an
+// exception slot. It is only used inside catch clauses, never to drop a
+// standalone statement from user loop body.
+func (p *forOfProtocol) protocolHandlerStmt(st Stmt, param string) bool {
+	if p.protocolStmt(st, param) {
+		return true
+	}
+	if x, ok := st.(*Throw); ok {
+		if x.Value == nil {
+			return true
+		}
+		switch v := x.Value.(type) {
+		case *Var:
+			return v.Name == param || forLooksLikeTemp(v.Name)
+		case *Const:
+			return true
+		default:
+			return p.protocolValue(x.Value)
+		}
+	}
+	return false
+}
+
+func (p *forOfProtocol) protocolThrow(e Expr, param string) bool {
+	if e == nil {
+		return true
+	}
+	if v, ok := e.(*Var); ok {
+		return p.tempName(v.Name) || (param != "" && v.Name == param)
+	}
+	return p.protocolValue(e)
+}
+
+// protocolValue accepts the close/throw calls emitted by the protocol.
+// Receivers must be compiler temporaries or raw iterator helpers; a user call
+// on a named object inside a surrounding try is not protocol noise.
+func (p *forOfProtocol) protocolValue(e Expr) bool {
 	switch x := e.(type) {
 	case *Call:
-		p, ok := x.Callee.(*Prop)
+		prop, ok := x.Callee.(*Prop)
 		if !ok {
 			return false
 		}
-		obj, ok := p.Obj.(*Var)
-		if !ok || !strings.HasPrefix(obj.Name, "$") {
+		switch prop.Name {
+		case "return", "throw", "next", "call":
+		default:
 			return false
 		}
-		switch p.Name {
-		case "return", "throw", "next", "call":
-			return true
+		switch obj := prop.Obj.(type) {
+		case *Var:
+			return p.tempName(obj.Name)
+		case *Raw:
+			return forOfIsInventoryRaw(obj)
+		}
+	case *Prop:
+		switch x.Name {
+		case "next", "done", "return", "throw":
+		default:
+			return false
+		}
+		switch obj := x.Obj.(type) {
+		case *Var:
+			return p.tempName(obj.Name)
+		case *Raw:
+			return forOfIsInventoryRaw(obj)
 		}
 	case *Raw:
-		return forOfIsInventoryRaw(x)
+		return forOfRawIteratorValue(x.Text)
 	}
 	return false
+}
+
+func forOfRawIteratorValue(text string) bool {
+	text = strings.TrimSpace(text)
+	if forOfIsInventoryRaw(&Raw{Text: text}) {
+		return true
+	}
+	for _, suffix := range []string{".next()", ".next", ".return()", ".return", ".throw()", ".throw"} {
+		if before, ok := strings.CutSuffix(text, suffix); ok {
+			base := strings.TrimSpace(before)
+			if forOfIsInventoryRaw(&Raw{Text: base}) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (p *forOfProtocol) protocolRethrowIf(x *If, param string) bool {
+	if param == "" {
+		param = "$exception"
+	}
+	b, ok := x.Cond.(*Bin)
+	if !ok || (b.Op != "!=" && b.Op != "==") {
+		return false
+	}
+	isParamUndefined := func(a, b Expr) bool {
+		v, ok := a.(*Var)
+		if !ok || v.Name != param {
+			return false
+		}
+		c, ok := b.(*Const)
+		return ok && c.Text == "undefined"
+	}
+	if !(isParamUndefined(b.L, b.R) || isParamUndefined(b.R, b.L)) {
+		return false
+	}
+	for _, branch := range [][]Stmt{x.Then, x.Else} {
+		for _, s := range branch {
+			if _, ok := s.(*Comment); ok {
+				continue
+			}
+			th, ok := s.(*Throw)
+			if !ok || !p.rethrowValue(th.Value, param) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (p *forOfProtocol) rethrowValue(e Expr, param string) bool {
+	if e == nil {
+		return true
+	}
+	v, ok := e.(*Var)
+	if !ok {
+		return p.protocolValue(e)
+	}
+	return v.Name == param || p.tempName(v.Name) || forLooksLikeTemp(v.Name)
 }
 
 func forOfIsInventoryRaw(e Expr) bool {
@@ -719,16 +876,19 @@ func forOfSameIterable(a, b Expr) bool {
 	return strings.TrimSpace(exprString(a)) == strings.TrimSpace(exprString(b))
 }
 
-// forOfProtocolTry reports whether a try consists only of protocol statements.
-func forOfProtocolTry(t *Try) bool {
+// protocolTry reports whether a try consists only of protocol statements.
+func (p *forOfProtocol) protocolTry(t *Try) bool {
 	for _, s := range t.Body {
-		if !forOfProtocolStmt(s) {
+		if !p.protocolStmt(s, "") {
 			return false
 		}
 	}
 	for _, h := range t.Catches {
+		if h.Type != "" && h.Type != "any" {
+			return false
+		}
 		for _, s := range h.Body {
-			if !forOfProtocolStmt(s) {
+			if !p.protocolHandlerStmt(s, h.Param) {
 				return false
 			}
 		}
@@ -736,9 +896,104 @@ func forOfProtocolTry(t *Try) bool {
 	return true
 }
 
+// closeHandler reports whether every statement in a catch clause belongs to
+// the iterator-close/rethrow protocol and whether the clause performs a close
+// call. closeHandler alone is not enough to drop a user try; unwrapTry also
+// requires close evidence and rejects user catch bindings.
+func (p *forOfProtocol) closeHandler(h Catch) (hasClose, ok bool) {
+	if h.Type != "" && h.Type != "any" {
+		return false, false
+	}
+	if h.Param != "" && h.Param != "$exception" {
+		return false, false
+	}
+	for _, s := range h.Body {
+		if !p.protocolHandlerStmt(s, h.Param) {
+			return false, false
+		}
+		if p.closeStmt(s) {
+			hasClose = true
+		}
+	}
+	return hasClose, true
+}
+
+// unwrapTry unwraps a protected user-body try whose catch handlers are pure
+// compiler iterator-close/rethrow protocol. The exception variable may not be
+// used by protected or handler user code, and at least one handler must call
+// .return() on an iterator temporary.
+func (p *forOfProtocol) unwrapTry(t *Try) ([]Stmt, bool) {
+	if len(t.Catches) == 0 {
+		return nil, false
+	}
+	hasClose := false
+	for _, h := range t.Catches {
+		hc, ok := p.closeHandler(h)
+		if !ok {
+			return nil, false
+		}
+		hasClose = hasClose || hc
+		if h.Param != "" && forOfMentionsStmts(t.Body, h.Param) {
+			return nil, false
+		}
+	}
+	if !hasClose {
+		return nil, false
+	}
+	return t.Body, true
+}
+
+func (p *forOfProtocol) closeStmt(st Stmt) bool {
+	switch x := st.(type) {
+	case *Let:
+		return p.closeExpr(x.Value)
+	case *Assign:
+		return p.closeExpr(x.Value)
+	case *ExprStmt:
+		return p.closeExpr(x.Value)
+	case *Try:
+		if slices.ContainsFunc(x.Body, p.closeStmt) {
+			return true
+		}
+		for _, h := range x.Catches {
+			if slices.ContainsFunc(h.Body, p.closeStmt) {
+				return true
+			}
+		}
+	case *If:
+		return slices.ContainsFunc(x.Then, p.closeStmt) || slices.ContainsFunc(x.Else, p.closeStmt)
+	}
+	return false
+}
+
+func (p *forOfProtocol) closeExpr(e Expr) bool {
+	found := false
+	forOfWalkExpr(e, func(x Expr) {
+		call, ok := x.(*Call)
+		if !ok {
+			return
+		}
+		prop, ok := call.Callee.(*Prop)
+		if !ok || prop.Name != "return" {
+			return
+		}
+		switch obj := prop.Obj.(type) {
+		case *Var:
+			if p.tempName(obj.Name) {
+				found = true
+			}
+		case *Raw:
+			if forOfIsInventoryRaw(obj) {
+				found = true
+			}
+		}
+	})
+	return found
+}
+
 // forOfCleanBody removes protocol-only statements that carry no source-level
 // behavior. User statements are always preserved.
-func forOfCleanBody(stmts []Stmt) []Stmt {
+func forOfCleanBody(stmts []Stmt, proto *forOfProtocol) []Stmt {
 	out := make([]Stmt, 0, len(stmts))
 	for _, s := range stmts {
 		switch x := s.(type) {
@@ -747,7 +1002,11 @@ func forOfCleanBody(stmts []Stmt) []Stmt {
 				continue
 			}
 		case *Try:
-			if forOfProtocolTry(x) {
+			if proto.protocolTry(x) {
+				continue
+			}
+			if body, ok := proto.unwrapTry(x); ok {
+				out = append(out, forOfCleanBody(body, proto)...)
 				continue
 			}
 		case *Let:
@@ -755,11 +1014,11 @@ func forOfCleanBody(stmts []Stmt) []Stmt {
 				out = append(out, s)
 				continue
 			}
-			if forOfProtocolStmt(x) {
+			if proto.protocolStmt(x, "") {
 				continue
 			}
 		case *Assign, *ExprStmt, *Throw:
-			if forOfProtocolStmt(s) {
+			if proto.protocolStmt(s, "") {
 				continue
 			}
 		}
@@ -851,9 +1110,9 @@ func forOfRawProtocolText(text string) bool {
 	return false
 }
 
-// forOfNeutralTry reports whether a try has only comments in its body and
+// neutralTry reports whether a try has only comments in its body and
 // protocol-only handlers, so dropping it cannot remove user code.
-func forOfNeutralTry(t *Try) bool {
+func (p *forOfProtocol) neutralTry(t *Try) bool {
 	for _, s := range t.Body {
 		if _, ok := s.(*Comment); !ok {
 			return false
@@ -861,7 +1120,7 @@ func forOfNeutralTry(t *Try) bool {
 	}
 	for _, h := range t.Catches {
 		for _, s := range h.Body {
-			if !forOfProtocolStmt(s) {
+			if !p.protocolHandlerStmt(s, h.Param) {
 				return false
 			}
 		}
@@ -944,7 +1203,7 @@ func forOfSplitArgs(s string) []string {
 // forOfPlanRemoval expands the setup indices with the diagnostic comment and
 // neutral try that precede a setup binding, then returns the sorted indices to
 // drop. Nothing is changed until recognition has fully succeeded.
-func forOfPlanRemoval(stmts []Stmt, idxs []int) []int {
+func forOfPlanRemoval(stmts []Stmt, idxs []int, proto *forOfProtocol) []int {
 	set := map[int]bool{}
 	for _, idx := range idxs {
 		if idx < 0 || idx >= len(stmts) {
@@ -961,7 +1220,7 @@ func forOfPlanRemoval(stmts []Stmt, idxs []int) []int {
 			j--
 		}
 		if j >= 0 {
-			if t, ok := stmts[j].(*Try); ok && forOfNeutralTry(t) {
+			if t, ok := stmts[j].(*Try); ok && proto.neutralTry(t) {
 				set[j] = true
 			}
 		}
