@@ -1,6 +1,7 @@
 package decomp
 
 import (
+	"maps"
 	"strings"
 	"testing"
 
@@ -77,9 +78,7 @@ func newTryLoopTestDctx(t *testing.T, c *cfg, regs map[uint32]Expr) *dctx {
 	d.moduleName = map[uint8]string{}
 	d.localNames = map[uint8]string{}
 	d.exportNames = map[uint8]string{}
-	for r, e := range regs {
-		d.env.reg[r] = e
-	}
+	maps.Copy(d.env.reg, regs)
 	return d
 }
 

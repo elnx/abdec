@@ -28,7 +28,7 @@ func (d *dctx) seedOwnLexFrame(frameIdx, off int) {
 		return
 	}
 	frame := d.env.lex[frameIdx]
-	for slot := 0; slot < len(frame); slot++ {
+	for slot := range frame {
 		if frame[slot] != nil {
 			continue
 		}

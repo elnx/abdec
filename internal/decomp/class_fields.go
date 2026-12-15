@@ -2,6 +2,7 @@ package decomp
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/elnx/abdec/internal/abc"
@@ -786,11 +787,8 @@ func constructorHoistInits(f *abc.File, m *abc.Method, cache *methodCache) (bool
 			if cand == nil {
 				continue
 			}
-			for _, cm := range cand.Methods {
-				if cm == m {
-					c = cand
-					break
-				}
+			if slices.Contains(cand.Methods, m) {
+				c = cand
 			}
 			if c != nil {
 				break

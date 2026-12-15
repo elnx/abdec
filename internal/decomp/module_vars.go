@@ -2,6 +2,7 @@ package decomp
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -730,9 +731,7 @@ func cloneModuleSimState(st *moduleSimState) *moduleSimState {
 		acc:        st.acc,
 		stackKnown: st.stackKnown,
 	}
-	for r, v := range st.regs {
-		out.regs[r] = v
-	}
+	maps.Copy(out.regs, st.regs)
 	if st.stackKnown && len(st.stack) > 0 {
 		out.stack = append([]int(nil), st.stack...)
 	}
