@@ -278,17 +278,12 @@ func buildGroup(f *abc.File, g *sourceGroup, abcName string, sem chan struct{}, 
 		b.WriteString("// Their implementations live in the linked .so files and are not part of the ABC.\n")
 	}
 	b.WriteByte('\n')
-	renderedImports := 0
-	for _, imp := range imports {
-		line := moduleImportLine(imp)
-		if line == "" {
-			continue
-		}
+	importLines := renderModuleImportLines(g.path, imports)
+	for _, line := range importLines {
 		b.WriteString(line)
 		b.WriteByte('\n')
-		renderedImports++
 	}
-	if renderedImports > 0 {
+	if len(importLines) > 0 {
 		b.WriteByte('\n')
 	}
 	for _, imp := range nativeImports {
@@ -311,16 +306,11 @@ func buildGroup(f *abc.File, g *sourceGroup, abcName string, sem chan struct{}, 
 	if len(nativeImports) > 0 {
 		b.WriteByte('\n')
 	}
+	b.WriteString(renderModuleVars(f, g.classes, cache))
 	b.WriteString(body.String())
-	if len(exports) > 0 {
-		for _, ex := range exports {
-			line := moduleExportLine(ex)
-			if line == "" {
-				continue
-			}
-			b.WriteString(line)
-			b.WriteByte('\n')
-		}
+	for _, line := range renderModuleExportLines(g.path, exports) {
+		b.WriteString(line)
+		b.WriteByte('\n')
 	}
 	st.unsupportedComments, st.unknownOpcodeComments = countGeneratedDiagnostics(body.String())
 	st.file = SourceFile{Path: g.path, Content: []byte(strings.TrimRight(b.String(), "\n") + "\n")}
