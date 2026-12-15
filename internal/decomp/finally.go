@@ -10,37 +10,82 @@ import "strings"
 // extracts the user cleanup statements from it.
 
 // finalizerSpan reports whether h is a compiler-generated finally dispatcher
-// and returns the exclusive block end of the code belonging to it. The span
-// starts at the recorded handler and grows through the fallthrough blocks that
-// continue the dispatcher. Those blocks may be shared with the normal
-// completion path, which is why handlerEnd alone is not enough.
-func (d *dctx) finalizerSpan(h tryCatch) (int, bool) {
-	if catchTypeLabel(h) != "any" || h.start < 0 || h.start >= len(d.cfg.blocks) {
+// and returns the exclusive block end of the code belonging to it. It is pure
+// CFG metadata: it reads blocks and instructions only, never emission state,
+// so the classifier can run before the region tree exists. The span starts at
+// the recorded handler and grows through the fallthrough blocks that continue
+// the dispatcher. Those blocks may be shared with the normal completion path,
+// which is why h.end alone is not enough.
+func (c *cfg) finalizerSpan(h tryCatch) (int, bool) {
+	if c == nil || catchTypeLabel(h) != "any" || h.start < 0 || h.start >= len(c.blocks) {
 		return 0, false
 	}
-	end := d.handlerEnd(h)
-	if end < h.end {
-		end = h.end
-	}
+	end := max(c.handlerEnd(h), h.end)
 	if end <= h.start {
 		end = h.start + 1
 	}
-	for end < len(d.cfg.blocks) {
+	for end < len(c.blocks) {
 		b := end
-		if !d.cfg.reachable[b] || d.emitted[b] {
+		if !c.reachable[b] {
 			break
 		}
-		if _, ok := d.cfg.handlerAt[b]; ok {
+		if _, ok := c.handlerAt[b]; ok {
 			break
 		}
-		if d.tryStartsAt(b) {
+		if c.tryStartsAt(b) {
 			break
 		}
-		if !d.reachedFromSpan(h.start, end, b) {
+		if !c.reachedFromSpan(h.start, end, b) {
 			break
 		}
 		end++
-		if terminalDispatchedBlock(d.cfg.blocks[b]) {
+		if terminalDispatchedBlock(c.blocks[b]) {
+			break
+		}
+	}
+	// A trailing returnundefined is part of the dispatcher, not of the
+	// continuation that follows it.
+	for end < len(c.blocks) && returnUndefinedBlock(c.blocks[end]) {
+		end++
+	}
+	if end > len(c.blocks) {
+		end = len(c.blocks)
+	}
+	if !c.hasFinallySentinel(h.start, end) {
+		return 0, false
+	}
+	return end, true
+}
+
+// finalizerSpan normalizes the preclassified dispatcher span of h against the
+// current emission state. The block-level classification is computed once from
+// the CFG; here the stored span is only clamped where an earlier emission
+// already consumed dispatcher blocks, and the sentinels are re-checked when
+// clamping shortened the span. Handlers without classification (hand-built
+// metadata) are probed once so they keep the previous behavior.
+func (d *dctx) finalizerSpan(h tryCatch) (int, bool) {
+	end, ok := h.finalizerEnd, h.finalizer
+	if !ok {
+		if d.cfg.finalizersKnown {
+			return 0, false
+		}
+		end, ok = d.cfg.finalizerSpan(h)
+		if !ok {
+			return 0, false
+		}
+	}
+	base := max(d.cfg.handlerEnd(h), h.end)
+	if base <= h.start {
+		base = h.start + 1
+	}
+	clamped := false
+	if end < base {
+		end = base
+	}
+	for b := base; b < end && b < len(d.cfg.blocks); b++ {
+		if d.emitted[b] {
+			end = b
+			clamped = true
 			break
 		}
 	}
@@ -52,16 +97,19 @@ func (d *dctx) finalizerSpan(h tryCatch) (int, bool) {
 	if end > len(d.cfg.blocks) {
 		end = len(d.cfg.blocks)
 	}
-	if !d.hasFinallySentinel(h.start, end) {
+	if end <= h.start {
+		return 0, false
+	}
+	if (clamped || !h.finalizer) && !d.cfg.hasFinallySentinel(h.start, end) {
 		return 0, false
 	}
 	return end, true
 }
 
 // tryStartsAt reports whether a protected range begins at block b.
-func (d *dctx) tryStartsAt(b int) bool {
-	for ti := range d.cfg.tries {
-		if d.cfg.tries[ti].blockStart == b {
+func (c *cfg) tryStartsAt(b int) bool {
+	for ti := range c.tries {
+		if c.tries[ti].blockStart == b {
 			return true
 		}
 	}
@@ -69,8 +117,8 @@ func (d *dctx) tryStartsAt(b int) bool {
 }
 
 // reachedFromSpan reports whether block b is entered from [lo,hi).
-func (d *dctx) reachedFromSpan(lo, hi, b int) bool {
-	for _, p := range d.cfg.blocks[b].pred {
+func (c *cfg) reachedFromSpan(lo, hi, b int) bool {
+	for _, p := range c.blocks[b].pred {
 		if p >= lo && p < hi {
 			return true
 		}
@@ -109,13 +157,13 @@ func returnUndefinedBlock(b *block) bool {
 // dispatcher markers: the hole sentinel, the exception comparison and a
 // throw-or-return outcome. Real catch-all handlers do not clear the hole
 // register before examining the pending exception.
-func (d *dctx) hasFinallySentinel(lo, hi int) bool {
-	if lo < 0 || hi > len(d.cfg.blocks) || hi <= lo {
+func (c *cfg) hasFinallySentinel(lo, hi int) bool {
+	if lo < 0 || hi > len(c.blocks) || hi <= lo {
 		return false
 	}
 	sawHole, sawNoteq, sawOutcome := false, false, false
 	for b := lo; b < hi; b++ {
-		for _, in := range d.cfg.blocks[b].insts {
+		for _, in := range c.blocks[b].insts {
 			if in.Insn == nil {
 				continue
 			}
@@ -145,6 +193,11 @@ func (d *dctx) extractFinally(reg *tryRegion, base *env) ([]Stmt, map[int]bool) 
 	}
 	var finalizers []pendingFinalizer
 	for _, h := range reg.catches {
+		if !h.finalizer && d.cfg.finalizersKnown {
+			// The CFG classifier already rejected this handler, so it does
+			// not need another instruction scan.
+			continue
+		}
 		end, ok := d.finalizerSpan(h)
 		if !ok {
 			continue

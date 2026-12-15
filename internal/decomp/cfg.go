@@ -71,6 +71,14 @@ type tryCatch struct {
 	typeName string
 	start    int // handler entry block
 	end      int // first block after the handler code
+
+	// finalizer marks a compiler-generated finally dispatcher. The classifier
+	// derives it from the CFG alone, so the region builder can treat the
+	// handler as a finally clause before anything is emitted. finalizerEnd is
+	// the exclusive end of the dispatcher span, which also covers the
+	// continuation blocks that the handler falls through to.
+	finalizer    bool
+	finalizerEnd int
 }
 
 // edgeKind distinguishes the additive exception edges from normal control
@@ -117,6 +125,10 @@ type cfg struct {
 	handlers   []tryCatch  // all handlers in source order
 	handlerAt  map[int]int // handler-start block -> handlers index
 	terminated int
+
+	// finalizersKnown reports that every handler carries its finalizer flag,
+	// so emission does not need to probe non-finalizer handlers again.
+	finalizersKnown bool
 
 	// exceptions is the additive exception-edge model. excSucc indexes it by
 	// source block, excByTry by owning try table, and excRoots lists the
@@ -242,6 +254,9 @@ func buildCFG(f *abc.File, code []byte, table []abc.TryBlock) *cfg {
 	for _, root := range c.exceptionRoots() {
 		dfs(root)
 	}
+	// Finalizer classification needs the complete reachability relation, so it
+	// runs after the handler roots join the discovery walk.
+	c.classifyFinalizers()
 	c.computeDominators()
 	c.computePostDominators()
 	c.computeLoops()
@@ -318,6 +333,28 @@ func (c *cfg) buildTryRegions(f *abc.File, table []abc.TryBlock, spans []handler
 		if hstart >= 0 {
 			c.handlerAt[hstart] = len(c.handlers)
 			c.handlers = append(c.handlers, h)
+		}
+	}
+}
+
+// classifyFinalizers marks the compiler's finally dispatchers from the CFG
+// alone. Every handler appears in both the owning try region and the global
+// handler list, so the flag is copied to both views before emission. The
+// classifiers only read block structure and instructions, which is what lets
+// the region builder treat a finalizer as a finally clause up front.
+func (c *cfg) classifyFinalizers() {
+	if c == nil {
+		return
+	}
+	c.finalizersKnown = true
+	for ti := range c.tries {
+		for hi := range c.tries[ti].catches {
+			h := &c.tries[ti].catches[hi]
+			end, ok := c.finalizerSpan(*h)
+			h.finalizer, h.finalizerEnd = ok, end
+			if idx, found := c.handlerAt[h.start]; found && sameCatch(c.handlers[idx], *h) {
+				c.handlers[idx].finalizer, c.handlers[idx].finalizerEnd = ok, end
+			}
 		}
 	}
 }

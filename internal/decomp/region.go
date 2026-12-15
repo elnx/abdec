@@ -361,13 +361,15 @@ func (b *regionBuilder) parseEarlyExit(i, f, t, hi int) *region {
 }
 
 // parseTry builds a try node from the exception table. The protected body is
-// the child covering [blockStart,blockEnd); every handler becomes a catch
-// child. Handlers must lie after the protected range, inside the current
-// range, and must not overlap one another; otherwise the shape is opaque.
+// the child covering [blockStart,blockEnd); every non-finalizer handler becomes
+// a catch child and a compiler finalizer handler becomes the finally child.
+// Handlers must lie after the protected range, inside the current range, and
+// must not overlap one another; otherwise the shape is opaque.
 //
-// The CFG carries no finalizer marker: try.go recovers the "finally" shape at
-// emission time from a catch-all handler that rethrows. Until that metadata is
-// available here, handlers stay in catches and finally is left empty.
+// A finalizer owns [start,finalizerEnd), which reaches through the dispatcher
+// continuation blocks, so the overlap and ownership checks use that span. The
+// handler is left out of catches entirely: a finalizer handler is never both a
+// catch and a finally, so no block is claimed twice.
 func (b *regionBuilder) parseTry(i, ti, hi int) *region {
 	if ti < 0 || ti >= len(b.c.tries) {
 		return nil
@@ -379,27 +381,51 @@ func (b *regionBuilder) parseTry(i, ti, hi int) *region {
 	handlers := make([]tryCatch, len(tr.catches))
 	copy(handlers, tr.catches)
 	sortTryCatches(handlers)
+	finalizer := -1
+	prevEnd := 0
 	for k, h := range handlers {
-		if h.start < tr.blockEnd || h.start >= hi || h.end <= h.start || h.end > hi {
+		end := h.end
+		if h.finalizer && h.finalizerEnd > end {
+			end = h.finalizerEnd
+		}
+		if h.start < tr.blockEnd || h.start >= hi || h.end <= h.start || end <= h.start || end > hi {
 			return nil
 		}
-		if k > 0 && handlers[k-1].end > h.start {
+		if k > 0 && prevEnd > h.start {
 			return nil
 		}
-		for blk := h.start; blk < h.end; blk++ {
+		for blk := h.start; blk < end; blk++ {
 			if blk >= 0 && blk < len(b.claimed) && b.claimed[blk] {
 				return nil
 			}
 		}
+		if h.finalizer {
+			// A source-level try has one finally clause; a second finalizer
+			// handler cannot be represented and makes the shape opaque.
+			if finalizer >= 0 {
+				return nil
+			}
+			finalizer = k
+		}
+		prevEnd = end
 	}
 	b.activeTry[i] = true
 	body := b.parse(tr.blockStart, tr.blockEnd)
 	delete(b.activeTry, i)
 	catches := make([]*region, 0, len(handlers))
 	for _, h := range handlers {
+		if h.finalizer {
+			continue
+		}
 		catches = append(catches, b.parse(h.start, h.end))
 	}
-	return &region{kind: regionTry, lo: tr.blockStart, hi: tr.blockEnd, try: tr, tryIndex: ti, body: body, catches: catches}
+	var finally *region
+	if finalizer >= 0 {
+		h := handlers[finalizer]
+		end := max(h.finalizerEnd, h.end)
+		finally = b.parse(h.start, end)
+	}
+	return &region{kind: regionTry, lo: tr.blockStart, hi: tr.blockEnd, try: tr, tryIndex: ti, body: body, catches: catches, finally: finally}
 }
 
 // sortTryCatches orders handlers by source position. Stacked catch clauses
@@ -556,10 +582,8 @@ func (r *region) covers(i int) bool {
 	case regionBlock:
 		return r.lo == i
 	case regionOpaque:
-		for _, b := range r.blocks {
-			if b == i {
-				return true
-			}
+		if slices.Contains(r.blocks, i) {
+			return true
 		}
 	}
 	return false

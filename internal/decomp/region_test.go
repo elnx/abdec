@@ -47,7 +47,7 @@ func regionMethodTree(t *testing.T, fixture, method string) (*cfg, *region) {
 // owned by exactly one leaf or opaque block list, and unreachable blocks are
 // not owned at all.
 func TestRegionTreeFixtureCoverage(t *testing.T) {
-	fixtures := []string{"control_flow.abc", "try_nested.abc", "flow_fallback.abc"}
+	fixtures := []string{"control_flow.abc", "try_nested.abc", "flow_fallback.abc", "finally_probe.abc"}
 	for _, fixture := range fixtures {
 		f := openAbcFixture(t, fixture)
 		for _, cl := range f.Classes {
@@ -116,8 +116,8 @@ func TestRegionTreeStructuredShapes(t *testing.T) {
 				if tr.body == nil {
 					t.Fatal("try region without protected body")
 				}
-				if len(tr.catches) == 0 {
-					t.Fatal("try region without catch regions")
+				if len(tr.catches) == 0 && tr.finally == nil {
+					t.Fatal("try region without catch or finally regions")
 				}
 			}
 			counts := regionOwnedBlocks(root)
@@ -364,4 +364,42 @@ func regionDebugString(r *region) string {
 		return s + "]"
 	}
 	return "region"
+}
+
+// TestRegionTryFinallyMetadata checks that a compiler finalizer handler is
+// represented as the finally child of its try region instead of a catch, and
+// that the dispatcher blocks stay owned exactly once by that child.
+func TestRegionTryFinallyMetadata(t *testing.T) {
+	fixture, method := "finally_probe.abc", "#*#cleanupProbe"
+	_, root := regionMethodTree(t, fixture, method)
+	var tryReg *region
+	var finalizer *tryCatch
+	for _, tr := range regionTryNodes(root) {
+		for i := range tr.try.catches {
+			if tr.try.catches[i].finalizer {
+				tryReg, finalizer = tr, &tr.try.catches[i]
+			}
+		}
+	}
+	if tryReg == nil || finalizer == nil {
+		t.Fatalf("%s has no classified finalizer handler: %s", method, regionDebugString(root))
+	}
+	if tryReg.finally == nil {
+		t.Fatalf("%s try region has no finally child: %s", method, regionDebugString(root))
+	}
+	if tryReg.finally.lo != finalizer.start || tryReg.finally.hi != finalizer.finalizerEnd {
+		t.Fatalf("finally region = [%d,%d), want [%d,%d)",
+			tryReg.finally.lo, tryReg.finally.hi, finalizer.start, finalizer.finalizerEnd)
+	}
+	for _, cr := range tryReg.catches {
+		if cr.lo == finalizer.start {
+			t.Fatalf("finalizer handler is still a catch child: %s", regionDebugString(root))
+		}
+	}
+	counts := regionOwnedBlocks(tryReg.finally)
+	for b := finalizer.start; b < finalizer.finalizerEnd; b++ {
+		if counts[b] != 1 {
+			t.Fatalf("finalizer block %d owned %d times by the finally subtree", b, counts[b])
+		}
+	}
 }

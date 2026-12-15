@@ -246,8 +246,13 @@ func (d *dctx) handlerSharedWithNormal(h tryCatch, reg *tryRegion) bool {
 // falls through (or branches) into blocks after the recorded range. Blocks
 // that another reachable path can enter are shared code, not handler code, so
 // they are left for the normal control flow.
-func (d *dctx) handlerEnd(h tryCatch) int {
-	n := len(d.cfg.blocks)
+func (d *dctx) handlerEnd(h tryCatch) int { return d.cfg.handlerEnd(h) }
+
+// handlerEnd is the pure CFG form of the handler-span extension. Finalizer
+// classification runs before emission, so it needs the same answer without a
+// decompilation context.
+func (c *cfg) handlerEnd(h tryCatch) int {
+	n := len(c.blocks)
 	if h.start < 0 || h.end <= h.start || h.end > n {
 		return h.end
 	}
@@ -255,8 +260,8 @@ func (d *dctx) handlerEnd(h tryCatch) int {
 	for end < n {
 		next := end
 		for b := start; b < end; b++ {
-			for _, s := range d.cfg.blocks[b].succ {
-				if s >= end && s < n && s+1 > next && d.handlerOnly(s, start, s+1) {
+			for _, s := range c.blocks[b].succ {
+				if s >= end && s < n && s+1 > next && c.handlerOnly(s, start, s+1) {
 					next = s + 1
 				}
 			}
@@ -266,7 +271,7 @@ func (d *dctx) handlerEnd(h tryCatch) int {
 		}
 		ok := true
 		for b := end; b < next; b++ {
-			if !d.handlerOnly(b, start, next) {
+			if !c.handlerOnly(b, start, next) {
 				ok = false
 				break
 			}
@@ -283,23 +288,23 @@ func (d *dctx) handlerEnd(h tryCatch) int {
 // spanning [lo,hi). Another handler entry or a pending try start never
 // qualifies, and a reachable predecessor from outside the span means the block
 // is shared with normal control flow.
-func (d *dctx) handlerOnly(b, lo, hi int) bool {
-	if b < 0 || b >= len(d.cfg.blocks) {
+func (c *cfg) handlerOnly(b, lo, hi int) bool {
+	if b < 0 || b >= len(c.blocks) {
 		return false
 	}
-	if _, ok := d.cfg.handlerAt[b]; ok {
+	if _, ok := c.handlerAt[b]; ok {
 		return false
 	}
-	for ti := range d.cfg.tries {
-		if d.cfg.tries[ti].blockStart == b {
+	for ti := range c.tries {
+		if c.tries[ti].blockStart == b {
 			return false
 		}
 	}
-	for _, p := range d.cfg.blocks[b].pred {
+	for _, p := range c.blocks[b].pred {
 		if p >= lo && p < hi {
 			continue
 		}
-		if p >= 0 && p < len(d.cfg.reachable) && d.cfg.reachable[p] {
+		if p >= 0 && p < len(c.reachable) && c.reachable[p] {
 			return false
 		}
 	}
