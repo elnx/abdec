@@ -126,6 +126,7 @@ func Method(f *abc.File, m *abc.Method) (res *Result, err error) {
 	runPostPasses(d)
 	res = &Result{Stmts: d.stmts, Notes: d.notes}
 	res.Decls, res.DeclTypes = d.resultDecls()
+	d.annotateTypes(res)
 	return res, nil
 }
 

@@ -297,7 +297,7 @@ func TestDebugNamesInFixtureOutput(t *testing.T) {
 	}
 	got := StmtsToString(res.Stmts)
 	// v4 is the accumulator named s and v13 the element named v.
-	if !strings.Contains(got, "let s = 0;") {
+	if !strings.Contains(got, "let s: number = 0;") {
 		t.Fatalf("debug local name missing from output:\n%s", got)
 	}
 	if strings.Contains(got, "v4") {
@@ -317,7 +317,7 @@ func TestDebugNamesInFixtureOutput(t *testing.T) {
 		t.Fatalf("files = %d, want 1", len(files))
 	}
 	src := string(files[0].Content)
-	for _, want := range []string{"let s = 0;", "for (i = 0; i < a4; i = Number(i) + 1) {", "return s;"} {
+	for _, want := range []string{"let s: number = 0;", "for (i = 0; i < a4; i = Number(i) + 1) {", "return s;"} {
 		if !strings.Contains(src, want) {
 			t.Fatalf("rendered output missing %q:\n%s", want, src)
 		}
