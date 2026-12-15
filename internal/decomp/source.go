@@ -234,13 +234,14 @@ func buildGroup(f *abc.File, g *sourceGroup, abcName string, sem chan struct{}, 
 	imports, exports := collectModuleData(f, g.classes)
 	var body strings.Builder
 	seen := map[string]int{}
+	exportedLocals := moduleLocalExportNames(exports)
+	inlineExports := map[string]bool{}
 	st := groupBuild{native: nativeImports, imports: imports, exports: exports}
 	for _, c := range g.classes {
 		if len(c.Methods) == 0 && len(c.Fields) == 0 {
 			continue
 		}
-		st.classes++
-		renderClass(&body, f, c, seen, cache, &st)
+		renderModuleRecord(&body, f, c, seen, cache, &st, exportedLocals, inlineExports)
 	}
 	// Module initializers become top-level functions.
 	mainCount := 0
@@ -311,7 +312,7 @@ func buildGroup(f *abc.File, g *sourceGroup, abcName string, sem chan struct{}, 
 	}
 	b.WriteString(renderModuleVars(f, g.classes, cache))
 	b.WriteString(body.String())
-	for _, line := range renderModuleExportLines(g.path, exports) {
+	for _, line := range renderModuleExportLines(g.path, stripInlineModuleExports(exports, inlineExports)) {
 		b.WriteString(line)
 		b.WriteByte('\n')
 	}
@@ -926,30 +927,11 @@ type methodNames struct {
 }
 
 // classMethodNames assigns the name renderClass emits for every method
-// definition of c. Iteration, the skipped records and methodDisplayName's
-// per-class duplicate numbering are shared with renderClass, so method
-// references resolved through methodRef always match a definition of the same
-// class.
+// definition of c. It shares the module layout and duplicate numbering with
+// the renderer, so method references resolved through methodRef always match a
+// definition of the same class or top-level module scope.
 func classMethodNames(c *abc.Class) methodNames {
-	names := methodNames{
-		byPtr: make(map[*abc.Method]string, len(c.Methods)),
-		byID:  make(map[uint32]string, len(c.Methods)),
-	}
-	used := map[string]int{}
-	for _, m := range c.Methods {
-		if methodNameSkipped(m) {
-			continue
-		}
-		n := methodDisplayName(m, used)
-		if n == "" {
-			continue
-		}
-		names.byPtr[m] = n
-		if m.ID != 0 {
-			names.byID[m.ID] = n
-		}
-	}
-	return names
+	return moduleClassMethodNames(c, buildModuleLayout(c, nil))
 }
 
 // lookup returns the rendered name of m, whether m is the parsed definition or

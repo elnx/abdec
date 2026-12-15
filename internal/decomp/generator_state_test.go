@@ -60,11 +60,11 @@ func TestGeneratorStateRichFixture(t *testing.T) {
 			t.Fatalf("missing %q:\n%s", want, got)
 		}
 	}
-	_, asyncPart, found := strings.Cut(got, "async af2(...args: any[]): any {\n")
+	_, asyncPart, found := strings.Cut(got, "async function af2(...args: any[]): any {\n")
 	if !found {
 		t.Fatalf("generator method missing:\n%s", got)
 	}
-	if i := strings.Index(asyncPart, "\n  gen2("); i >= 0 {
+	if i := strings.Index(asyncPart, "\nfunction gen2("); i >= 0 {
 		asyncPart = asyncPart[:i]
 	}
 	if strings.Contains(asyncPart, "generator.throw()") || strings.Contains(asyncPart, "generator.return()") {

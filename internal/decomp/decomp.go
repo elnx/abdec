@@ -1810,14 +1810,22 @@ func methodRefNameIn(c *abc.Class, names methodNames, m *abc.Method) string {
 	// A constructor definition renders as "constructor", but a reference to
 	// it constructs the class: new ProbeRunner(), not new constructor(). The
 	// class name is also the source-level declaration a reader searches for.
-	if m.IsConstructor() && c.Name != "" {
-		return sanitizeMember(c.Name)
+	// For a module record, the declaration name comes from the constructor's
+	// class group rather than the record name.
+	if m.IsConstructor() {
+		if name := moduleConstructorRefName(c, m); name != "" {
+			return sanitizeMember(name)
+		}
+		return sanitizeMember(m.Name)
 	}
 	if n, ok := names.lookup(m); ok {
 		if n != "constructor" {
 			return n
 		}
-		if c.Name != "" {
+		if name := moduleConstructorRefName(c, m); name != "" {
+			return sanitizeMember(name)
+		}
+		if c != nil && c.Name != "" {
 			return sanitizeMember(c.Name)
 		}
 		return n

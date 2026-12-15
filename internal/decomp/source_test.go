@@ -261,8 +261,17 @@ func TestMethodReferenceMatchesDefinition(t *testing.T) {
 		t.Fatalf("files = %d, want 1", len(files))
 	}
 	src := string(files[0].Content)
-	if !strings.Contains(src, "  run(...args: any[]): any {") {
+	if !strings.Contains(src, "export function run(...args: any[]): any {") {
 		t.Fatalf("named function definition missing:\n%s", src)
+	}
+	if !strings.Contains(src, "function makeAdder(...args: any[]): any {") {
+		t.Fatalf("top-level helper definition missing:\n%s", src)
+	}
+	if !strings.Contains(src, "function add(...args: any[]): number {") {
+		t.Fatalf("reachable top-level lambda missing:\n%s", src)
+	}
+	if strings.Contains(src, "class closure") {
+		t.Fatalf("pure function module emitted a synthetic class wrapper:\n%s", src)
 	}
 	if !strings.Contains(src, "exports.run = run;") {
 		t.Fatalf("reference does not match its definition:\n%s", src)
