@@ -1,6 +1,8 @@
 package decomp
 
 import (
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 
@@ -84,10 +86,8 @@ func (a *parentScopeAnalysis) bindScope(scope *localArrowScope, name string) {
 		return
 	}
 	scope.addBinding(name)
-	for _, existing := range a.bindingScopes[name] {
-		if existing == scope {
-			return
-		}
+	if slices.Contains(a.bindingScopes[name], scope) {
+		return
 	}
 	a.bindingScopes[name] = append(a.bindingScopes[name], scope)
 }
@@ -774,12 +774,8 @@ func buildLocalArrowPlan(f *abc.File, parent *abc.Method, pe *methodEntry, pw bo
 		stmts = renameStmts(stmts, extraRenames)
 	}
 	combinedRenames := map[string]string{}
-	for k, v := range lw.renames {
-		combinedRenames[k] = v
-	}
-	for k, v := range extraRenames {
-		combinedRenames[k] = v
-	}
+	maps.Copy(combinedRenames, lw.renames)
+	maps.Copy(combinedRenames, extraRenames)
 
 	aliasSet := collectCaptureAliases(stmts, le.res.Decls)
 	if !captureAliasesSafe(stmts, aliasSet) {
@@ -989,8 +985,8 @@ func placeLocalArrowPlan(analysis *parentScopeAnalysis, p *localArrowPlan) bool 
 	if len(chain) == 0 || chain[len(chain)-1] != bindScope {
 		return false
 	}
-	for i := len(chain) - 1; i >= 0; i-- {
-		cur := chain[i]
+	for _, cur := range slices.Backward(chain) {
+
 		if cur.target != nil {
 			p.insertScope = cur
 			return true

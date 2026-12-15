@@ -87,7 +87,7 @@ func (c *cfg) finalizerEntry(h tryCatch) bool {
 		return false
 	}
 	b := h.start
-	for steps := 0; steps < 4; steps++ {
+	for range 4 {
 		if b < 0 || b >= len(c.blocks) {
 			return false
 		}

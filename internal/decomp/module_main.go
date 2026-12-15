@@ -1,6 +1,7 @@
 package decomp
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 
@@ -339,12 +340,7 @@ func (ctx *moduleMainContext) tempBindingAssign(f *abc.File, c *abc.Class, x *As
 		return false
 	}
 	has := func(name string) bool {
-		for _, n := range names {
-			if n == name {
-				return true
-			}
-		}
-		return false
+		return slices.Contains(names, name)
 	}
 	matched := false
 	switch t := x.Target.(type) {

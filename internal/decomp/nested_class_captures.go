@@ -134,7 +134,7 @@ func prepareNestedClassCapturesRecord(f *abc.File, c *abc.Class, allRecords []*a
 
 	// Re-run a bounded number of times so a later conversion can expose a
 	// capture name inserted into an instantiation site of an earlier class.
-	for pass := 0; pass < 3; pass++ {
+	for range 3 {
 		changed := false
 		for i := range layout.groups {
 			g := &layout.groups[i]
