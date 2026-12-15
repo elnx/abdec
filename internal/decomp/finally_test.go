@@ -144,3 +144,82 @@ func TestFinallyRegionFlattensSharedCatchWrapper(t *testing.T) {
 		t.Fatalf("catch and finally are not one statement:\n%s", src)
 	}
 }
+
+// TestDropDuplicateFinallyNestedSingleTry covers the async/state-machine shape
+// where an outer finally region wraps one nested try with catches. The outer
+// body list has length one, but the inlined cleanup copies live inside the
+// nested try body and its catches.
+func TestDropDuplicateFinallyNestedSingleTry(t *testing.T) {
+	cleanup := func() Stmt {
+		return &ExprStmt{Value: &Call{
+			Callee: &Prop{Obj: varExpr("data"), Name: "reclaim"},
+		}}
+	}
+	finally := []Stmt{cleanup()}
+	inner := &Try{
+		Body: []Stmt{
+			&ExprStmt{Value: varExpr("work")},
+			cleanup(),
+			&Return{Value: varExpr("v")},
+		},
+		Catches: []Catch{{
+			Param: "$exception",
+			Type:  "any",
+			Body: []Stmt{
+				cleanup(),
+				&Return{},
+			},
+		}},
+	}
+	outer := []Stmt{inner}
+	got := StmtsToString(dropDuplicateFinally(outer, finally))
+	if strings.Contains(got, "data.reclaim") {
+		t.Fatalf("inlined cleanup was not removed from nested try:\n%s", got)
+	}
+	if !strings.Contains(got, "work;") || !strings.Contains(got, "return v;") {
+		t.Fatalf("nested try body was damaged:\n%s", got)
+	}
+	if want := "} catch ($exception: any) {\n  return;\n}"; !strings.Contains(got, want) {
+		t.Fatalf("nested catch body was damaged:\n%s", got)
+	}
+}
+
+// TestDropDuplicateFinallyPreservesSideEffects pins that only an exact cleanup
+// copy is removed. A body call that differs from the finalizer stays, and a
+// multi-statement finalizer is not matched partially.
+func TestDropDuplicateFinallyPreservesSideEffects(t *testing.T) {
+	call := func(name string) Stmt {
+		return &ExprStmt{Value: &Call{Callee: varExpr(name)}}
+	}
+	finally := []Stmt{call("closeA"), call("closeB")}
+	body := []Stmt{
+		call("closeA"),
+		call("otherWork"),
+		&Return{},
+	}
+	got := StmtsToString(dropDuplicateFinally(body, finally))
+	if !strings.Contains(got, "closeA();") || !strings.Contains(got, "otherWork();") {
+		t.Fatalf("non-matching body calls were removed:\n%s", got)
+	}
+	// A complete tail copy before a return is removed, while the finalizer
+	// statements themselves remain owned by the caller's finally clause.
+	copied := []Stmt{call("closeA"), call("closeB"), &Return{}}
+	got = StmtsToString(dropDuplicateFinally(copied, finally))
+	if strings.Contains(got, "closeA") || strings.Contains(got, "closeB") {
+		t.Fatalf("exact duplicate finally copy was kept:\n%s", got)
+	}
+	if got != "return;\n" {
+		t.Fatalf("body after removal = %q, want return", got)
+	}
+	// Staging statements around the finalizer must not hide the real cleanup
+	// copy, but the finalizer's side-effecting statements are preserved.
+	withStaging := []Stmt{
+		&Let{Name: "saved", Decl: true, Value: undefinedExpr()},
+		call("closeA"),
+		&Assign{Target: varExpr("saved"), Value: &Prop{Obj: varExpr("reply"), Name: "reclaim"}},
+	}
+	got = StmtsToString(dropDuplicateFinally([]Stmt{call("closeA"), &Return{}}, withStaging))
+	if got != "return;\n" {
+		t.Fatalf("staged finalizer copy was not removed: %q", got)
+	}
+}

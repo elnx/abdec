@@ -85,8 +85,11 @@ func TestGeneratorOpsNoUnsupportedComments(t *testing.T) {
 
 func TestGeneratorAsyncMethodKeepsAwait(t *testing.T) {
 	got := decompileGeneratorFixture(t, "#*#af")
-	if !strings.Contains(got, "let $await0 = await foo();") {
+	if !strings.Contains(got, "await foo();") {
 		t.Fatalf("await result was not lowered:\n%s", got)
+	}
+	if strings.Contains(got, "let $await0 = await foo();") {
+		t.Fatalf("unused await result kept a named temporary:\n%s", got)
 	}
 	if !strings.Contains(got, "return 1;") {
 		t.Fatalf("return was lost:\n%s", got)
@@ -550,7 +553,7 @@ func TestAsyncRejectWrapperElided(t *testing.T) {
 	if strings.Contains(got, "try {") || strings.Contains(got, "catch") {
 		t.Fatalf("compiler async rejection wrapper was emitted as a source try:\n%s", got)
 	}
-	if !strings.Contains(got, "let $await0 = await foo();") || !strings.Contains(got, "return 1;") {
+	if !strings.Contains(got, "await foo();") || !strings.Contains(got, "return 1;") {
 		t.Fatalf("await/return path was lost:\n%s", got)
 	}
 }
@@ -658,5 +661,81 @@ func TestFinishGeneratorRemovesGuardsInFinallyAndSwitch(t *testing.T) {
 	}
 	if len(d.need) != 0 {
 		t.Fatalf("dangling declarations: %v", d.need)
+	}
+}
+
+func TestPruneUnusedAwaitBecomesBareAwaitAndKeepsUsed(t *testing.T) {
+	await := func(name string) *Await {
+		return &Await{X: &Call{Callee: varExpr(name)}}
+	}
+	stmts := []Stmt{
+		&Let{Name: "$await0", Decl: true, Value: await("discarded")},
+		&Let{Name: "$await1", Decl: true, Value: await("used")},
+		&ExprStmt{Value: &Call{Callee: varExpr("log"), Args: []Expr{varExpr("$await1")}}},
+		&Let{Name: "$await2", Decl: true, Value: await("alsoDiscarded")},
+		&Return{Value: varExpr("$await1")},
+	}
+	got := StmtsToString(pruneUnusedResumeLets(stmts))
+	for _, want := range []string{
+		"await discarded();",
+		"let $await1 = await used();",
+		"log($await1);",
+		"await alsoDiscarded();",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "let $await0") || strings.Contains(got, "let $await2") {
+		t.Fatalf("unused await temp kept a binding:\n%s", got)
+	}
+}
+
+func TestFinishGeneratorRemovesRenamedAsyncAwaitGuard(t *testing.T) {
+	option := varExpr("option")
+	stmts := []Stmt{
+		&Assign{Target: option, Value: &Await{X: &Call{Callee: varExpr("wait")}}},
+		&If{
+			Cond: resumeModeCondition("==", 1, true),
+			Then: []Stmt{&Throw{Value: option}},
+		},
+		&ExprStmt{Value: varExpr("keep")},
+	}
+	d := newTestDctx()
+	d.features.Async = true
+	d.need[generatorResumeMode] = true
+	got := d.finishGenerator(stmts)
+	text := StmtsToString(got)
+	if strings.Contains(text, "$resumeMode") || strings.Contains(text, "throw option") ||
+		strings.Contains(text, "generator.") {
+		t.Fatalf("renamed async await guard was not removed:\n%s", text)
+	}
+	if !strings.Contains(text, "option = await wait();") || !strings.Contains(text, "keep;") {
+		t.Fatalf("await or real statement was lost:\n%s", text)
+	}
+	if len(d.need) != 0 {
+		t.Fatalf("dangling declarations: %v", d.need)
+	}
+}
+
+func TestFinishGeneratorKeepsYieldGuardWhenAwaitNameIsRenamed(t *testing.T) {
+	// A guard on the value of a yielded `$resume` must keep its generator
+	// marker even when an unrelated await local is renamed.
+	option := varExpr("option")
+	stmts := []Stmt{
+		&Assign{Target: option, Value: &Await{X: &Call{Callee: varExpr("wait")}}},
+		&If{
+			Cond: resumeModeCondition("==", 1, true),
+			Then: []Stmt{&Throw{Value: varExpr("$resume")}},
+		},
+	}
+	d := newTestDctx()
+	d.features.Async = true
+	d.need[generatorResumeValue] = true
+	d.need[generatorResumeMode] = true
+	got := d.finishGenerator(stmts)
+	text := StmtsToString(got)
+	if !strings.Contains(text, "// generator.throw()") {
+		t.Fatalf("yield marker was dropped:\n%s", text)
 	}
 }

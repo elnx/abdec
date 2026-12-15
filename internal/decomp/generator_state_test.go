@@ -54,7 +54,7 @@ func TestGeneratorStateRichFixture(t *testing.T) {
 	for _, want := range []string{
 		"let $await0 = await a3;",
 		"let $await1 = await (1 + $await0);",
-		"let $await2 = await foo();",
+		"await foo();",
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("missing %q:\n%s", want, got)
@@ -75,7 +75,7 @@ func TestGeneratorStateRichFixture(t *testing.T) {
 	}
 	for _, want := range []string{
 		"let $await0 = await a3;",
-		"let $await2 = await foo();",
+		"await foo();",
 		"catch ($exception: any)",
 		"console.log($exception)",
 	} {

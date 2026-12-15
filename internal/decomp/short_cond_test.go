@@ -237,3 +237,74 @@ var shortCondTable = func() map[string]*isa.Insn {
 	}
 	return out
 }()
+
+func TestSimplifyBoolConditions(t *testing.T) {
+	x := varExpr("x")
+	cond := func(s Stmt) string { return StmtsToString(simplifyBoolConditions([]Stmt{s})) }
+	cases := []struct {
+		name string
+		in   Stmt
+		want string
+	}{
+		{
+			name: "double negation in if",
+			in:   &If{Cond: &Un{Op: "!!", X: x}},
+			want: "if (x) {\n}\n",
+		},
+		{
+			name: "negated ternary in if",
+			in: &If{Cond: &Ternary{
+				Cond: &Un{Op: "!!", X: x},
+				Then: boolExpr(false),
+				Else: boolExpr(true),
+			}},
+			want: "if (!x) {\n}\n",
+		},
+		{
+			name: "positive ternary in if",
+			in: &If{Cond: &Ternary{
+				Cond: &Un{Op: "!!", X: &Bin{Op: "===", L: varExpr("a"), R: intExpr(1)}},
+				Then: boolExpr(true),
+				Else: boolExpr(false),
+			}},
+			want: "if (a === 1) {\n}\n",
+		},
+		{
+			name: "ternary value folds to negation",
+			in:   &Let{Name: "b", Decl: true, Value: &Ternary{Cond: &Un{Op: "!!", X: x}, Then: boolExpr(false), Else: boolExpr(true)}},
+			want: "let b = !x;\n",
+		},
+		{
+			name: "plain double negation value kept",
+			in:   &Let{Name: "b", Decl: true, Value: &Un{Op: "!!", X: x}},
+			want: "let b = !!x;\n",
+		},
+		{
+			name: "double negation of bool-valued expression dropped",
+			in: &Let{Name: "b", Decl: true, Value: &Un{Op: "!!", X: &Bin{
+				Op: "||", L: &Bin{Op: "===", L: x, R: intExpr(0)}, R: &Bin{Op: "===", L: x, R: intExpr(1)},
+			}}},
+			want: "let b = x === 0 || x === 1;\n",
+		},
+		{
+			name: "negated equality flips",
+			in:   &If{Cond: &Un{Op: "!", X: &Bin{Op: "!==", L: x, R: intExpr(0)}}},
+			want: "if (x === 0) {\n}\n",
+		},
+		{
+			name: "nested loop and try conditions",
+			in: &Try{
+				Body:    []Stmt{&While{Cond: &Un{Op: "!!", X: x}, Body: []Stmt{&Break{}}}},
+				Finally: []Stmt{&If{Cond: &Ternary{Cond: &Un{Op: "!!", X: x}, Then: boolExpr(false), Else: boolExpr(true)}}},
+			},
+			want: "try {\n  while (x) {\n    break;\n  }\n} finally {\n  if (!x) {\n  }\n}\n",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := cond(tc.in); got != tc.want {
+				t.Fatalf("output = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

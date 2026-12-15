@@ -18,8 +18,10 @@ func TestPostPassOrder(t *testing.T) {
 		"foldOrderedAccDiamonds",
 		"reduceTemps",
 		"inlineMovableTemps",
+		"simplifyBoolConditions",
 		"dropDeadLocalStores",
 		"dropNoOpExprs",
+		"pruneUnusedSuspensions",
 		"recoverArkUIBuilderChains",
 		"hoistEscapingLets",
 	}

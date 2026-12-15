@@ -467,12 +467,18 @@ func discardableFinallyReturn(r *Return) bool {
 // bare value expression as the same statement, because the duplicate copy may
 // be wrapped in a temp-let around a call.
 func dropDuplicateFinally(stmts, finally []Stmt) []Stmt {
-	finally = finallyEssential(finally)
-	if len(finally) == 0 || len(stmts) < len(finally) {
+	finally = finallyProjection(finally)
+	if len(finally) == 0 {
 		return stmts
 	}
+	// Nested lists are always visited even when this list is shorter than the
+	// finalizer: an outer finally region commonly wraps a single nested try
+	// whose body and catches contain the inlined cleanup copies.
 	for _, s := range stmts {
 		dropDuplicateFinallyNested(s, finally)
+	}
+	if len(stmts) < len(finally) {
+		return stmts
 	}
 	// The compiler also inlines the cleanup before an early exit that leaves
 	// the protected range, so a copy immediately before a return or throw is
@@ -522,6 +528,47 @@ func dropDuplicateFinallyNested(s Stmt, finally []Stmt) {
 			x.Catches[i].Body = dropDuplicateFinally(x.Catches[i].Body, finally)
 		}
 	}
+}
+
+// finallyProjection narrows the extracted finalizer to the user cleanup
+// sequence that the compiler also inlines into protected exit paths. Register
+// completion bookkeeping can leave pure declarations/assignments around the
+// user finally body (and debug-name recovery may spell those registers with
+// source local names), so pure staging at the edges is ignored when matching.
+// When the finalizer contains no effectful statement the full projection is
+// kept, preserving the existing pure-assignment behavior.
+func finallyProjection(stmts []Stmt) []Stmt {
+	ess := finallyEssential(stmts)
+	first, last := -1, -1
+	for i, s := range ess {
+		if finallyStagingStmt(s) {
+			continue
+		}
+		if first < 0 {
+			first = i
+		}
+		last = i
+	}
+	if first < 0 {
+		return ess
+	}
+	return ess[first : last+1]
+}
+
+// finallyStagingStmt reports whether s is a pure local declaration or
+// assignment used for completion-value staging rather than cleanup. Calls and
+// other effectful statements are always kept.
+func finallyStagingStmt(s Stmt) bool {
+	switch x := s.(type) {
+	case *Let:
+		return x.Value == nil || pureExpr(x.Value)
+	case *Assign:
+		if _, ok := x.Target.(*Var); !ok {
+			return false
+		}
+		return x.Value == nil || pureExpr(x.Value)
+	}
+	return false
 }
 
 // finallyEssential projects the extracted finalizer onto its user-visible

@@ -412,3 +412,278 @@ func (d *dctx) emitShortCondExit(cond Expr, trueBlk, falseBlk int, trueTerm, fal
 	d.env.acc = undefinedExpr()
 	return next
 }
+
+// simplifyBoolConditions folds compiler boolean materialization into source
+// conditions. ArkTS lowers truthiness tests to `!!x`, boolean selects to
+// `x ? true : false` / `x ? false : true`, and branch conditions often keep
+// that form after control-flow recovery. In a condition context only truthiness
+// matters, so `!!x` becomes `x` and a boolean ternary becomes `!x` or `x`; in
+// value contexts only exact boolean rewrites are applied (for example
+// `!!x ? false : true` -> `!x`).
+func simplifyBoolConditions(stmts []Stmt) []Stmt {
+	for _, s := range stmts {
+		simplifyBoolStmt(s)
+	}
+	return stmts
+}
+
+func simplifyBoolStmt(s Stmt) {
+	switch x := s.(type) {
+	case *Let:
+		x.Value = simplifyBoolValue(x.Value)
+	case *Assign:
+		x.Target = simplifyBoolValue(x.Target)
+		x.Value = simplifyBoolValue(x.Value)
+	case *ExprStmt:
+		x.Value = simplifyBoolValue(x.Value)
+	case *Return:
+		x.Value = simplifyBoolValue(x.Value)
+	case *Throw:
+		x.Value = simplifyBoolValue(x.Value)
+	case *If:
+		x.Cond = simplifyBoolCond(x.Cond)
+		for _, c := range x.Then {
+			simplifyBoolStmt(c)
+		}
+		for _, c := range x.Else {
+			simplifyBoolStmt(c)
+		}
+	case *While:
+		x.Cond = simplifyBoolCond(x.Cond)
+		for _, c := range x.Body {
+			simplifyBoolStmt(c)
+		}
+	case *DoWhile:
+		x.Cond = simplifyBoolCond(x.Cond)
+		for _, c := range x.Body {
+			simplifyBoolStmt(c)
+		}
+	case *For:
+		for _, c := range x.Init {
+			simplifyBoolStmt(c)
+		}
+		x.Cond = simplifyBoolCond(x.Cond)
+		for _, c := range x.Post {
+			simplifyBoolStmt(c)
+		}
+		for _, c := range x.Body {
+			simplifyBoolStmt(c)
+		}
+	case *ForOf:
+		x.Iterable = simplifyBoolValue(x.Iterable)
+		for _, c := range x.Body {
+			simplifyBoolStmt(c)
+		}
+	case *Switch:
+		x.Discriminant = simplifyBoolValue(x.Discriminant)
+		for i := range x.Cases {
+			x.Cases[i].Value = simplifyBoolValue(x.Cases[i].Value)
+			for _, c := range x.Cases[i].Body {
+				simplifyBoolStmt(c)
+			}
+		}
+	case *Try:
+		for _, c := range x.Body {
+			simplifyBoolStmt(c)
+		}
+		for i := range x.Catches {
+			for _, c := range x.Catches[i].Body {
+				simplifyBoolStmt(c)
+			}
+		}
+		for _, c := range x.Finally {
+			simplifyBoolStmt(c)
+		}
+	}
+}
+
+// simplifyBoolCond returns an expression with the same truthiness as e.
+func simplifyBoolCond(e Expr) Expr {
+	switch x := e.(type) {
+	case nil:
+		return nil
+	case *Un:
+		switch x.Op {
+		case "!!":
+			return simplifyBoolCond(x.X)
+		case "!":
+			return negateTruthiness(simplifyBoolCond(x.X))
+		}
+	case *Ternary:
+		cond := simplifyBoolCond(x.Cond)
+		then := simplifyBoolCond(x.Then)
+		els := simplifyBoolCond(x.Else)
+		if isBoolConstExpr(then, false) && isBoolConstExpr(els, true) {
+			return negateTruthiness(cond)
+		}
+		if isBoolConstExpr(then, true) && isBoolConstExpr(els, false) {
+			return cond
+		}
+		return &Ternary{Cond: cond, Then: then, Else: els}
+	case *Bin:
+		if x.Op == "&&" || x.Op == "||" {
+			return &Bin{Op: x.Op, L: simplifyBoolCond(x.L), R: simplifyBoolCond(x.R)}
+		}
+	}
+	return simplifyBoolValue(e)
+}
+
+// simplifyBoolValue returns an expression with the same exact value as e,
+// applying only transformations that preserve a boolean result.
+func simplifyBoolValue(e Expr) Expr {
+	switch x := e.(type) {
+	case nil, *Const, *Var, *Raw:
+		return e
+	case *Un:
+		switch x.Op {
+		case "!":
+			return negateBoolValue(simplifyBoolCond(x.X))
+		case "!!":
+			return boolCoerce(simplifyBoolCond(x.X))
+		default:
+			x.X = simplifyBoolValue(x.X)
+			return x
+		}
+	case *Ternary:
+		cond := simplifyBoolCond(x.Cond)
+		then := simplifyBoolValue(x.Then)
+		els := simplifyBoolValue(x.Else)
+		if isBoolConstExpr(then, false) && isBoolConstExpr(els, true) {
+			return negateBoolValue(cond)
+		}
+		if isBoolConstExpr(then, true) && isBoolConstExpr(els, false) {
+			return boolCoerce(cond)
+		}
+		return &Ternary{Cond: cond, Then: then, Else: els}
+	case *Bin:
+		x.L = simplifyBoolValue(x.L)
+		x.R = simplifyBoolValue(x.R)
+		return x
+	case *Prop:
+		x.Obj = simplifyBoolValue(x.Obj)
+		return x
+	case *Index:
+		x.Obj = simplifyBoolValue(x.Obj)
+		x.Idx = simplifyBoolValue(x.Idx)
+		return x
+	case *Call:
+		x.Callee = simplifyBoolValue(x.Callee)
+		for i := range x.Args {
+			x.Args[i] = simplifyBoolValue(x.Args[i])
+		}
+		return x
+	case *New:
+		x.Callee = simplifyBoolValue(x.Callee)
+		for i := range x.Args {
+			x.Args[i] = simplifyBoolValue(x.Args[i])
+		}
+		return x
+	case *ObjectLit:
+		for i := range x.Fields {
+			x.Fields[i].Value = simplifyBoolValue(x.Fields[i].Value)
+		}
+		return x
+	case *ArrayLit:
+		for i := range x.Elems {
+			x.Elems[i] = simplifyBoolValue(x.Elems[i])
+		}
+		return x
+	case *Await:
+		x.X = simplifyBoolValue(x.X)
+		return x
+	case *Cast:
+		x.X = simplifyBoolValue(x.X)
+		return x
+	case *ProtocolExpr:
+		x.Target = simplifyBoolValue(x.Target)
+		return x
+	}
+	return e
+}
+
+// negateTruthiness returns an expression whose truthiness is the negation of
+// e's truthiness.
+func negateTruthiness(e Expr) Expr {
+	if u, ok := e.(*Un); ok && u.Op == "!" {
+		return u.X
+	}
+	if b, ok := flipEqualityOp(e); ok {
+		return b
+	}
+	return &Un{Op: "!", X: e}
+}
+
+// negateBoolValue returns an expression with the exact boolean value of !e.
+func negateBoolValue(e Expr) Expr {
+	if u, ok := e.(*Un); ok {
+		switch u.Op {
+		case "!!":
+			return &Un{Op: "!", X: u.X}
+		case "!":
+			return boolCoerce(u.X)
+		}
+	}
+	if b, ok := flipEqualityOp(e); ok {
+		return b
+	}
+	return &Un{Op: "!", X: e}
+}
+
+// boolCoerce returns an expression with the exact boolean value !!e.
+func boolCoerce(e Expr) Expr {
+	if isBoolValued(e) {
+		return e
+	}
+	return &Un{Op: "!!", X: e}
+}
+
+// isBoolValued reports whether e always evaluates to a boolean. Logical
+// operators are included only when both operands are boolean-valued, because
+// `a || b` returns one of its operands.
+func isBoolValued(e Expr) bool {
+	switch x := e.(type) {
+	case *Const:
+		return x.Text == "true" || x.Text == "false"
+	case *Un:
+		return x.Op == "!" || x.Op == "!!"
+	case *Bin:
+		switch x.Op {
+		case "==", "!=", "===", "!==", "<", ">", "<=", ">=", "in", "instanceof":
+			return true
+		case "&&", "||":
+			return isBoolValued(x.L) && isBoolValued(x.R)
+		}
+	case *Ternary:
+		return isBoolValued(x.Then) && isBoolValued(x.Else)
+	}
+	return false
+}
+
+func flipEqualityOp(e Expr) (Expr, bool) {
+	b, ok := e.(*Bin)
+	if !ok {
+		return nil, false
+	}
+	switch b.Op {
+	case "==":
+		return &Bin{Op: "!=", L: b.L, R: b.R}, true
+	case "!=":
+		return &Bin{Op: "==", L: b.L, R: b.R}, true
+	case "===":
+		return &Bin{Op: "!==", L: b.L, R: b.R}, true
+	case "!==":
+		return &Bin{Op: "===", L: b.L, R: b.R}, true
+	}
+	return nil, false
+}
+
+func isBoolConstExpr(e Expr, v bool) bool {
+	c, ok := e.(*Const)
+	if !ok {
+		return false
+	}
+	if v {
+		return c.Text == "true"
+	}
+	return c.Text == "false"
+}

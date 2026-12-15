@@ -167,7 +167,7 @@ func (d *dctx) suspendGeneratorValue(in *isa.Inst) Expr {
 // Guards with user statements, non-exact conditions or a non-empty else are
 // left in place so their meaning stays explicit.
 func (d *dctx) finishGenerator(stmts []Stmt) []Stmt {
-	stmts = d.pruneGeneratorGuards(stmts)
+	stmts = d.pruneGeneratorGuardsWith(stmts, awaitAssignedNames(stmts))
 	stmts = pruneUnusedResumeLets(stmts)
 	if len(d.need) == 0 {
 		return stmts
@@ -185,51 +185,134 @@ func (d *dctx) finishGenerator(stmts []Stmt) []Stmt {
 // statement list and leaves a marker comment in their place unless they are
 // async await machinery.
 func (d *dctx) pruneGeneratorGuards(stmts []Stmt) []Stmt {
+	return d.pruneGeneratorGuardsWith(stmts, awaitAssignedNames(stmts))
+}
+
+func (d *dctx) pruneGeneratorGuardsWith(stmts []Stmt, awaitVars map[string]bool) []Stmt {
 	out := make([]Stmt, 0, len(stmts))
 	for _, s := range stmts {
 		switch x := s.(type) {
 		case *If:
-			x.Then = d.pruneGeneratorGuards(x.Then)
-			x.Else = d.pruneGeneratorGuards(x.Else)
+			x.Then = d.pruneGeneratorGuardsWith(x.Then, awaitVars)
+			x.Else = d.pruneGeneratorGuardsWith(x.Else, awaitVars)
 			if kind, mode, isConst, ok := classifyGeneratorResumeGuard(x); ok {
 				if !d.suppressGeneratorGuardMarker(generatorGuardValue(x.Then[0])) {
 					out = append(out, &Comment{Text: generatorGuardMarker(kind, mode, isConst)})
 				}
 				continue
 			}
+			if _, ok := d.classifyAsyncRenamedGuard(x, awaitVars); ok {
+				continue
+			}
 		case *While:
-			x.Body = d.pruneGeneratorGuards(x.Body)
+			x.Body = d.pruneGeneratorGuardsWith(x.Body, awaitVars)
 		case *DoWhile:
-			x.Body = d.pruneGeneratorGuards(x.Body)
+			x.Body = d.pruneGeneratorGuardsWith(x.Body, awaitVars)
 		case *For:
-			x.Init = d.pruneGeneratorGuards(x.Init)
-			x.Post = d.pruneGeneratorGuards(x.Post)
-			x.Body = d.pruneGeneratorGuards(x.Body)
+			x.Init = d.pruneGeneratorGuardsWith(x.Init, awaitVars)
+			x.Post = d.pruneGeneratorGuardsWith(x.Post, awaitVars)
+			x.Body = d.pruneGeneratorGuardsWith(x.Body, awaitVars)
 		case *ForOf:
-			x.Body = d.pruneGeneratorGuards(x.Body)
+			x.Body = d.pruneGeneratorGuardsWith(x.Body, awaitVars)
 		case *Switch:
 			for i := range x.Cases {
-				x.Cases[i].Body = d.pruneGeneratorGuards(x.Cases[i].Body)
+				x.Cases[i].Body = d.pruneGeneratorGuardsWith(x.Cases[i].Body, awaitVars)
 			}
 		case *Try:
-			x.Body = d.pruneGeneratorGuards(x.Body)
+			x.Body = d.pruneGeneratorGuardsWith(x.Body, awaitVars)
 			for i := range x.Catches {
-				x.Catches[i].Body = d.pruneGeneratorGuards(x.Catches[i].Body)
+				x.Catches[i].Body = d.pruneGeneratorGuardsWith(x.Catches[i].Body, awaitVars)
 			}
-			x.Finally = d.pruneGeneratorGuards(x.Finally)
+			x.Finally = d.pruneGeneratorGuardsWith(x.Finally, awaitVars)
 		}
 		out = append(out, s)
 	}
 	return out
 }
 
+// awaitAssignedNames collects the local names bound to an await result. The
+// compiler state machine may rename `$awaitN` to a source debug local before
+// guard pruning, so the guard's thrown/returned variable cannot be recognized
+// by its synthetic spelling alone.
+func awaitAssignedNames(stmts []Stmt) map[string]bool {
+	names := map[string]bool{}
+	yieldNames := map[string]bool{}
+	peel := func(e Expr) Expr {
+		for {
+			c, ok := e.(*Cast)
+			if !ok {
+				return e
+			}
+			e = c.X
+		}
+	}
+	isAwaitValue := func(e Expr) bool {
+		_, ok := peel(e).(*Await)
+		return ok
+	}
+	isYieldValue := func(e Expr) bool {
+		u, ok := peel(e).(*Un)
+		return ok && strings.TrimSpace(u.Op) == "yield"
+	}
+	var visit func([]Stmt)
+	visit = func(list []Stmt) {
+		for _, s := range list {
+			switch x := s.(type) {
+			case *Let:
+				if isAwaitValue(x.Value) {
+					names[x.Name] = true
+				} else if isYieldValue(x.Value) {
+					yieldNames[x.Name] = true
+				}
+			case *Assign:
+				if v, ok := x.Target.(*Var); ok {
+					if isAwaitValue(x.Value) {
+						names[v.Name] = true
+					} else if isYieldValue(x.Value) {
+						yieldNames[v.Name] = true
+					}
+				}
+			case *If:
+				visit(x.Then)
+				visit(x.Else)
+			case *While:
+				visit(x.Body)
+			case *DoWhile:
+				visit(x.Body)
+			case *For:
+				visit(x.Init)
+				visit(x.Post)
+				visit(x.Body)
+			case *ForOf:
+				visit(x.Body)
+			case *Switch:
+				for _, c := range x.Cases {
+					visit(c.Body)
+				}
+			case *Try:
+				visit(x.Body)
+				for _, c := range x.Catches {
+					visit(c.Body)
+				}
+				visit(x.Finally)
+			}
+		}
+	}
+	visit(stmts)
+	for name := range yieldNames {
+		delete(names, name)
+	}
+	return names
+}
+
 // pruneUnusedResumeLets keeps the suspension visible when the value delivered
-// back into a yield is never read. suspendGenerator binds every plain yield to
-// a fresh `$resumeN`, which is exactly what a suspension whose result is used
-// needs; for a discarded result the same statement renders as a bare yield.
-// The read set is computed once over the whole method, because a resumed value
-// bound in a nested block can be read after it. Raw expression text is included
-// because it renders verbatim and can mention the local without a Var node.
+// back into a yield or await is never read. suspendGenerator binds every plain
+// yield to a fresh `$resumeN` and every await to a fresh `$awaitN`; when the
+// result is discarded the same statement renders as a bare `yield`/`await`,
+// preserving suspension order and rejection semantics. The read set is
+// computed once over the whole method, because a resumed value bound in a
+// nested block can be read after it. Raw expression text is included because
+// it renders verbatim and can mention the local without a Var node.
 func pruneUnusedResumeLets(stmts []Stmt) []Stmt {
 	refs := generatorBodyRefs(stmts)
 	return pruneResumeLetsList(stmts, refs)
@@ -375,7 +458,8 @@ func pruneResumeLetsList(stmts []Stmt, refs map[string]bool) []Stmt {
 			}
 			x.Finally = pruneResumeLetsList(x.Finally, refs)
 		case *Let:
-			if isResumeResultName(x.Name) && x.Value != nil && !refs[x.Name] {
+			if (isResumeResultName(x.Name) || isAwaitResultName(x.Name)) &&
+				x.Value != nil && !refs[x.Name] {
 				out = append(out, &ExprStmt{Value: x.Value})
 				continue
 			}
@@ -395,6 +479,45 @@ func generatorGuardValue(stmt Stmt) Expr {
 		return s.Value
 	}
 	return nil
+}
+
+// classifyAsyncRenamedGuard recognizes an async state-machine resume guard
+// whose resumed await value was renamed to a source debug local before guard
+// pruning. The await-bound variable set separates await machinery from yield
+// resume guards in async generators, so only the await guard is removed
+// without a marker, just like the synthetic `$awaitN` form.
+func (d *dctx) classifyAsyncRenamedGuard(s *If, awaitVars map[string]bool) (generatorGuardKind, bool) {
+	if d == nil || !d.isAsyncMethod() {
+		return generatorGuardNone, false
+	}
+	if len(s.Else) != 0 || len(s.Then) != 1 {
+		return generatorGuardNone, false
+	}
+	_, mode, isConst, ok := resumeGuardComparison(s.Cond)
+	if !ok || !isConst {
+		return generatorGuardNone, false
+	}
+	var value Expr
+	var kind generatorGuardKind
+	switch body := s.Then[0].(type) {
+	case *Throw:
+		value, kind = body.Value, generatorGuardThrow
+	case *Return:
+		value, kind = body.Value, generatorGuardReturn
+	default:
+		return generatorGuardNone, false
+	}
+	v, ok := value.(*Var)
+	if !ok || !awaitVars[v.Name] {
+		return generatorGuardNone, false
+	}
+	if mode%2 == 0 && kind != generatorGuardReturn {
+		return generatorGuardNone, false
+	}
+	if mode%2 == 1 && kind != generatorGuardThrow {
+		return generatorGuardNone, false
+	}
+	return kind, true
 }
 
 // isGeneratorResumeGuard reports whether an if statement is one of the
