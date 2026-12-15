@@ -2,6 +2,8 @@ package decomp
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -508,9 +510,7 @@ func methodArgNames(m *abc.Method) []string {
 
 func cloneEnv(in map[string]string) map[string]string {
 	out := make(map[string]string, len(in))
-	for k, v := range in {
-		out[k] = v
-	}
+	maps.Copy(out, in)
 	return out
 }
 
@@ -1153,7 +1153,7 @@ func resolveCaptureAliasTarget(name string, caller *abc.Method, callerEnv map[st
 }
 
 func isLambdaArgName(name string, n int) bool {
-	for i := 0; i < n; i++ {
+	for i := range n {
 		if name == argVarName(i) {
 			return true
 		}
@@ -1171,12 +1171,7 @@ func uniqueGenericParam(i int, used map[string]bool) string {
 }
 
 func containsString(list []string, want string) bool {
-	for _, s := range list {
-		if s == want {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(list, want)
 }
 
 func trimArrowTrailingReturn(stmts []Stmt) []Stmt {
@@ -1220,8 +1215,8 @@ func analyzeLambdaFreeNames(stmts []Stmt, params, declNames []string) (map[strin
 		}
 	}
 	isBound := func(name string) bool {
-		for i := len(scopes) - 1; i >= 0; i-- {
-			if scopes[i][name] {
+		for _, scope := range slices.Backward(scopes) {
+			if scope[name] {
 				return true
 			}
 		}
@@ -1487,7 +1482,7 @@ func buildInlinedArrow(f *abc.File, caller *abc.Method, ce *methodEntry, w bodyR
 	}
 	// Ensure no duplicate or colliding parameter names.
 	for i, p := range params {
-		for j := 0; j < i; j++ {
+		for j := range i {
 			if params[j] == p {
 				return nil, false
 			}
@@ -1505,12 +1500,8 @@ func buildInlinedArrow(f *abc.File, caller *abc.Method, ce *methodEntry, w bodyR
 		stmts = renameStmts(stmts, extraRenames)
 	}
 	combinedRenames := map[string]string{}
-	for k, v := range lw.renames {
-		combinedRenames[k] = v
-	}
-	for k, v := range extraRenames {
-		combinedRenames[k] = v
-	}
+	maps.Copy(combinedRenames, lw.renames)
+	maps.Copy(combinedRenames, extraRenames)
 
 	aliasSet := collectCaptureAliases(stmts, le.res.Decls)
 	if !captureAliasesSafe(stmts, aliasSet) {

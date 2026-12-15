@@ -121,11 +121,11 @@ func isStaticInitializerMethod(m *abc.Method) bool {
 }
 
 func methodGroupKey(name string) string {
-	i := strings.Index(name, "~@")
-	if i < 0 {
+	_, after, ok := strings.Cut(name, "~@")
+	if !ok {
 		return ""
 	}
-	rest := name[i+2:]
+	rest := after
 	j := 0
 	for j < len(rest) && !strings.ContainsRune("=><#*", rune(rest[j])) {
 		j++
@@ -150,11 +150,11 @@ func methodStaticMarker(m *abc.Method) bool {
 		return false
 	}
 	n := m.Name
-	i := strings.Index(n, "~@")
-	if i < 0 {
+	_, after, ok := strings.Cut(n, "~@")
+	if !ok {
 		return false
 	}
-	rest := n[i+2:]
+	rest := after
 	j := 0
 	for j < len(rest) && !strings.ContainsRune("=><#*", rune(rest[j])) {
 		j++
