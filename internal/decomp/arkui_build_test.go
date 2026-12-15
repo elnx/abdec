@@ -9,6 +9,11 @@ import (
 
 func arkuiRenderFixture(t *testing.T, methods []*abc.Method, bodies map[string][]Stmt) string {
 	t.Helper()
+	return arkuiRenderFixtureWithDecls(t, methods, bodies, nil)
+}
+
+func arkuiRenderFixtureWithDecls(t *testing.T, methods []*abc.Method, bodies map[string][]Stmt, decls map[string][]string) string {
+	t.Helper()
 	viewPU := &abc.Class{ID: 0x100, Name: "ViewPU"}
 	c := &abc.Class{
 		ID:         0x200,
@@ -28,7 +33,7 @@ func arkuiRenderFixture(t *testing.T, methods []*abc.Method, bodies map[string][
 		if m.Code == nil {
 			m.Code = &abc.Code{}
 		}
-		cache.m[m] = &methodEntry{res: &Result{Stmts: bodies[m.Name]}}
+		cache.m[m] = &methodEntry{res: &Result{Stmts: bodies[m.Name], Decls: decls[m.Name]}}
 	}
 	var b strings.Builder
 	renderClass(&b, f, c, map[string]int{}, cache, &groupBuild{})
@@ -389,5 +394,356 @@ func TestArkUIModuleMainBoilerplateDetection(t *testing.T) {
 	cache.m[main] = &methodEntry{res: &Result{Stmts: mixed}}
 	if arkuiSuppressModuleMain(f, c, cache) {
 		t.Fatal("module main with user statement was suppressed")
+	}
+}
+
+func arkuiCallStmt(recv, method string, args ...Expr) Stmt {
+	return &ExprStmt{Value: &Call{
+		Callee: &Prop{Obj: varExpr(recv), Name: method},
+		Args:   args,
+	}}
+}
+
+func TestArkUIBuildFoldsNestedConditionalChain(t *testing.T) {
+	initial := &abc.Method{ID: 0x41, Name: "initialRender"}
+	text := &abc.Method{ID: 0x42, Name: "$lambda_3"}
+	condDone := &Bin{Op: "!==", L: stringExpr("DONE"), R: propExpr("this", "state")}
+	condCrash := &Bin{Op: "===", L: stringExpr("TARGET_CRASHED"), R: propExpr("this", "state")}
+	condErr := &Bin{Op: "!==", L: stringExpr("ERROR"), R: propExpr("this", "state")}
+	out := arkuiRenderFixture(t, []*abc.Method{initial, text}, map[string][]Stmt{
+		initial.Name: {
+			arkuiCmpObserve("$lambda_3", "Text"),
+			arkuiCmpPop("Text"),
+			&Return{},
+		},
+		text.Name: {
+			&Let{Name: "$acc2", Decl: true, Value: &Bin{Op: "===", L: stringExpr("DONE"), R: propExpr("this", "state")}},
+			&If{
+				Cond: condDone,
+				Then: []Stmt{
+					&Let{Name: "$acc3", Decl: true, Value: condCrash},
+					&If{
+						Cond: condCrash,
+						Then: []Stmt{&Assign{Target: varExpr("$acc3"), Value: stringExpr("#1a6ee0")}},
+						Else: []Stmt{
+							&Let{Name: "$acc4", Decl: true, Value: condErr},
+							&If{Cond: condErr},
+							&Assign{Target: varExpr("$acc3"), Value: varExpr("$acc4")},
+						},
+					},
+					&Assign{Target: varExpr("$acc2"), Value: varExpr("$acc3")},
+				},
+				Else: []Stmt{&Assign{Target: varExpr("$acc2"), Value: stringExpr("#15803d")}},
+			},
+			arkUIStep("Text", "create", stringExpr("state")),
+			arkUIStep("Text", "fontColor", varExpr("$acc2")),
+			&Return{},
+		},
+	})
+	want := `    Text("state").fontColor("DONE" !== this.state ? "TARGET_CRASHED" === this.state ? "#1a6ee0" : "ERROR" !== this.state : "#15803d")`
+	if !strings.Contains(out, want) {
+		t.Fatalf("missing nested conditional build %q:\n%s", want, out)
+	}
+	if strings.Contains(out, "$acc") || strings.Contains(out, "$lambda_3(") {
+		t.Fatalf("conditional temporaries leaked into output:\n%s", out)
+	}
+}
+
+func TestArkUIBuildTempReuseAndCallAttributes(t *testing.T) {
+	initial := &abc.Method{ID: 0x41, Name: "initialRender"}
+	button := &abc.Method{ID: 0x42, Name: "$lambda_3"}
+	out := arkuiRenderFixtureWithDecls(t, []*abc.Method{initial, button}, map[string][]Stmt{
+		initial.Name: {
+			arkuiCmpObserve("$lambda_3", "Button"),
+			arkuiCmpPop("Button"),
+			&Return{},
+		},
+		button.Name: {
+			&Assign{
+				Target: varExpr("v2"),
+				Value: &Ternary{
+					Cond: &Un{Op: "!", X: propExpr("this", "running")},
+					Then: stringExpr("run"),
+					Else: stringExpr("stop"),
+				},
+			},
+			arkUIStep("Button", "createWithLabel", varExpr("v2")),
+			arkUIStep("Button", "width", stringExpr("100%")),
+			&Assign{
+				Target: varExpr("v2"),
+				Value: &Ternary{
+					Cond: &Un{Op: "!", X: &Un{Op: "!", X: propExpr("this", "running")}},
+					Then: boolExpr(false),
+					Else: boolExpr(true),
+				},
+			},
+			arkUIStep("Button", "enabled", varExpr("v2")),
+			&ExprStmt{Value: &Call{
+				Callee: &Prop{Obj: &Prop{Obj: varExpr("Button"), Name: "fontColor"}, Name: "call"},
+				Args:   []Expr{varExpr("Button"), stringExpr("red")},
+			}},
+			&Let{Name: "$t1", Decl: true, Value: propExpr("Button", "margin")},
+			&Let{Name: "$t2", Decl: true, Value: &Call{Callee: varExpr("isRunning")}},
+			&ExprStmt{Value: &Call{
+				Callee: &Prop{Obj: varExpr("$t1"), Name: "call"},
+				Args: []Expr{varExpr("Button"), &Ternary{
+					Cond: &Un{Op: "!", X: &Un{Op: "!", X: varExpr("$t2")}},
+					Then: boolExpr(false),
+					Else: boolExpr(true),
+				}},
+			}},
+			&Return{},
+		},
+	}, map[string][]string{
+		"$lambda_3": {"v2"},
+	})
+	want := `    Button(!this.running ? "run" : "stop").width("100%").enabled(!!this.running ? false : true).fontColor("red").margin(!!isRunning() ? false : true)`
+	if !strings.Contains(out, want) {
+		t.Fatalf("missing temp/call-attribute build:\n%s", out)
+	}
+	for _, leaked := range []string{"v2 =", "$t1", "$t2", ".call("} {
+		if strings.Contains(out, leaked) {
+			t.Fatalf("temporary %q leaked into output:\n%s", leaked, out)
+		}
+	}
+}
+
+func TestArkUIBuildForEachDirectItemBuilder(t *testing.T) {
+	initial := &abc.Method{ID: 0x41, Name: "initialRender"}
+	foreach := &abc.Method{ID: 0x42, Name: "$lambda_30"}
+	itemGen := &abc.Method{ID: 0x43, Name: "itemGen"}
+	text := &abc.Method{ID: 0x44, Name: "$lambda_31"}
+	key := &abc.Method{ID: 0x45, Name: "$lambda_32"}
+	key.Code = &abc.Code{NumArgs: 5}
+	key.DebugInfo = &abc.DebugInfo{Locals: []abc.LocalVariable{
+		{Name: "line", Register: 3},
+		{Name: "idx", Register: 4},
+	}}
+	out := arkuiRenderFixture(t, []*abc.Method{initial, foreach, itemGen, text, key}, map[string][]Stmt{
+		initial.Name: {
+			arkuiCmpObserve("$lambda_30", "ForEach"),
+			arkuiCmpPop("ForEach"),
+			&Return{},
+		},
+		foreach.Name: {
+			arkUIStep("ForEach", "create"),
+			arkuiCallStmt("this", "forEachUpdateFunction",
+				varExpr("a3"), propExpr("this", "lines"), varExpr("itemGen"), varExpr("$lambda_32"), boolExpr(false), boolExpr(true)),
+			&Return{},
+		},
+		itemGen.Name: {
+			arkuiCmpObserve("$lambda_31", "Text"),
+			arkuiCmpPop("Text"),
+			&Return{},
+		},
+		text.Name: {
+			arkUIStep("Text", "create", varExpr("line")),
+			arkUIStep("Text", "fontSize", intExpr(11)),
+			&Return{},
+		},
+		key.Name: {
+			&Return{Value: &Bin{Op: "+", L: varExpr("a3"), R: varExpr("a4")}},
+		},
+	})
+	want := "  build() {\n" +
+		"    ForEach(this.lines, (line: any) => {\n" +
+		"      Text(line).fontSize(11)\n" +
+		"    }, (line: any, idx: any) => line + idx)\n" +
+		"  }\n"
+	if !strings.Contains(out, want) {
+		t.Fatalf("missing direct ForEach build:\n%s", out)
+	}
+	for _, dropped := range []string{"initialRender(", "$lambda_30(", "itemGen(", "$lambda_32(", "forEachUpdateFunction"} {
+		if strings.Contains(out, dropped) {
+			t.Fatalf("ForEach scaffold %q was not suppressed:\n%s", dropped, out)
+		}
+	}
+}
+
+func TestArkUIBuildForEachListItemDeepRender(t *testing.T) {
+	initial := &abc.Method{ID: 0x41, Name: "initialRender"}
+	foreach := &abc.Method{ID: 0x42, Name: "$lambda_40"}
+	itemGen := &abc.Method{ID: 0x43, Name: "itemGen"}
+	itemCreation := &abc.Method{ID: 0x44, Name: "itemCreation"}
+	itemCreation2 := &abc.Method{ID: 0x45, Name: "itemCreation2"}
+	deep := &abc.Method{ID: 0x46, Name: "deepRenderFunction"}
+	text := &abc.Method{ID: 0x47, Name: "$lambda_41"}
+	key := &abc.Method{ID: 0x48, Name: "$lambda_42"}
+	key.Code = &abc.Code{NumArgs: 5}
+	key.DebugInfo = &abc.DebugInfo{Locals: []abc.LocalVariable{
+		{Name: "item", Register: 3},
+		{Name: "idx", Register: 4},
+	}}
+	deepCreate := func() *ExprStmt {
+		return &ExprStmt{Value: &Call{
+			Callee: &Prop{Obj: varExpr("ListItem"), Name: "create"},
+			Args:   []Expr{varExpr("deepRenderFunction"), boolExpr(true)},
+		}}
+	}
+	out := arkuiRenderFixture(t, []*abc.Method{initial, foreach, itemGen, itemCreation, itemCreation2, deep, text, key}, map[string][]Stmt{
+		initial.Name: {
+			arkuiCmpObserve("$lambda_40", "ForEach"),
+			arkuiCmpPop("ForEach"),
+			&Return{},
+		},
+		foreach.Name: {
+			arkUIStep("ForEach", "create"),
+			arkuiCallStmt("this", "forEachUpdateFunction",
+				varExpr("a3"), propExpr("this", "lines"), varExpr("itemGen"), varExpr("$lambda_42"), boolExpr(false), boolExpr(true)),
+			&Return{},
+		},
+		itemGen.Name: {
+			arkuiCmpObserve("itemCreation2", "ListItem"),
+			arkuiCmpPop("ListItem"),
+			&Return{},
+		},
+		itemCreation.Name:  {deepCreate(), &Return{}},
+		itemCreation2.Name: {deepCreate(), &Return{}},
+		deep.Name: {
+			&ExprStmt{Value: &Call{
+				Callee: varExpr("itemCreation"),
+				Args:   []Expr{varExpr("a3"), varExpr("a4")},
+			}},
+			arkuiCmpObserve("$lambda_41", "Text"),
+			arkuiCmpPop("Text"),
+			arkuiCmpPop("ListItem"),
+			&Return{},
+		},
+		text.Name: {
+			arkUIStep("Text", "create", varExpr("item")),
+			arkUIStep("Text", "fontSize", intExpr(11)),
+			&Return{},
+		},
+		key.Name: {
+			&Return{Value: varExpr("a4")},
+		},
+	})
+	if strings.Contains(out, "itemCreation.") {
+		t.Fatalf("deep-render wrapper emitted as attribute:\n%s", out)
+	}
+	want := "  build() {\n" +
+		"    ForEach(this.lines, (item: any) => {\n" +
+		"      ListItem() {\n" +
+		"        Text(item).fontSize(11)\n" +
+		"      }\n" +
+		"    }, (item: any, idx: any) => idx)\n" +
+		"  }\n"
+	if !strings.Contains(out, want) {
+		t.Fatalf("missing ListItem deep-render ForEach build:\n%s", out)
+	}
+	for _, dropped := range []string{"itemGen(", "itemCreation(", "itemCreation2(", "deepRenderFunction("} {
+		if strings.Contains(out, dropped) {
+			t.Fatalf("deep-render scaffold %q was not suppressed:\n%s", dropped, out)
+		}
+	}
+}
+
+func TestArkUIBuildIfBlock(t *testing.T) {
+	initial := &abc.Method{ID: 0x41, Name: "initialRender"}
+	ifLambda := &abc.Method{ID: 0x42, Name: "$lambda_50"}
+	thenBranch := &abc.Method{ID: 0x43, Name: "$lambda_51"}
+	elseBranch := &abc.Method{ID: 0x44, Name: "$lambda_52"}
+	yesText := &abc.Method{ID: 0x45, Name: "$lambda_53"}
+	noText := &abc.Method{ID: 0x46, Name: "$lambda_54"}
+	out := arkuiRenderFixture(t, []*abc.Method{initial, ifLambda, thenBranch, elseBranch, yesText, noText}, map[string][]Stmt{
+		initial.Name: {
+			arkuiCmpObserve("$lambda_50", "If"),
+			arkuiCmpPop("If"),
+			&Return{},
+		},
+		ifLambda.Name: {
+			arkUIStep("If", "create"),
+			&If{
+				Cond: &Un{Op: "!", X: propExpr("this", "show")},
+				Then: []Stmt{arkuiCallStmt("this", "ifElseBranchUpdateFunction", intExpr(1), varExpr("$lambda_52"))},
+				Else: []Stmt{arkuiCallStmt("this", "ifElseBranchUpdateFunction", intExpr(0), varExpr("$lambda_51"))},
+			},
+			&Return{},
+		},
+		thenBranch.Name: {
+			arkuiCmpObserve("$lambda_53", "Text"),
+			arkuiCmpPop("Text"),
+			&Return{},
+		},
+		elseBranch.Name: {
+			arkuiCmpObserve("$lambda_54", "Text"),
+			arkuiCmpPop("Text"),
+			&Return{},
+		},
+		yesText.Name: {
+			arkUIStep("Text", "create", stringExpr("yes")),
+			&Return{},
+		},
+		noText.Name: {
+			arkUIStep("Text", "create", stringExpr("no")),
+			&Return{},
+		},
+	})
+	want := "  build() {\n" +
+		"    if (this.show) {\n" +
+		"      Text(\"yes\")\n" +
+		"    } else {\n" +
+		"      Text(\"no\")\n" +
+		"    }\n" +
+		"  }\n"
+	if !strings.Contains(out, want) {
+		t.Fatalf("missing If block build:\n%s", out)
+	}
+	for _, dropped := range []string{"initialRender(", "$lambda_50(", "$lambda_51(", "$lambda_52(", "ifElseBranchUpdateFunction"} {
+		if strings.Contains(out, dropped) {
+			t.Fatalf("If scaffold %q was not suppressed:\n%s", dropped, out)
+		}
+	}
+}
+
+func TestArkUIBuildMalformedIfStaysFailSafe(t *testing.T) {
+	initial := &abc.Method{ID: 0x41, Name: "initialRender"}
+	ifLambda := &abc.Method{ID: 0x42, Name: "$lambda_3"}
+	out := arkuiRenderFixture(t, []*abc.Method{initial, ifLambda}, map[string][]Stmt{
+		initial.Name: {
+			arkuiCmpObserve("$lambda_3", "If"),
+			arkuiCmpPop("If"),
+			&Return{},
+		},
+		ifLambda.Name: {
+			arkUIStep("If", "create"),
+			&If{
+				Cond: propExpr("this", "show"),
+				Then: []Stmt{arkuiCallStmt("this", "ifElseBranchUpdateFunction", intExpr(0), varExpr("$lambda_missing"))},
+			},
+			&Return{},
+		},
+	})
+	if strings.Contains(out, "  build() {") {
+		t.Fatalf("malformed If lowered to a partial build:\n%s", out)
+	}
+	for _, kept := range []string{"initialRender(", "$lambda_3(", "If.create();"} {
+		if !strings.Contains(out, kept) {
+			t.Fatalf("fail-safe output dropped %q:\n%s", kept, out)
+		}
+	}
+}
+
+func TestArkUIBuildUnsupportedRepeatStaysFailSafe(t *testing.T) {
+	initial := &abc.Method{ID: 0x41, Name: "initialRender"}
+	repeat := &abc.Method{ID: 0x42, Name: "$lambda_3"}
+	out := arkuiRenderFixture(t, []*abc.Method{initial, repeat}, map[string][]Stmt{
+		initial.Name: {
+			arkuiCmpObserve("$lambda_3", "Repeat"),
+			arkuiCmpPop("Repeat"),
+			&Return{},
+		},
+		repeat.Name: {
+			arkUIStep("Repeat", "create"),
+			&Return{},
+		},
+	})
+	if strings.Contains(out, "  build() {") {
+		t.Fatalf("unsupported Repeat component emitted a build:\n%s", out)
+	}
+	for _, kept := range []string{"initialRender(", "Repeat.create();"} {
+		if !strings.Contains(out, kept) {
+			t.Fatalf("fail-safe output dropped %q:\n%s", kept, out)
+		}
 	}
 }
