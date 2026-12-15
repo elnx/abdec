@@ -68,7 +68,9 @@ const (
 	irOpAwait  = "await"  // await expression
 	irOpObject = "object" // object literal
 	irOpArray  = "array"  // array literal
-	irOpMethod = "method" // method/function reference
+	irOpMethod = "method" // method/function reference; entity is irEntityMethod
+	irOpField  = "field"  // field reference; entity is irEntityField
+	irOpClass  = "class"  // class literal reference; entity is irEntityClass
 
 	irOpStoreProp   = "store.prop"   // args[0].name = args[1]
 	irOpStoreIndex  = "store.index"  // args[0][args[1]] = args[2]
@@ -97,6 +99,11 @@ type irInsn struct {
 	reg    uint32
 	expr   Expr
 	effect bool
+
+	// entity is the late-bound declaration behind a method/field/class
+	// reference. It is resolved to a name only at code generation; name and
+	// expr are the safe fallback for an unresolved reference.
+	entity *irEntity
 
 	// src is the bytecode instruction this IR instruction was lifted from, or
 	// nil for synthetic instructions. It keeps diagnostics and tests attached
@@ -201,6 +208,16 @@ func (ir *irMethod) phiUse(incoming []*irValue) {
 func (in *irInsn) setResult(v *irValue) {
 	in.result = v
 	v.Def = in
+}
+
+// fallbackValue stores the legacy expression of an unresolved reference as a
+// plain name when possible, so code generation needs no special case.
+func (in *irInsn) fallbackValue(e Expr) {
+	if v, ok := e.(*Var); ok {
+		in.name = v.Name
+		return
+	}
+	in.expr = e
 }
 
 // effectiveUses returns the uses of v after looking through register copies.

@@ -63,6 +63,7 @@ var irSupportedOps = func() map[string]bool {
 		"newobjrange":           true, "newobjapply": true,
 
 		"definefunc": true, "definemethod": true,
+		"defineclasswithbuffer": true,
 
 		"inc": true, "dec": true, "typeof": true, "instanceof": true,
 		"isin": true, "testin": true,
@@ -457,18 +458,31 @@ func (l *irLifter) arrayValue(e Expr) *irValue {
 	return v
 }
 
-// methodValue records a function/method reference as an entity value. The name
-// comes from the same methodRef helper the old emitter uses, so both backends
-// resolve a reference identically until R2-S adds the class-level name map.
-func (l *irLifter) methodValue(e Expr, src *isa.Inst) *irValue {
-	in := l.add(irOpMethod, src)
-	if v, ok := e.(*Var); ok {
-		in.name = v.Name
+// methodValue records a function/method reference as a late-bound entity. The
+// source name is resolved at code generation through the same method-name cache
+// the class definitions use, so a reference always matches its definition.
+// When the method operand cannot be resolved, the legacy methodRef value (a
+// sanitized name or "$func") is kept as a safe fallback.
+func (l *irLifter) methodValue(in *isa.Inst) *irValue {
+	irin := l.add(irOpMethod, in)
+	if ent := l.d.irMethodEntityFor(in); ent != nil {
+		irin.entity = ent
 	} else {
-		in.expr = e
+		irin.fallbackValue(l.d.methodRef(in))
 	}
 	v := l.newValue()
-	l.bind(in, v)
+	l.bind(irin, v)
+	return v
+}
+
+// classValue records a class reference that irClassEntityFor proved from the
+// defineclasswithbuffer operands. Its entity is resolved like a method
+// reference, at code generation.
+func (l *irLifter) classValue(ent *irEntity, in *isa.Inst) *irValue {
+	irin := l.add(irOpClass, in)
+	irin.entity = ent
+	v := l.newValue()
+	l.bind(irin, v)
 	return v
 }
 
@@ -816,6 +830,9 @@ func (l *irLifter) lift(in *isa.Inst) bool {
 		l.acc = l.arrayValue(l.d.literalArray(firstID(l.d, in)))
 
 	case "ldobjbyname":
+		// The receiver's static type is unknown and the field operand is a
+		// dynamic string, so this stays a property read. No irEntityField is
+		// invented; see ir_entity.go.
 		obj := l.acc
 		if len(regs) > 0 {
 			obj = l.readReg(regs[0])
@@ -987,7 +1004,16 @@ func (l *irLifter) lift(in *isa.Inst) bool {
 		l.acc = l.newObject(l.acc, args)
 
 	case "definefunc", "definemethod":
-		l.acc = l.methodValue(l.d.methodRef(in), in)
+		l.acc = l.methodValue(in)
+	case "defineclasswithbuffer":
+		// Keep a class entity only when the constructor operand proves the
+		// class; otherwise fall back to the constructor/method entity exactly
+		// like the legacy emitter.
+		if ent := l.d.irClassEntityFor(in); ent != nil {
+			l.acc = l.classValue(ent, in)
+		} else {
+			l.acc = l.methodValue(in)
+		}
 
 	case "supercallthisrange", "supercallrange":
 		args := l.rangeArgs(regs, imms)

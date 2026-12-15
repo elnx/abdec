@@ -33,6 +33,7 @@ func decompileIR(f *abc.File, m *abc.Method) (*dctx, bool) {
 	if !ok {
 		return nil, false
 	}
+	irOptimize(meth)
 	if !emitIR(d, meth) {
 		return nil, false
 	}

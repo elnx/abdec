@@ -301,15 +301,36 @@ func (e *irEmitter) expr(v *irValue) Expr {
 		return &Index{Obj: e.expr(in.args[0]), Idx: e.expr(in.args[1])}
 	case irOpObject, irOpArray:
 		return in.expr
-	case irOpMethod:
-		if in.name != "" {
-			return varExpr(in.name)
-		}
-		return in.expr
+	case irOpMethod, irOpField, irOpClass:
+		return e.entityExpr(in)
 	case irOpCall, irOpNew, irOpAwait:
 		return e.valueExpr(in)
 	}
 	return undefinedExpr()
+}
+
+// entityExpr renders a method/field/class reference. The name is resolved now,
+// through the dctx method-name cache, so a reference matches its definition.
+// Unresolved entities fall back to the legacy expression or to the same
+// placeholder the old emitter used.
+func (e *irEmitter) entityExpr(in *irInsn) Expr {
+	if name := e.d.irEntityName(in.entity); name != "" {
+		return varExpr(name)
+	}
+	if in.name != "" {
+		return varExpr(in.name)
+	}
+	if in.expr != nil {
+		return in.expr
+	}
+	switch in.op {
+	case irOpClass:
+		return varExpr("$class")
+	case irOpField:
+		return varExpr("$field")
+	default:
+		return varExpr("$func")
+	}
 }
 
 func (e *irEmitter) exprs(values []*irValue) []Expr {

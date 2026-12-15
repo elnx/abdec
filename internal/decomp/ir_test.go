@@ -142,7 +142,7 @@ func TestIRSupportCheckWhitelist(t *testing.T) {
 		{"callruntime.newsendableenv", false},
 		{"callruntime.istrue", true},
 		{"throw.undefinedifholewithname", true},
-		{"defineclasswithbuffer", false},
+		{"defineclasswithbuffer", true},
 		{"newlexenv", false},
 	}
 	for _, tc := range cases {
@@ -172,14 +172,32 @@ func TestIRMethodReferencesStayEntities(t *testing.T) {
 	if !ok {
 		t.Fatal("liftIR failed")
 	}
+	e := &irEmitter{d: d, meth: meth}
 	refs := 0
 	for _, v := range meth.Values {
 		if v.Def == nil || v.Def.op != irOpMethod {
 			continue
 		}
 		refs++
-		if v.Def.name == "" || v.Def.name == "$func" || !want[v.Def.name] {
-			t.Fatalf("method reference resolved to %q", v.Def.name)
+		ent := v.Def.entity
+		if ent == nil || ent.kind != irEntityMethod || ent.method == nil {
+			t.Fatalf("method reference lost its entity: %+v", v.Def)
+		}
+		if v.Def.name != "" || v.Def.expr != nil {
+			t.Fatalf("method reference was resolved at lift time: %+v", v.Def)
+		}
+		name := d.methodRefName(ent.method)
+		if !want[name] {
+			t.Fatalf("method reference resolved to %q", name)
+		}
+		// A reference parsed again from the same method id must use the same
+		// rendered definition name.
+		clone := *ent.method
+		if got := d.methodRefName(&clone); got != name {
+			t.Fatalf("re-parsed method id resolves to %q, want %q", got, name)
+		}
+		if got, wantStmt := StmtsToString([]Stmt{&Return{Value: e.expr(v)}}), "return "+name+";\n"; got != wantStmt {
+			t.Fatalf("reference rendered as:\n%s\nwant:\n%s", got, wantStmt)
 		}
 		if v.Def.src == nil || baseMnemonic(v.Def.src.Insn.Mnemonic) != "definefunc" {
 			t.Fatalf("method reference lost its source instruction: %+v", v.Def.src)
@@ -187,6 +205,39 @@ func TestIRMethodReferencesStayEntities(t *testing.T) {
 	}
 	if refs == 0 {
 		t.Fatal("no method references lifted")
+	}
+}
+
+// TestIREntityFallbacks covers the safe names used when an entity has no parsed
+// declaration, plus the explicit field/class node kinds.
+func TestIREntityFallbacks(t *testing.T) {
+	d := newTestDctx()
+	meth := newIRMethod(d.f, d.m)
+	e := &irEmitter{d: d, meth: meth}
+
+	render := func(op string, ent *irEntity, name string) string {
+		in := meth.append(op, nil)
+		in.entity = ent
+		in.name = name
+		v := meth.newValue()
+		in.setResult(v)
+		return StmtsToString([]Stmt{&Return{Value: e.expr(v)}})
+	}
+
+	if got := render(irOpClass, irClassEntity(&abc.Class{Name: "Widget"}, ""), ""); got != "return Widget;\n" {
+		t.Fatalf("class entity rendered as %q", got)
+	}
+	if got := render(irOpClass, &irEntity{kind: irEntityClass}, ""); got != "return $class;\n" {
+		t.Fatalf("unknown class entity rendered as %q", got)
+	}
+	if got := render(irOpMethod, irMethodEntity(&abc.Method{ID: 0x99, Name: "lost"}), ""); got != "return lost;\n" {
+		t.Fatalf("method entity with unknown class rendered as %q", got)
+	}
+	if got := render(irOpField, irFieldEntity(&abc.Field{Name: "count"}), ""); got != "return count;\n" {
+		t.Fatalf("field entity rendered as %q", got)
+	}
+	if got := render(irOpMethod, nil, "$func"); got != "return $func;\n" {
+		t.Fatalf("unresolved method fallback rendered as %q", got)
 	}
 }
 
@@ -630,5 +681,291 @@ func TestIRBranchScopedTempNotEscaping(t *testing.T) {
 	}
 	if _, ok := d.need["$t0"]; ok {
 		t.Fatal("branch-scoped temporary escaped into the method declarations")
+	}
+}
+
+// irTestCopy appends a synthetic register/accumulator copy to meth.
+func irTestCopy(meth *irMethod, src *irValue) *irValue {
+	in := meth.append(irOpCopy, nil)
+	in.use(src)
+	v := meth.newValue()
+	v.ordered = src.ordered
+	in.setResult(v)
+	return v
+}
+
+// irTestBlockCopy appends a copy instruction to block b.
+func irTestBlockCopy(meth *irMethod, b *irBlock, src *irValue) *irValue {
+	in := &irInsn{index: meth.nextInsn, op: irOpCopy}
+	meth.nextInsn++
+	in.use(src)
+	v := meth.newValue()
+	v.ordered = src.ordered
+	in.setResult(v)
+	b.Insns = append(b.Insns, in)
+	return v
+}
+
+// TestIROptCopyChainCollapses exercises copy propagation through a chain and
+// verifies the surviving return uses the original value.
+func TestIROptCopyChainCollapses(t *testing.T) {
+	d := newTestDctx()
+	meth := newIRMethod(d.f, d.m)
+
+	base := irTestConst(meth, intExpr(1))
+	first := irTestCopy(meth, base)
+	second := irTestCopy(meth, first)
+	ret := meth.append(irOpReturn, nil)
+	ret.effect = true
+	ret.use(second)
+
+	irOptimize(meth)
+
+	if first.Def != nil || second.Def != nil {
+		t.Fatalf("copy instructions survived: first=%+v second=%+v", first.Def, second.Def)
+	}
+	if len(ret.args) != 1 || ret.args[0] != base {
+		t.Fatalf("return argument = %+v, want base value %d", ret.args, base.ID)
+	}
+	if len(base.Uses) != 1 || base.Uses[0] != ret {
+		t.Fatalf("base uses = %+v, want the return", base.Uses)
+	}
+	if got, want := len(meth.Blocks[0].Insns), 2; got != want {
+		t.Fatalf("block instructions = %d, want %d", got, want)
+	}
+	if !emitIR(d, meth) {
+		t.Fatal("emitIR failed")
+	}
+	if got, want := StmtsToString(d.stmts), "return 1;\n"; got != want {
+		t.Fatalf("output:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// TestIROptDeadPureValueRemoved checks that dead arithmetic and its dead
+// operands disappear while the live value remains.
+func TestIROptDeadPureValueRemoved(t *testing.T) {
+	d := newTestDctx()
+	meth := newIRMethod(d.f, d.m)
+
+	a := irTestConst(meth, intExpr(1))
+	b := irTestConst(meth, intExpr(2))
+	add := meth.append(irOpBin, nil)
+	add.name = "+"
+	add.use(a)
+	add.use(b)
+	dead := meth.newValue()
+	add.setResult(dead)
+
+	live := irTestConst(meth, intExpr(3))
+	ret := meth.append(irOpReturn, nil)
+	ret.effect = true
+	ret.use(live)
+
+	irOptimize(meth)
+
+	if dead.Def != nil {
+		t.Fatalf("dead arithmetic survived: %+v", add)
+	}
+	if a.Def != nil || b.Def != nil {
+		t.Fatalf("dead operands survived")
+	}
+	if len(meth.Blocks[0].Insns) != 2 {
+		t.Fatalf("block instructions = %d, want const+return", len(meth.Blocks[0].Insns))
+	}
+	if len(live.Uses) != 1 || live.Uses[0] != ret {
+		t.Fatalf("live value uses = %+v", live.Uses)
+	}
+}
+
+// TestIROptKeepsEffectsAndOrderedReads verifies calls and property reads are
+// never dropped even when their results are unused.
+func TestIROptKeepsEffectsAndOrderedReads(t *testing.T) {
+	d := newTestDctx()
+	meth := newIRMethod(d.f, d.m)
+
+	callee := irTestConst(meth, varExpr("f"))
+	call := meth.append(irOpCall, nil)
+	call.effect = true
+	call.use(callee)
+	callValue := meth.newValue()
+	call.setResult(callValue)
+
+	obj := irTestConst(meth, varExpr("obj"))
+	prop := meth.append(irOpProp, nil)
+	prop.name = "p"
+	prop.use(obj)
+	propValue := meth.newValue()
+	propValue.ordered = true
+	prop.setResult(propValue)
+
+	ret := meth.append(irOpReturn, nil)
+	ret.effect = true
+
+	irOptimize(meth)
+
+	if call.result != callValue || callValue.Def != call {
+		t.Fatalf("effectful call was removed")
+	}
+	if prop.result != propValue || propValue.Def != prop {
+		t.Fatalf("ordered property read was removed")
+	}
+	if callee.Def == nil || obj.Def == nil {
+		t.Fatalf("operands of kept instructions were removed")
+	}
+}
+
+// TestIROptPhiIncomingCopy covers a copy flowing into a Phi: the incoming list
+// is rewritten and the copy removed.
+func TestIROptPhiIncomingCopy(t *testing.T) {
+	d := newTestDctx()
+	meth := newIRMethod(d.f, d.m)
+
+	base := irTestConst(meth, intExpr(7))
+	copied := irTestCopy(meth, base)
+	b := meth.Blocks[0]
+	phiValue := meth.newValue()
+	phi := &irPhi{Result: phiValue, Incoming: []*irValue{copied, base}, Reg: 2}
+	b.Phis = append(b.Phis, phi)
+	meth.phiUse(phi.Incoming)
+	ret := meth.append(irOpReturn, nil)
+	ret.effect = true
+	ret.use(phiValue)
+
+	irOptimize(meth)
+
+	if len(phi.Incoming) != 2 || phi.Incoming[0] != base || phi.Incoming[1] != base {
+		t.Fatalf("phi incoming = %+v, want both base", phi.Incoming)
+	}
+	if copied.Def != nil {
+		t.Fatalf("incoming copy survived")
+	}
+	if len(b.Phis) != 1 || b.Phis[0] != phi {
+		t.Fatalf("phi was dropped: %+v", b.Phis)
+	}
+	if len(base.Uses) == 0 {
+		t.Fatal("phi incoming use marker was lost")
+	}
+	for _, u := range base.Uses {
+		if u.op != irOpPhi {
+			t.Fatalf("unexpected base use %q", u.op)
+		}
+	}
+}
+
+// TestIROptBranchConditionRendersThroughCopy verifies a copied branch condition
+// is propagated and the region emitter still renders it.
+func TestIROptBranchConditionRendersThroughCopy(t *testing.T) {
+	root := &region{
+		kind: regionSeq, lo: 0, hi: 4,
+		children: []*region{
+			{
+				kind: regionIf, lo: 0, hi: 3, cond: 0, join: 3,
+				head: &region{kind: regionBlock, lo: 0, hi: 1},
+				then: &region{kind: regionBlock, lo: 2, hi: 3},
+				els:  &region{kind: regionBlock, lo: 1, hi: 2},
+			},
+			{kind: regionBlock, lo: 3, hi: 4},
+		},
+	}
+	d := irTestRegionCtx(4, root)
+	meth := newIRMethod(d.f, d.m)
+	meth.Blocks = nil
+	b0 := irTestBlock(meth, 0)
+	b1 := irTestBlock(meth, 1)
+	b2 := irTestBlock(meth, 2)
+	b3 := irTestBlock(meth, 3)
+
+	cond := irTestBlockConst(meth, b0, boolExpr(true))
+	condCopy := irTestBlockCopy(meth, b0, cond)
+	b0.Cond = condCopy
+	b0.Target = 2
+	irTestEdge(b0, b2)
+	irTestEdge(b0, b1)
+	irTestEdge(b1, b3)
+	irTestEdge(b2, b3)
+
+	value := irTestBlockConst(meth, b3, intExpr(1))
+	ret := &irInsn{index: meth.nextInsn, op: irOpReturn, effect: true}
+	meth.nextInsn++
+	ret.use(value)
+	b3.Insns = append(b3.Insns, ret)
+
+	irOptimize(meth)
+
+	if b0.Cond != cond {
+		t.Fatalf("branch condition = %+v, want the original value", b0.Cond)
+	}
+	if condCopy.Def != nil {
+		t.Fatal("condition copy survived")
+	}
+	if !emitIR(d, meth) {
+		t.Fatal("emitIR failed")
+	}
+	if got := StmtsToString(d.stmts); !strings.Contains(got, "if (true)") {
+		t.Fatalf("branch condition was lost:\n%s", got)
+	}
+}
+
+// TestIROptDeadPhiRemoved verifies an unused Phi disappears together with the
+// values that only fed it.
+func TestIROptDeadPhiRemoved(t *testing.T) {
+	d := newTestDctx()
+	meth := newIRMethod(d.f, d.m)
+
+	a := irTestConst(meth, intExpr(1))
+	b := irTestConst(meth, intExpr(2))
+	phiValue := meth.newValue()
+	phi := &irPhi{Result: phiValue, Incoming: []*irValue{a, b}, Reg: 3}
+	meth.Blocks[0].Phis = append(meth.Blocks[0].Phis, phi)
+	meth.phiUse(phi.Incoming)
+
+	ret := meth.append(irOpReturn, nil)
+	ret.effect = true
+
+	irOptimize(meth)
+
+	if len(meth.Blocks[0].Phis) != 0 {
+		t.Fatalf("dead Phi survived: %+v", meth.Blocks[0].Phis)
+	}
+	if a.Def != nil || b.Def != nil {
+		t.Fatalf("values feeding the dead Phi survived")
+	}
+	if len(meth.Blocks[0].Insns) != 1 || meth.Blocks[0].Insns[0] != ret {
+		t.Fatalf("unexpected surviving instructions: %+v", meth.Blocks[0].Insns)
+	}
+}
+
+// TestIROptDeadPhiWithOrderedIncomingKept keeps an unused Phi when dropping it
+// would drop an observable property read on the predecessor edge.
+func TestIROptDeadPhiWithOrderedIncomingKept(t *testing.T) {
+	d := newTestDctx()
+	meth := newIRMethod(d.f, d.m)
+
+	obj := irTestConst(meth, varExpr("obj"))
+	prop := meth.append(irOpProp, nil)
+	prop.name = "p"
+	prop.use(obj)
+	value := meth.newValue()
+	value.ordered = true
+	prop.setResult(value)
+
+	phiValue := meth.newValue()
+	phi := &irPhi{Result: phiValue, Incoming: []*irValue{value}, Reg: 3}
+	meth.Blocks[0].Phis = append(meth.Blocks[0].Phis, phi)
+	meth.phiUse(phi.Incoming)
+
+	ret := meth.append(irOpReturn, nil)
+	ret.effect = true
+
+	irOptimize(meth)
+
+	if len(meth.Blocks[0].Phis) != 1 {
+		t.Fatalf("Phi carrying an ordered read was dropped")
+	}
+	if prop.result != value || value.Def != prop {
+		t.Fatalf("ordered read was dropped")
+	}
+	if len(value.Uses) == 0 {
+		t.Fatal("ordered read lost its Phi use marker")
 	}
 }
