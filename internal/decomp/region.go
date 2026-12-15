@@ -170,12 +170,64 @@ func (b *regionBuilder) parseLoop(l *loop) *region {
 	return &region{kind: regionLoop, lo: l.header, hi: l.end, loop: l, body: body}
 }
 
+// blockEndsConditional reports whether reachable block i ends in a
+// conditional jump. It lets the region if emitter leave short-circuit chains
+// and switch dispatch heads to their recovery passes.
+func (c *cfg) blockEndsConditional(i int) bool {
+	if c == nil || i < 0 || i >= len(c.blocks) || !c.reachable[i] {
+		return false
+	}
+	b := c.blocks[i]
+	if len(b.insts) == 0 {
+		return false
+	}
+	last := b.insts[len(b.insts)-1]
+	return last.Insn != nil && last.Insn.Jump && last.Insn.Cond
+}
+
+// blockEndsTerminal reports whether reachable block i ends in a return,
+// throw, or rethrow, so a guard that falls through to it needs no join.
+func (c *cfg) blockEndsTerminal(i int) bool {
+	if c == nil || i < 0 || i >= len(c.blocks) || !c.reachable[i] {
+		return false
+	}
+	b := c.blocks[i]
+	if len(b.insts) == 0 {
+		return false
+	}
+	return isTerminator(b.insts[len(b.insts)-1])
+}
+
+// inProtectedRange reports whether block i belongs to a try-protected range or
+// a handler body. Those blocks are emitted through the try/catch machinery, so
+// the region rebuild must not structure conditionals that cross them.
+func (c *cfg) inProtectedRange(i int) bool {
+	if c == nil {
+		return false
+	}
+	for ti := range c.tries {
+		tr := &c.tries[ti]
+		if tr.blockStart >= 0 && i >= tr.blockStart && i < tr.blockEnd {
+			return true
+		}
+	}
+	for _, h := range c.handlers {
+		if h.start >= 0 && i >= h.start && i < h.end {
+			return true
+		}
+	}
+	return false
+}
+
 // parseIf builds a conditional node. The target successor is `then` and the
 // fallthrough successor is `els`; whichever edge lands on the join has no arm.
 // The join is the immediate postdominator, and it may equal hi: a loop exit is
-// a legal join for the guard that ends the loop range. Anything else (a
-// successor outside the range, a backward conditional edge, an unusable join)
-// is not provably structured and falls back to an opaque region.
+// a legal join for the guard that ends the loop range. An early-exit guard
+// whose unusable join is explained by a terminal fallthrough block is also
+// structured: the terminal block is the only arm and the target is the
+// continuation. Anything else (a successor outside the range, a backward
+// conditional edge, an unusable join) is not provably structured and falls
+// back to an opaque region.
 func (b *regionBuilder) parseIf(i, hi int) *region {
 	blk := b.c.blocks[i]
 	last := blk.insts[len(blk.insts)-1]
@@ -189,10 +241,10 @@ func (b *regionBuilder) parseIf(i, hi int) *region {
 	}
 	join := b.c.ipdom[i]
 	if join <= i || join > hi {
-		return nil
+		return b.parseEarlyExit(i, f, t, hi)
 	}
 	if t > join {
-		return nil
+		return b.parseEarlyExit(i, f, t, hi)
 	}
 	var thenR, elsR *region
 	switch {
@@ -213,6 +265,23 @@ func (b *regionBuilder) parseIf(i, hi int) *region {
 	b.claim(i)
 	head := &region{kind: regionBlock, lo: i, hi: i + 1}
 	return &region{kind: regionIf, lo: i, hi: join, head: head, cond: i, then: thenR, els: elsR, join: join}
+}
+
+// parseEarlyExit builds the guard shape in which the fallthrough successor is
+// a terminal block and the taken target is its immediate successor. The guard
+// owns only the condition and the terminal block; the target stays with the
+// enclosing range, which is why the node ends at t and treats t as its join.
+func (b *regionBuilder) parseEarlyExit(i, f, t, hi int) *region {
+	if t != f+1 || f >= hi || !b.c.blockEndsTerminal(f) {
+		return nil
+	}
+	if b.c.inProtectedRange(i) || b.c.inProtectedRange(f) {
+		return nil
+	}
+	elsR := b.parse(f, t)
+	b.claim(i)
+	head := &region{kind: regionBlock, lo: i, hi: i + 1}
+	return &region{kind: regionIf, lo: i, hi: t, head: head, cond: i, els: elsR, join: t}
 }
 
 // parseTry builds a try node from the exception table. The protected body is

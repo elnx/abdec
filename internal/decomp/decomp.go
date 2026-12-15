@@ -658,39 +658,16 @@ func (d *dctx) emitConditional(b *block, i, hi int, lp *loop, last isa.Inst) int
 	base := d.env.clone()
 	base.acc = varExpr(accName)
 
-	captureBranch := func(fn func()) []Stmt {
-		d.env = base.clone()
-		saved := d.stmts
-		d.stmts = nil
-		fn()
-		if !endsTerminal(d.stmts) {
-			for _, rr := range scope(regs) {
-				name := d.regName(rr)
-				cur, ok := d.env.reg[rr]
-				if ok && !isVar(cur, name) {
-					d.stmts = append(d.stmts, &Assign{Target: varExpr(name), Value: cur})
-					d.env.reg[rr] = varExpr(name)
-				}
-			}
-			if d.env.acc != nil && !isVar(d.env.acc, accName) {
-				d.stmts = append(d.stmts, &Assign{Target: varExpr(accName), Value: d.env.acc})
-			}
-		}
-		out := d.stmts
-		d.stmts = saved
-		return out
-	}
-
 	var thenStmts, elseStmts []Stmt
 	if t == join {
-		thenStmts = captureBranch(func() { d.emitRange(f, join, lp) })
+		thenStmts = d.captureBranch(regs, accName, base, func() { d.emitRange(f, join, lp) })
 		d.emit(&If{Cond: negate(cond), Then: thenStmts})
 	} else if f == join {
-		thenStmts = captureBranch(func() { d.emitRange(t, join, lp) })
+		thenStmts = d.captureBranch(regs, accName, base, func() { d.emitRange(t, join, lp) })
 		d.emit(&If{Cond: cond, Then: thenStmts})
 	} else {
-		thenStmts = captureBranch(func() { d.emitRange(t, join, lp) })
-		elseStmts = captureBranch(func() { d.emitRange(f, join, lp) })
+		thenStmts = d.captureBranch(regs, accName, base, func() { d.emitRange(t, join, lp) })
+		elseStmts = d.captureBranch(regs, accName, base, func() { d.emitRange(f, join, lp) })
 		d.emit(&If{Cond: cond, Then: thenStmts, Else: elseStmts})
 	}
 	for r := range regs {
@@ -733,6 +710,33 @@ func (d *dctx) take() []Stmt {
 	s := d.stmts
 	d.stmts = nil
 	return s
+}
+
+// captureBranch emits one arm of a conditional from a cloned base environment
+// and returns its statements. A non-terminal arm writes the registers and the
+// accumulator it changed back to their canonical names before merging at the
+// join; a terminal arm never reaches the join and needs no writeback.
+func (d *dctx) captureBranch(regs map[uint32]bool, accName string, base *env, fn func()) []Stmt {
+	d.env = base.clone()
+	saved := d.stmts
+	d.stmts = nil
+	fn()
+	if !endsTerminal(d.stmts) {
+		for _, rr := range scope(regs) {
+			name := d.regName(rr)
+			cur, ok := d.env.reg[rr]
+			if ok && !isVar(cur, name) {
+				d.stmts = append(d.stmts, &Assign{Target: varExpr(name), Value: cur})
+				d.env.reg[rr] = varExpr(name)
+			}
+		}
+		if d.env.acc != nil && !isVar(d.env.acc, accName) {
+			d.stmts = append(d.stmts, &Assign{Target: varExpr(accName), Value: d.env.acc})
+		}
+	}
+	out := d.stmts
+	d.stmts = saved
+	return out
 }
 
 func (d *dctx) materialize(regs map[uint32]bool) {
