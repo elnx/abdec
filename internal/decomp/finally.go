@@ -1,5 +1,7 @@
 package decomp
 
+import "maps"
+
 import "strings"
 
 // ArkTS lowers a finally block into a catch-all handler that runs the cleanup
@@ -579,9 +581,7 @@ func finallyStmtFreeException(s Stmt, bound map[string]bool) bool {
 			inner := bound
 			if c.Param != "" && !bound[c.Param] {
 				inner = make(map[string]bool, len(bound)+1)
-				for k, v := range bound {
-					inner[k] = v
-				}
+				maps.Copy(inner, bound)
 				inner[c.Param] = true
 			}
 			if finallyFreeException(c.Body, inner) {
@@ -650,9 +650,7 @@ func finallyExprFreeException(e Expr, bound map[string]bool) bool {
 		inner := bound
 		if len(x.Params) > 0 {
 			inner = make(map[string]bool, len(bound)+len(x.Params))
-			for k, v := range bound {
-				inner[k] = v
-			}
+			maps.Copy(inner, bound)
 			for _, p := range x.Params {
 				inner[p] = true
 			}
