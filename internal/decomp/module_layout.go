@@ -111,6 +111,12 @@ func parseModuleMethod(m *abc.Method) moduleMethodInfo {
 	case strings.HasPrefix(n, "#*@"):
 		return moduleMethodInfo{kind: moduleMethodTopAnon}
 	case strings.HasPrefix(n, "#*#"):
+		if i := strings.LastIndexByte(n, '#'); i >= 0 {
+			suffix := strings.TrimLeft(n[i+1:], "^")
+			if !hasIdentRune(suffix) {
+				return moduleMethodInfo{kind: moduleMethodTopAnon}
+			}
+		}
 		return moduleMethodInfo{kind: moduleMethodTopNamed}
 	default:
 		return moduleMethodInfo{kind: moduleMethodOrdinary}
@@ -216,7 +222,7 @@ func buildModuleLayout(c *abc.Class, refs map[uint32]map[uint32]bool) moduleLayo
 			break
 		}
 	}
-	markReachableTopLambdas(c, tops, groups, refs)
+	markReachableTopLambdas(c, tops, groups, refs, false)
 	layout.tops = tops
 	layout.groups = groups
 	return layout
@@ -225,7 +231,7 @@ func buildModuleLayout(c *abc.Class, refs map[uint32]map[uint32]bool) moduleLayo
 // markReachableTopLambdas keeps top-level lambdas that are reachable from a
 // named top-level function, a class-group method, or the module initializer.
 // Unreferenced compiler-only lambdas stay out of the rendered output.
-func markReachableTopLambdas(c *abc.Class, tops []moduleTopEntry, groups []moduleClassGroup, refs map[uint32]map[uint32]bool) {
+func markReachableTopLambdas(c *abc.Class, tops []moduleTopEntry, groups []moduleClassGroup, refs map[uint32]map[uint32]bool, suppressMain bool) {
 	if len(tops) == 0 || len(refs) == 0 {
 		return
 	}
@@ -252,9 +258,11 @@ func markReachableTopLambdas(c *abc.Class, tops []moduleTopEntry, groups []modul
 			}
 		}
 	}
-	for _, m := range c.Methods {
-		if m != nil && m.ID != 0 && m.Name == "func_main_0" {
-			seed[m.ID] = true
+	if !suppressMain {
+		for _, m := range c.Methods {
+			if m != nil && m.ID != 0 && m.Name == "func_main_0" {
+				seed[m.ID] = true
+			}
 		}
 	}
 	reachable := map[uint32]bool{}
@@ -324,8 +332,17 @@ func moduleMethodRefs(f *abc.File, c *abc.Class) map[uint32]map[uint32]bool {
 	return refs
 }
 
-func moduleLayoutForFile(f *abc.File, c *abc.Class) moduleLayout {
-	return buildModuleLayout(c, moduleMethodRefs(f, c))
+func moduleLayoutForFile(f *abc.File, c *abc.Class, suppressMain bool) moduleLayout {
+	layout := buildModuleLayout(c, moduleMethodRefs(f, c))
+	if suppressMain {
+		for i := range layout.tops {
+			if !layout.tops[i].named {
+				layout.tops[i].reachable = false
+			}
+		}
+		markReachableTopLambdas(c, layout.tops, layout.groups, moduleMethodRefs(f, c), true)
+	}
+	return layout
 }
 
 // moduleClassMethodNames maps every rendered method of one record to the name
@@ -425,7 +442,7 @@ func stripInlineModuleExports(exports []abc.ModuleExport, inline map[string]bool
 
 // renderModuleRecord renders one ABC record using its module layout.
 func renderModuleRecord(b *strings.Builder, f *abc.File, c *abc.Class, seen map[string]int, cache *methodCache, stats *groupBuild, exportedLocals map[string]bool, inlineExports map[string]bool) {
-	layout := moduleLayoutForFile(f, c)
+	layout := moduleLayoutForFile(f, c, arkuiSuppressModuleMain(f, c, cache))
 	renderModuleLayout(b, f, c, layout, seen, cache, stats, exportedLocals, inlineExports)
 }
 
