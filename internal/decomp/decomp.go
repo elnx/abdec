@@ -22,7 +22,10 @@ const maxEmitDepth = 1024
 type Result struct {
 	Stmts []Stmt
 	Decls []string // locals that must be declared at function entry
-	Notes []string
+	// DeclTypes maps a name in Decls to the declared type recovered from the
+	// method's debug info. Names without an entry are rendered as any.
+	DeclTypes map[string]string
+	Notes     []string
 }
 
 type env struct {
@@ -98,6 +101,9 @@ type dctx struct {
 	// join that the enclosing walk or an exception region owns. See
 	// ownedByEnclosingRange.
 	ranges []emitRangeSpan
+	// debug holds the stable source name and type of local registers recovered
+	// from the method's debug info; see debug_names.go.
+	debug *debugLocals
 }
 
 // emitRangeSpan records one active emitRange span [lo,hi).
@@ -119,10 +125,18 @@ func Method(f *abc.File, m *abc.Method) (res *Result, err error) {
 	d := decompileMethod(f, m)
 	runPostPasses(d)
 	res = &Result{Stmts: d.stmts, Notes: d.notes}
-	var decls []string
+	res.Decls, res.DeclTypes = d.resultDecls()
+	return res, nil
+}
+
+// resultDecls lists the locals the renderer must declare at function entry and
+// the debug type recovered for each one. A register that already declared
+// itself from a Let statement in the body is not listed again.
+func (d *dctx) resultDecls() (decls []string, declTypes map[string]string) {
+	m := d.m
+	var regs []int
 	// Argument registers (r >= NumVRegs) are bound by the renderer from the
 	// method signature; only locals need declarations here.
-	var regs []int
 	for r := range d.used {
 		if r < m.Code.NumVRegs {
 			regs = append(regs, int(r))
@@ -130,9 +144,16 @@ func Method(f *abc.File, m *abc.Method) (res *Result, err error) {
 	}
 	sort.Ints(regs)
 	for _, r := range regs {
-		n := regName(m, uint32(r))
-		if !d.decls[n] {
-			decls = appendUnique(decls, n)
+		n := d.regName(uint32(r))
+		if d.decls[n] {
+			continue
+		}
+		decls = appendUnique(decls, n)
+		if typ := d.debugType(uint32(r)); typ != "" {
+			if declTypes == nil {
+				declTypes = map[string]string{}
+			}
+			declTypes[n] = typ
 		}
 	}
 	for n := range d.need {
@@ -141,8 +162,7 @@ func Method(f *abc.File, m *abc.Method) (res *Result, err error) {
 		}
 	}
 	sort.Strings(decls)
-	res.Decls = decls
-	return res, nil
+	return decls, declTypes
 }
 
 // newDctx prepares a decompilation context for one emission pass. Each pass
@@ -150,6 +170,8 @@ func Method(f *abc.File, m *abc.Method) (res *Result, err error) {
 func newDctx(f *abc.File, m *abc.Method) *dctx {
 	c := buildCFG(f, m.Code.Bytes, m.Code.TryBlocks)
 	regions := buildRegionTree(c)
+	moduleName := collectModuleNames(f, m)
+	localNames := collectLocalModuleNames(f, m)
 	return &dctx{
 		f:             f,
 		m:             m,
@@ -165,10 +187,29 @@ func newDctx(f *abc.File, m *abc.Method) *dctx {
 		tryEmitted:    make([]bool, len(m.Code.TryBlocks)),
 		handled:       map[int]bool{},
 		definedLabels: map[string]bool{},
-		moduleName:    collectModuleNames(f, m),
-		localNames:    collectLocalModuleNames(f, m),
+		moduleName:    moduleName,
+		localNames:    localNames,
 		exportNames:   collectExportNames(f, m),
+		debug:         buildDebugLocals(m, debugReservedNames(moduleName, localNames)),
 	}
+}
+
+// debugReservedNames lists the identifiers the method refers to from its
+// enclosing scope. A debug local must not take one of them: its declaration is
+// hoisted to function entry, so it would shadow the outer binding.
+func debugReservedNames(moduleName, localName map[uint8]string) map[string]bool {
+	if len(moduleName) == 0 && len(localName) == 0 {
+		return nil
+	}
+	out := make(map[string]bool, len(moduleName)+len(localName))
+	for _, m := range []map[uint8]string{moduleName, localName} {
+		for _, name := range m {
+			if name != "" {
+				out[name] = true
+			}
+		}
+	}
+	return out
 }
 
 // decompileMethod emits the method body with block labels. A backward label
@@ -307,7 +348,18 @@ func collectExportNames(f *abc.File, m *abc.Method) map[uint8]string {
 	return out
 }
 
-func (d *dctx) regName(r uint32) string { return regName(d.m, r) }
+// regName renders register r. A local register keeps the source name recovered
+// from debug info when that name is stable for the whole method; every other
+// register keeps its vN/aN placeholder.
+func (d *dctx) regName(r uint32) string {
+	if name := d.debug.name(r); name != "" {
+		return name
+	}
+	return regName(d.m, r)
+}
+
+// debugType returns the stable debug type of local register r, or "".
+func (d *dctx) debugType(r uint32) string { return d.debug.typ(r) }
 
 func regName(m *abc.Method, r uint32) string {
 	if m.Code != nil && r >= m.Code.NumVRegs {

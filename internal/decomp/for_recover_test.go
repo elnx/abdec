@@ -36,10 +36,12 @@ func TestRecoverForSum(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := StmtsToString(res.Stmts)
+	// The fixture carries debug info, so the loop counter and accumulator are
+	// rendered with their source names (i and s) instead of v8 and v5.
 	for _, want := range []string{
-		"for (v8 = 0; v8 < a4; v8 = Number(v8) + 1) {",
-		"v5 = a3[v8] + v5;",
-		"return v5;",
+		"for (i = 0; i < a4; i = Number(i) + 1) {",
+		"s = a3[i] + s;",
+		"return s;",
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("output missing %q:\n%s", want, got)
@@ -48,10 +50,10 @@ func TestRecoverForSum(t *testing.T) {
 	if strings.Contains(got, "while (") {
 		t.Fatalf("loop was not recovered as a for:\n%s", got)
 	}
-	if n := strings.Count(got, "v8 = Number(v8) + 1"); n != 1 {
+	if n := strings.Count(got, "i = Number(i) + 1"); n != 1 {
 		t.Fatalf("update appears %d times, want 1:\n%s", n, got)
 	}
-	if n := strings.Count(got, "v8 = 0"); n != 1 {
+	if n := strings.Count(got, "i = 0"); n != 1 {
 		t.Fatalf("initializer appears %d times, want 1:\n%s", n, got)
 	}
 	if strings.Contains(got, "v9") || strings.Contains(got, "v10") || strings.Contains(got, "v11") {

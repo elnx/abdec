@@ -62,7 +62,7 @@ func TestRecoverSwitchLeavesOrdinaryIfAlone(t *testing.T) {
 	if strings.Contains(got, "switch") {
 		t.Fatalf("ordinary conditional was rewritten as a switch:\n%s", got)
 	}
-	if !strings.Contains(got, "return v5;") {
+	if !strings.Contains(got, "return s;") {
 		t.Fatalf("sum body lost its return:\n%s", got)
 	}
 }

@@ -39,10 +39,12 @@ func decompileForOfFixture(t *testing.T, name string) string {
 
 func TestForOfIteratorRecovery(t *testing.T) {
 	got := decompileForOfFixture(t, "#*#each")
-	if !strings.Contains(got, "for (const v of a3) {") {
+	// The element register carries the debug name v, so the loop body variable
+	// must be a fresh name to stay distinct from it.
+	if !strings.Contains(got, "for (const v1 of a3) {") {
 		t.Fatalf("for-of not recovered:\n%s", got)
 	}
-	if !strings.Contains(got, "v4 = v + v4;") {
+	if !strings.Contains(got, "s = v1 + s;") {
 		t.Fatalf("loop body lost:\n%s", got)
 	}
 	for _, bad := range []string{"getiterator", "getpropiterator", "getnextpropname", ".call(", ".done", ".next"} {
@@ -60,7 +62,7 @@ func TestForInRecovery(t *testing.T) {
 	if !strings.Contains(got, "for (const $t1 in a3) {") {
 		t.Fatalf("for-in not recovered:\n%s", got)
 	}
-	if !strings.Contains(got, "v4 = a3[$t1] + v4;") {
+	if !strings.Contains(got, "s = a3[$t1] + s;") {
 		t.Fatalf("loop body lost:\n%s", got)
 	}
 	for _, bad := range []string{"getpropiterator", "getnextpropname", "while (true)"} {

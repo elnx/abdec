@@ -495,11 +495,11 @@ func TestReduceTempsOpcodeValueFixture(t *testing.T) {
 // of roll-back temporaries, keep their recovered shape.
 func TestReduceTempsNamedFixtures(t *testing.T) {
 	got := methodOutput(t, "../../testdata/control_flow.abc", "#*#keys")
-	if !strings.Contains(got, "for (const $t1 in a3) {") || !strings.Contains(got, "v4 = a3[$t1] + v4;") {
+	if !strings.Contains(got, "for (const $t1 in a3) {") || !strings.Contains(got, "s = a3[$t1] + s;") {
 		t.Fatalf("for-in recovery changed:\n%s", got)
 	}
 	got = methodOutput(t, "../../testdata/control_flow.abc", "#*#sum")
-	if !strings.Contains(got, "for (v8 = 0; v8 < a4; v8 = Number(v8) + 1) {") {
+	if !strings.Contains(got, "for (i = 0; i < a4; i = Number(i) + 1) {") {
 		t.Fatalf("for recovery changed:\n%s", got)
 	}
 	for _, name := range []string{"#*#andCall", "#*#orCall"} {

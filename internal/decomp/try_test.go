@@ -529,7 +529,7 @@ func TestFinallyProbeEmitsCleanupOnce(t *testing.T) {
 	if strings.Contains(src, "if ($exception != undefined)") {
 		t.Fatalf("rethrow guard leaked into the finally body:\n%s", src)
 	}
-	for _, want := range []string{`log("work")`, `log("caught")`, "return v4;"} {
+	for _, want := range []string{`log("work")`, `log("caught")`, "return result;"} {
 		if !strings.Contains(src, want) {
 			t.Fatalf("missing %q in:\n%s", want, src)
 		}

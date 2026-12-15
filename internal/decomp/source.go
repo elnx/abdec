@@ -960,7 +960,12 @@ func renderMethodBody(b *strings.Builder, f *abc.File, m *abc.Method, cache *met
 				b.WriteString(", ")
 			}
 			b.WriteString(d)
-			b.WriteString(": any")
+			b.WriteString(": ")
+			typ := r.DeclTypes[d]
+			if typ == "" {
+				typ = "any"
+			}
+			b.WriteString(typ)
 		}
 		b.WriteString(";\n")
 	}
