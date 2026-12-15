@@ -8,11 +8,24 @@ import (
 	"github.com/elnx/abdec/internal/isa"
 )
 
-// irSupportedOps is the straight-line whitelist. It names base mnemonics:
-// baseMnemonic strips wide./deprecated. prefixes. It intentionally covers only
-// instructions whose lowering is a local expression or a local store; anything
-// that needs the CFG (branches, loops, try), a lexical/sendable environment,
-// or a runtime helper outside irSupportedRuntime is rejected.
+// irBranchOps lists the conditional jump mnemonics the lifter understands.
+// The semantics mirror d.branchCond: the value returned by the lifter is true
+// when the jump is taken. The strict-null/strict-undefined encodings that
+// d.branchCond does not model are deliberately absent, so such a method stays
+// on the legacy emitter.
+var irBranchOps = map[string]bool{
+	"jnez": true, "jeqz": true, "jstricteqz": true, "jnstricteqz": true,
+	"jeqnull": true, "jnenull": true, "jequndefined": true, "jneundefined": true,
+	"jeq": true, "jne": true, "jlt": true, "jgt": true, "jle": true, "jge": true,
+	"jstricteq": true, "jnstricteq": true,
+}
+
+// irSupportedOps is the acyclic whitelist. It names base mnemonics:
+// baseMnemonic strips wide./deprecated. prefixes. It covers instructions whose
+// lowering is a local expression or a local store, plus the branch mnemonics
+// the CFG-driven lifter consumes. Anything that needs a loop or try structure, a
+// lexical/sendable environment, or a runtime helper outside irSupportedRuntime
+// is rejected.
 var irSupportedOps = func() map[string]bool {
 	m := map[string]bool{
 		"nop": true,
@@ -67,6 +80,12 @@ var irSupportedOps = func() map[string]bool {
 	for op := range unaryOps {
 		m[op] = true
 	}
+	// Conditional jumps are lifted into a block condition; unconditional jmp
+	// is a pure CFG edge.
+	m["jmp"] = true
+	for op := range irBranchOps {
+		m[op] = true
+	}
 	return m
 }()
 
@@ -101,8 +120,8 @@ var irRejectedDeprecated = map[string]bool{
 }
 
 // irSupportedMnemonic reports whether one decoded instruction belongs to the
-// straight-line whitelist. throw.* guards are safe no-ops, matching the old
-// emitter's note-only handling.
+// acyclic whitelist. throw.* guards are safe no-ops, matching the old emitter's
+// note-only handling.
 func irSupportedMnemonic(raw string) bool {
 	if strings.HasPrefix(raw, "callruntime.") {
 		return irSupportedRuntime[raw]
@@ -120,16 +139,66 @@ func irSupportedMnemonic(raw string) bool {
 	return true
 }
 
-// irSupportReason applies the deterministic support check. It returns a short
-// reason when the method cannot use the straight-line backend.
-func irSupportReason(f *abc.File, m *abc.Method) (string, bool) {
+// irPrecheck applies the part of the support contract that the decoded
+// bytecode alone can answer: no try table, no undecodable or non-whitelisted
+// instruction, and no backward jump (an edge that does not strictly increase
+// the offset makes the method cyclic). It lets decompileIR reject most
+// unsupported methods before paying for a CFG. irCheckCFG then verifies the
+// structural contract on the built CFG.
+func irPrecheck(m *abc.Method) (string, bool) {
 	if m == nil || m.Code == nil || len(m.Code.Bytes) == 0 {
 		return "no code", false
 	}
 	if len(m.Code.TryBlocks) != 0 {
 		return "try blocks", false
 	}
-	c := buildCFG(f, m.Code.Bytes, m.Code.TryBlocks)
+	insts := isa.Decode(m.Code.Bytes)
+	if len(insts) == 0 {
+		return "no code", false
+	}
+	offsets := make(map[int]bool, len(insts))
+	for i := range insts {
+		offsets[insts[i].Offset] = true
+	}
+	for i := range insts {
+		in := &insts[i]
+		if in.Insn == nil || in.Unknown {
+			return "unknown opcode", false
+		}
+		mnemonic := baseMnemonic(in.Insn.Mnemonic)
+		if !irSupportedMnemonic(in.Insn.Mnemonic) {
+			return "opcode " + in.Insn.Mnemonic, false
+		}
+		if !in.Insn.Jump {
+			continue
+		}
+		if in.Target <= in.Offset {
+			return "backward jump", false
+		}
+		if !offsets[in.Target] {
+			return "jump target", false
+		}
+		if in.Insn.Cond {
+			if !irBranchOps[mnemonic] {
+				return "branch " + in.Insn.Mnemonic, false
+			}
+		} else if mnemonic != "jmp" {
+			return "jump " + in.Insn.Mnemonic, false
+		}
+	}
+	return "", true
+}
+
+// irCheckCFG applies the structural support contract to a built CFG. A method
+// is accepted only when every reachable block is acyclic with forward-only
+// edges, no loop, try, handler, lexical environment or generator/async feature
+// is present, every opcode is whitelisted, and the region tree structures the
+// method without an opaque fallback. regions may be nil; the checker builds the
+// tree then.
+func irCheckCFG(c *cfg, regions *region) (string, bool) {
+	if c == nil || len(c.blocks) == 0 {
+		return "no code", false
+	}
 	if len(c.handlers) != 0 || len(c.tries) != 0 {
 		return "exception handlers", false
 	}
@@ -144,27 +213,57 @@ func irSupportReason(f *abc.File, m *abc.Method) (string, bool) {
 		if !c.reachable[i] {
 			return "unreachable block", false
 		}
-		// Straight-line means every block falls through to the next one.
-		if len(b.succ) > 1 {
+		if len(b.succ) > 2 {
 			return "branch", false
 		}
-		if len(b.succ) == 1 && b.succ[0] != i+1 {
-			return "non-linear edge", false
+		for _, s := range b.succ {
+			if s <= i {
+				return "backward edge", false
+			}
 		}
 		for j := range b.insts {
 			in := &b.insts[j]
 			if in.Insn == nil || in.Unknown {
 				return "unknown opcode", false
 			}
-			if in.Insn.Jump {
-				return "control flow", false
-			}
 			if !irSupportedMnemonic(in.Insn.Mnemonic) {
 				return "opcode " + in.Insn.Mnemonic, false
 			}
+			if !in.Insn.Jump {
+				continue
+			}
+			if j != len(b.insts)-1 {
+				return "jump inside block", false
+			}
+			if in.Insn.Cond {
+				if !irBranchOps[baseMnemonic(in.Insn.Mnemonic)] {
+					return "branch " + in.Insn.Mnemonic, false
+				}
+				if i+1 >= len(c.blocks) || c.blockAtOffset(in.Target) == i+1 {
+					return "branch target", false
+				}
+			} else if baseMnemonic(in.Insn.Mnemonic) != "jmp" {
+				return "jump " + in.Insn.Mnemonic, false
+			}
 		}
 	}
+	if regions == nil {
+		regions = buildRegionTree(c)
+	}
+	if regions.hasFallback() {
+		return "opaque region", false
+	}
 	return "", true
+}
+
+// irSupportReason applies the deterministic support check. It returns a short
+// reason when the method cannot use the IR backend.
+func irSupportReason(f *abc.File, m *abc.Method) (string, bool) {
+	if reason, ok := irPrecheck(m); !ok {
+		return reason, false
+	}
+	c := buildCFG(f, m.Code.Bytes, m.Code.TryBlocks)
+	return irCheckCFG(c, nil)
 }
 
 // irSupports is the boolean form of the support check.
@@ -174,13 +273,21 @@ func irSupports(f *abc.File, m *abc.Method) bool {
 }
 
 // irLifter lowers one method into the value IR. It keeps the current value of
-// the accumulator and of every register, so register reuse naturally creates a
-// new value on each write.
+// the accumulator and of every register of the block being lifted, so register
+// reuse naturally creates a new value on each write.
 type irLifter struct {
 	d    *dctx
 	meth *irMethod
 	regs map[uint32]*irValue
 	acc  *irValue
+
+	// initial holds the shared source-level value of a register no lifted
+	// write has overwritten. Sharing it across blocks keeps untouched
+	// registers out of Phis.
+	initial map[uint32]*irValue
+	// undef is the shared value of an accumulator that was never written on a
+	// predecessor path.
+	undef *irValue
 }
 
 // liftIR lowers the method of d after the support check has passed. It returns
@@ -190,31 +297,70 @@ func liftIR(d *dctx) (*irMethod, bool) {
 	if d == nil || d.f == nil || d.m == nil || d.cfg == nil {
 		return nil, false
 	}
+	n := len(d.cfg.blocks)
+	if n == 0 {
+		return nil, false
+	}
 	meth := newIRMethod(d.f, d.m)
-	l := &irLifter{d: d, meth: meth, regs: map[uint32]*irValue{}}
-	for bi, b := range d.cfg.blocks {
-		var irb *irBlock
-		if bi == 0 {
-			irb = meth.Entry
-		} else {
-			irb = &irBlock{Index: bi}
-			meth.Blocks = append(meth.Blocks, irb)
+	meth.Blocks = make([]*irBlock, n)
+	for i := range meth.Blocks {
+		meth.Blocks[i] = &irBlock{Index: i}
+	}
+	meth.Entry = meth.Blocks[0]
+	meth.block = meth.Entry
+	for i, b := range d.cfg.blocks {
+		irb := meth.Blocks[i]
+		for _, s := range b.succ {
+			irb.Succ = append(irb.Succ, meth.Blocks[s])
 		}
-		meth.block = irb
-		for j := range b.insts {
-			if !l.lift(&b.insts[j]) {
-				return nil, false
-			}
+		for _, p := range b.pred {
+			irb.Pred = append(irb.Pred, meth.Blocks[p])
 		}
 	}
-	// Wire the linear successors so the model is complete for later passes.
-	for i, b := range meth.Blocks {
-		if i+1 < len(meth.Blocks) {
-			b.Succ = append(b.Succ, meth.Blocks[i+1])
-			meth.Blocks[i+1].Pred = append(meth.Blocks[i+1].Pred, b)
+	order := irRPO(d.cfg)
+	if len(order) != n {
+		return nil, false
+	}
+	l := &irLifter{d: d, meth: meth, initial: map[uint32]*irValue{}}
+	exits := make([]*irState, n)
+	for _, bi := range order {
+		entry, ok := l.entryState(bi, exits)
+		if !ok {
+			return nil, false
 		}
+		l.regs = entry.regs
+		l.acc = entry.acc
+		meth.block = meth.Blocks[bi]
+		if !l.liftBlock(bi) {
+			return nil, false
+		}
+		exits[bi] = &irState{regs: copyRegState(l.regs), acc: l.acc}
 	}
 	return meth, true
+}
+
+// liftBlock lifts one block. A trailing jump becomes the block's condition or a
+// pure CFG edge; every other instruction is a normal value or effect.
+func (l *irLifter) liftBlock(bi int) bool {
+	b := l.d.cfg.blocks[bi]
+	if len(b.insts) == 0 {
+		return false
+	}
+	last := &b.insts[len(b.insts)-1]
+	if last.Insn != nil && last.Insn.Jump {
+		for j := range len(b.insts) - 1 {
+			if !l.lift(&b.insts[j]) {
+				return false
+			}
+		}
+		return l.liftJump(l.meth.block, last)
+	}
+	for j := range b.insts {
+		if !l.lift(&b.insts[j]) {
+			return false
+		}
+	}
+	return true
 }
 
 func (l *irLifter) newValue() *irValue { return l.meth.newValue() }
@@ -229,19 +375,46 @@ func (l *irLifter) bind(in *irInsn, v *irValue) *irValue {
 	return v
 }
 
-// readReg returns the current value of register r. A register that has not
-// been written in this method is a source-level argument/local and keeps its
-// stable vN/aN name.
+// readReg returns the current value of register r. A register that has not been
+// written in this method is a source-level argument/local and keeps one shared
+// value with its stable vN/aN name, so an untouched register merges without a
+// Phi.
 func (l *irLifter) readReg(r uint32) *irValue {
 	if v, ok := l.regs[r]; ok {
 		return v
 	}
-	in := l.add(irOpReg, nil)
-	v := l.newValue()
-	in.name = l.d.regName(r)
-	l.bind(in, v)
+	v := l.implicitReg(r)
 	l.regs[r] = v
+	return v
+}
+
+// implicitReg returns the shared source-level value of register r. The defining
+// instruction belongs to no block: it renders as a plain variable read and
+// never produces a statement.
+func (l *irLifter) implicitReg(r uint32) *irValue {
+	if v, ok := l.initial[r]; ok {
+		return v
+	}
+	in := &irInsn{index: l.meth.nextInsn, op: irOpReg, name: l.d.regName(r)}
+	l.meth.nextInsn++
+	v := l.meth.newValue()
+	in.setResult(v)
+	l.initial[r] = v
 	l.d.used[r] = true
+	return v
+}
+
+// undefinedValue is the shared accumulator value of a predecessor path that
+// never wrote the accumulator.
+func (l *irLifter) undefinedValue() *irValue {
+	if l.undef != nil {
+		return l.undef
+	}
+	in := &irInsn{index: l.meth.nextInsn, op: irOpConst, expr: undefinedExpr()}
+	l.meth.nextInsn++
+	v := l.meth.newValue()
+	in.setResult(v)
+	l.undef = v
 	return v
 }
 

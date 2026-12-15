@@ -2,25 +2,33 @@ package decomp
 
 import "github.com/elnx/abdec/internal/abc"
 
-// decompileIR is the straight-line value-IR backend. It is a deterministic
+// decompileIR is the acyclic value-IR backend. It is a deterministic
 // replacement for decompileMethod, not a fallback inside it: the caller still
 // chooses the old emitter whenever this returns false.
 //
-// The support contract is irSupportReason. A method is accepted only when every
-// reachable bytecode block falls through to the next block, there are no jumps,
-// loops, try regions, handlers, lexical environments, generator/async features,
-// unknown opcodes or unsupported callruntime.* helpers. The opcode whitelist is
-// irSupportedOps plus irSupportedRuntime.
+// The support contract is irPrecheck plus irCheckCFG. A method is accepted only
+// when it has no try table, loops, handlers, lexical environments,
+// generator/async features, unreachable blocks, opaque region fallback,
+// unknown opcodes or unsupported callruntime.* helpers, and every jump edge is
+// forward. Conditional jumps and forward unconditional jumps are lifted; the
+// opcode whitelist is irSupportedOps plus irSupportedRuntime.
 //
-// On success the returned dctx carries f, m, cfg, stmts, decls, need, used,
-// tempN and notes, so the existing post-emission passes and source renderer can
-// consume it exactly like the old emitter's context. On failure it returns
-// nil,false and leaves f/m untouched; the old emitter remains the fallback.
+// The CFG (and its region tree) is built exactly once by newDctx and shared with
+// the remaining checks and the lifter. On success the returned dctx carries f,
+// m, cfg, regions, stmts, decls, need, used, tempN and notes, so the existing
+// post-emission passes and source renderer can consume it exactly like the old
+// emitter's context. On failure it returns nil,false and leaves f/m untouched;
+// the old emitter remains the fallback.
 func decompileIR(f *abc.File, m *abc.Method) (*dctx, bool) {
-	if _, ok := irSupportReason(f, m); !ok {
+	// Decide the bytecode-only part first: an unsupported method must not pay
+	// for a CFG.
+	if _, ok := irPrecheck(m); !ok {
 		return nil, false
 	}
 	d := newDctx(f, m)
+	if _, ok := irCheckCFG(d.cfg, d.regions); !ok {
+		return nil, false
+	}
 	meth, ok := liftIR(d)
 	if !ok {
 		return nil, false

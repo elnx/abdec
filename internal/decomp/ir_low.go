@@ -5,15 +5,16 @@ import (
 	"github.com/elnx/abdec/internal/isa"
 )
 
-// This file defines the low-level, JADX-style value IR used by the straight-line
+// This file defines the low-level, JADX-style value IR used by the acyclic
 // backend. It is deliberately independent of the emitter's symbolic
 // environment: every accumulator/register write creates a distinct value, and
-// def-use links are explicit. The block model already carries successors,
-// predecessors and a Phi slot so a later wave can lift branches without
-// changing the value representation.
+// def-use links are explicit. Blocks carry their CFG successors and
+// predecessors, and a join block owns one Phi per merged register or for the
+// accumulator.
 
-// irValueID identifies one value inside a method. IDs are assigned in offset
-// order and are unique for the whole method.
+// irValueID identifies one value inside a method. IDs are unique per method and
+// are allocated in lift order: block by block, and Phi values at the join they
+// merge into.
 type irValueID int
 
 // irValue is one SSA-like value. A register that is overwritten twice yields
@@ -38,11 +39,19 @@ type irValue struct {
 	hasName     bool
 }
 
-// irPhi is a placeholder for the next wave. The straight-line lifter never
-// creates one, but the block model already has a slot for it.
+// irPhi merges one register or the accumulator at a join block. Incoming has
+// one entry per predecessor of the owning block, in the block's Pred order.
+// Result renders as the phi's variable: a register phi reuses the register
+// name, an accumulator phi gets a compiler temporary declared at method entry
+// or by a pre-branch seed binding in the conditional's scope.
 type irPhi struct {
 	Result   *irValue
 	Incoming []*irValue
+
+	// Reg is the merged register index, or 0 together with Acc for the
+	// accumulator.
+	Reg uint32
+	Acc bool
 }
 
 // IR instruction kinds.
@@ -68,6 +77,7 @@ const (
 	irOpThrow       = "throw"        // throw args[0]
 	irOpReturn      = "return"       // return args[0] (or nil)
 	irOpEffect      = "effect"       // expression statement with no value
+	irOpPhi         = "phi"          // synthetic use marker for phi incoming values
 )
 
 // irInsn is one lowered instruction. Instructions with a result define exactly
@@ -94,14 +104,31 @@ type irInsn struct {
 	src *isa.Inst
 }
 
-// irBlock is a basic block in the value IR. Succ/Pred and Phis are unused by
-// the straight-line slice but are ready for branch lifting.
+// irBlock is a basic block in the value IR.
 type irBlock struct {
 	Index int
 	Insns []*irInsn
 	Succ  []*irBlock
 	Pred  []*irBlock
 	Phis  []*irPhi
+
+	// Cond is the lifted condition of a conditional jump. It is true when the
+	// jump is taken, so code generation must not render it as a statement.
+	// Target is the true target's block index; the fallthrough successor is
+	// always Index+1.
+	Cond   *irValue
+	Target int
+}
+
+// predIndex returns the position of pred in the block's predecessor list, or
+// -1 when pred is not a predecessor.
+func (b *irBlock) predIndex(pred *irBlock) int {
+	for i, p := range b.Pred {
+		if p == pred {
+			return i
+		}
+	}
+	return -1
 }
 
 // irMethod is the lowered form of one method.
@@ -130,7 +157,7 @@ func (ir *irMethod) newValue() *irValue {
 	return v
 }
 
-// append adds an instruction to the method's straight-line block.
+// append adds an instruction to the method's current block.
 func (ir *irMethod) append(op string, src *isa.Inst) *irInsn {
 	b := ir.block
 	in := &irInsn{index: ir.nextInsn, op: op, src: src}
@@ -154,6 +181,19 @@ func (in *irInsn) use(v *irValue) *irValue {
 func (in *irInsn) recordUse(v *irValue) {
 	if v != nil {
 		v.Uses = append(v.Uses, in)
+	}
+}
+
+// phiUse records that the incoming values of a phi are read at the
+// predecessor's exit. The marker has no owning block and never renders: it only
+// makes materialization planning see the phi edge as a use, so an ordered value
+// such as a property read is evaluated before the branch instead of being
+// inlined into an arm-end assignment.
+func (ir *irMethod) phiUse(incoming []*irValue) {
+	in := &irInsn{index: ir.nextInsn, op: irOpPhi}
+	ir.nextInsn++
+	for _, v := range incoming {
+		in.recordUse(v)
 	}
 }
 

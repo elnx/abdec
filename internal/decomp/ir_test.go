@@ -101,11 +101,14 @@ func TestIRRejectsControlFlowAndFeatures(t *testing.T) {
 	cases := []struct {
 		path, method string
 	}{
-		{"../../testdata/control_flow.abc", "#*#sum"},      // loop
-		{"../../testdata/temp_reduce.abc", "#*#diamond"},   // branch
+		{"../../testdata/control_flow.abc", "#*#sum"},      // backward jump / loop
+		{"../../testdata/flow_fallback.abc", "#*#labeled"}, // loop
+		{"../../testdata/try_nested.abc", "#*#nested"},     // try blocks
 		{"../../testdata/temp_reduce.abc", "#*#awaitUse"},  // async
 		{"../../testdata/sendable_ops.abc", "func_main_0"}, // sendable runtime
 		{"../../testdata/opcodes_value.abc", "#*#nsUse"},   // lex env
+		{"../../testdata/control_flow.abc", "#*#pick"},     // unreachable block
+		{"../../testdata/short_circuit.abc", "#*#andIf"},   // no join, opaque region
 	}
 	for _, tc := range cases {
 		t.Run(tc.method, func(t *testing.T) {
@@ -127,8 +130,12 @@ func TestIRSupportCheckWhitelist(t *testing.T) {
 		mnemonic string
 		want     bool
 	}{
-		{"jmp", false},
-		{"jnez", false},
+		{"jmp", true},
+		{"jnez", true},
+		{"jeqz", true},
+		{"jstricteqz", true},
+		{"jstricteqnull", false}, // not modeled by d.branchCond
+		{"deprecated.jmp", true},
 		{"deprecated.callarg1", false},
 		{"deprecated.ldobjbyname", true},
 		{"callruntime.ldlazymodulevar", true},
@@ -324,5 +331,304 @@ func TestIRBuildStatsCountsBackend(t *testing.T) {
 	}
 	if stats.IRMethods > stats.Methods {
 		t.Fatalf("IR methods %d exceed methods %d", stats.IRMethods, stats.Methods)
+	}
+}
+
+// TestIRDiamondBranch covers an if/else with a register Phi at the join. The
+// fallthrough arm writes the joined register; the taken edge lands on the join
+// and already holds the source-level value, so its Phi write is elided.
+func TestIRDiamondBranch(t *testing.T) {
+	f := irOpenFixture(t, "../../testdata/temp_reduce.abc")
+	m := irFixtureMethod(t, f, "#*#diamond")
+	d, ok := decompileIR(f, m)
+	if !ok {
+		reason, _ := irSupportReason(f, m)
+		t.Fatalf("decompileIR rejected diamond: %s", reason)
+	}
+	want := "if (!a3) {\n  a4 = 1;\n}\nreturn a4;\n"
+	if got := StmtsToString(d.stmts); got != want {
+		t.Fatalf("output:\n%s\nwant:\n%s", got, want)
+	}
+	decls, _ := d.resultDecls()
+	if len(decls) != 0 {
+		t.Fatalf("unexpected declarations: %v", decls)
+	}
+
+	liftCtx := newDctx(f, m)
+	meth, ok := liftIR(liftCtx)
+	if !ok {
+		t.Fatal("liftIR failed")
+	}
+	join := meth.Blocks[2]
+	if len(join.Phis) != 1 {
+		t.Fatalf("join Phis = %d, want 1", len(join.Phis))
+	}
+	phi := join.Phis[0]
+	if phi.Acc || phi.Reg != 5 {
+		t.Fatalf("unexpected Phi: acc=%v reg=%d", phi.Acc, phi.Reg)
+	}
+	if len(phi.Incoming) != 2 || len(join.Pred) != 2 {
+		t.Fatalf("Phi incoming %d, preds %d", len(phi.Incoming), len(join.Pred))
+	}
+
+	res, err := Method(f, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.IR {
+		t.Fatal("diamond did not use the IR backend")
+	}
+	if got := StmtsToString(res.Stmts); got != want {
+		t.Fatalf("post-pass output:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// TestIRPhiMergeAccumulator covers an accumulator Phi. The merged value is a
+// compiler accumulator temporary declared by the pre-branch seed binding, and
+// the short-circuit post pass still recognizes the shape.
+func TestIRPhiMergeAccumulator(t *testing.T) {
+	f := irOpenFixture(t, "../../testdata/short_circuit.abc")
+	m := irFixtureMethod(t, f, "#*#andRet")
+	d, ok := decompileIR(f, m)
+	if !ok {
+		reason, _ := irSupportReason(f, m)
+		t.Fatalf("decompileIR rejected andRet: %s", reason)
+	}
+	want := "let $acc0 = !a3;\nif (!a3) {\n  $acc0 = a3;\n} else {\n  $acc0 = a4;\n}\nreturn $acc0;\n"
+	if got := StmtsToString(d.stmts); got != want {
+		t.Fatalf("output:\n%s\nwant:\n%s", got, want)
+	}
+	if len(d.need) != 0 {
+		t.Fatalf("seed binding did not declare the accumulator Phi: need=%v", d.need)
+	}
+
+	liftCtx := newDctx(f, m)
+	meth, ok := liftIR(liftCtx)
+	if !ok {
+		t.Fatal("liftIR failed")
+	}
+	join := meth.Blocks[3]
+	if len(join.Phis) != 1 || !join.Phis[0].Acc {
+		t.Fatalf("join Phis = %+v, want one accumulator Phi", join.Phis)
+	}
+
+	res, err := Method(f, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := StmtsToString(res.Stmts), "return a3 && a4;\n"; got != want {
+		t.Fatalf("post-pass output:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// TestIREarlyReturnGuard covers a guard whose fallthrough arm returns: the
+// guard keeps its shape and the merged register stays declared at entry.
+func TestIREarlyReturnGuard(t *testing.T) {
+	f := irOpenFixture(t, "../../testdata/temp_reduce.abc")
+	m := irFixtureMethod(t, f, "#*#accCond")
+	d, ok := decompileIR(f, m)
+	if !ok {
+		reason, _ := irSupportReason(f, m)
+		t.Fatalf("decompileIR rejected accCond: %s", reason)
+	}
+	want := "if (!!a3) {\n  v0 = false;\n} else {\n  v0 = true;\n}\nif (v0) {\n  return 1;\n}\nreturn v0;\n"
+	if got := StmtsToString(d.stmts); got != want {
+		t.Fatalf("output:\n%s\nwant:\n%s", got, want)
+	}
+	decls, _ := d.resultDecls()
+	if len(decls) != 1 || decls[0] != "v0" {
+		t.Fatalf("declarations = %v, want [v0]", decls)
+	}
+}
+
+// irTestConst appends a synthetic constant instruction to block b.
+func irTestBlockConst(meth *irMethod, b *irBlock, e Expr) *irValue {
+	in := &irInsn{index: meth.nextInsn, op: irOpConst, expr: e}
+	meth.nextInsn++
+	v := meth.newValue()
+	in.setResult(v)
+	b.Insns = append(b.Insns, in)
+	return v
+}
+
+// irTestBlock appends a fresh block to meth.
+func irTestBlock(meth *irMethod, index int) *irBlock {
+	b := &irBlock{Index: index}
+	meth.Blocks = append(meth.Blocks, b)
+	return b
+}
+
+// irTestEdge wires one CFG edge, keeping successor and predecessor order.
+func irTestEdge(from, to *irBlock) {
+	from.Succ = append(from.Succ, to)
+	to.Pred = append(to.Pred, from)
+}
+
+// irTestRegionCtx returns a context whose cfg length matches n synthetic
+// blocks, so emitIR walks the supplied region tree.
+func irTestRegionCtx(n int, root *region) *dctx {
+	d := newTestDctx()
+	d.cfg = &cfg{blocks: make([]*block, n)}
+	d.regions = root
+	return d
+}
+
+// TestIRNestedIfsSynthetic covers nested conditionals that share a join. Both
+// arms and the nested join write the same merged register; the declaration is
+// hoisted by resultDecls and no name is declared inside a branch.
+func TestIRNestedIfsSynthetic(t *testing.T) {
+	d := irTestRegionCtx(6, nil)
+	meth := newIRMethod(d.f, d.m)
+	meth.Blocks = nil
+	b0 := irTestBlock(meth, 0)
+	b1 := irTestBlock(meth, 1)
+	b2 := irTestBlock(meth, 2)
+	b3 := irTestBlock(meth, 3)
+	b4 := irTestBlock(meth, 4)
+	b5 := irTestBlock(meth, 5)
+
+	c1 := irTestBlockConst(meth, b0, varExpr("c1"))
+	b0.Cond = c1
+	b0.Target = 2
+	c2 := irTestBlockConst(meth, b2, varExpr("c2"))
+	b2.Cond = c2
+	b2.Target = 4
+
+	v1 := irTestBlockConst(meth, b1, intExpr(1))
+	v2 := irTestBlockConst(meth, b3, intExpr(2))
+	v3 := irTestBlockConst(meth, b4, intExpr(3))
+
+	irTestEdge(b0, b2)
+	irTestEdge(b0, b1)
+	irTestEdge(b2, b4)
+	irTestEdge(b2, b3)
+	irTestEdge(b1, b5)
+	irTestEdge(b3, b5)
+	irTestEdge(b4, b5)
+
+	phiValue := meth.newValue()
+	b5.Phis = append(b5.Phis, &irPhi{
+		Result:   phiValue,
+		Incoming: []*irValue{v1, v2, v3},
+		Reg:      2,
+	})
+	meth.phiUse([]*irValue{v1, v2, v3})
+	ret := &irInsn{index: meth.nextInsn, op: irOpReturn, effect: true}
+	meth.nextInsn++
+	ret.use(phiValue)
+	b5.Insns = append(b5.Insns, ret)
+
+	inner := &region{
+		kind: regionIf, lo: 2, hi: 5, cond: 2, join: 5,
+		head: &region{kind: regionBlock, lo: 2, hi: 3},
+		then: &region{kind: regionBlock, lo: 4, hi: 5},
+		els:  &region{kind: regionBlock, lo: 3, hi: 4},
+	}
+	outer := &region{
+		kind: regionIf, lo: 0, hi: 5, cond: 0, join: 5,
+		head: &region{kind: regionBlock, lo: 0, hi: 1},
+		then: inner,
+		els:  &region{kind: regionBlock, lo: 1, hi: 2},
+	}
+	root := &region{
+		kind: regionSeq, lo: 0, hi: 6,
+		children: []*region{outer, {kind: regionBlock, lo: 5, hi: 6}},
+	}
+	d.regions = root
+
+	if !emitIR(d, meth) {
+		t.Fatal("emitIR failed")
+	}
+	want := "if (c1) {\n" +
+		"  if (c2) {\n    v2 = 3;\n  } else {\n    v2 = 2;\n  }\n" +
+		"} else {\n  v2 = 1;\n}\nreturn v2;\n"
+	if got := StmtsToString(d.stmts); got != want {
+		t.Fatalf("output:\n%s\nwant:\n%s", got, want)
+	}
+	decls, _ := d.resultDecls()
+	if len(decls) != 1 || decls[0] != "v2" {
+		t.Fatalf("declarations = %v, want [v2]", decls)
+	}
+	// The Phi variable must not be let-bound inside the branch.
+	if strings.Contains(StmtsToString(d.stmts), "let v2") {
+		t.Fatalf("Phi variable declared inside the body:\n%s", StmtsToString(d.stmts))
+	}
+}
+
+// TestIRBranchScopedTempNotEscaping covers an ordered value that feeds a Phi.
+// It is materialized inside its own arm, while the merged register is declared
+// at method entry and is the only name visible past the join.
+func TestIRBranchScopedTempNotEscaping(t *testing.T) {
+	d := irTestRegionCtx(4, nil)
+	meth := newIRMethod(d.f, d.m)
+	meth.Blocks = nil
+	b0 := irTestBlock(meth, 0)
+	b1 := irTestBlock(meth, 1)
+	b2 := irTestBlock(meth, 2)
+	b3 := irTestBlock(meth, 3)
+
+	cond := irTestBlockConst(meth, b0, varExpr("c"))
+	b0.Cond = cond
+	b0.Target = 2
+
+	obj := meth.newValue()
+	objInsn := &irInsn{index: meth.nextInsn, op: irOpConst, expr: varExpr("obj")}
+	meth.nextInsn++
+	objInsn.setResult(obj)
+	b1.Insns = append(b1.Insns, objInsn)
+	prop := &irInsn{index: meth.nextInsn, op: irOpProp, name: "p"}
+	meth.nextInsn++
+	prop.use(obj)
+	propValue := meth.newValue()
+	propValue.ordered = true
+	prop.setResult(propValue)
+	b1.Insns = append(b1.Insns, prop)
+
+	one := irTestBlockConst(meth, b2, intExpr(1))
+
+	irTestEdge(b0, b2)
+	irTestEdge(b0, b1)
+	irTestEdge(b1, b3)
+	irTestEdge(b2, b3)
+
+	phiValue := meth.newValue()
+	b3.Phis = append(b3.Phis, &irPhi{
+		Result:   phiValue,
+		Incoming: []*irValue{propValue, one},
+		Reg:      2,
+	})
+	meth.phiUse([]*irValue{propValue, one})
+	ret := &irInsn{index: meth.nextInsn, op: irOpReturn, effect: true}
+	meth.nextInsn++
+	ret.use(phiValue)
+	b3.Insns = append(b3.Insns, ret)
+
+	root := &region{
+		kind: regionSeq, lo: 0, hi: 4,
+		children: []*region{
+			{
+				kind: regionIf, lo: 0, hi: 3, cond: 0, join: 3,
+				head: &region{kind: regionBlock, lo: 0, hi: 1},
+				then: &region{kind: regionBlock, lo: 2, hi: 3},
+				els:  &region{kind: regionBlock, lo: 1, hi: 2},
+			},
+			{kind: regionBlock, lo: 3, hi: 4},
+		},
+	}
+	d.regions = root
+
+	if !emitIR(d, meth) {
+		t.Fatal("emitIR failed")
+	}
+	want := "if (c) {\n  v2 = 1;\n} else {\n  let $t0 = obj.p;\n  v2 = $t0;\n}\nreturn v2;\n"
+	if got := StmtsToString(d.stmts); got != want {
+		t.Fatalf("output:\n%s\nwant:\n%s", got, want)
+	}
+	decls, _ := d.resultDecls()
+	if len(decls) != 1 || decls[0] != "v2" {
+		t.Fatalf("declarations = %v, want only [v2]", decls)
+	}
+	if _, ok := d.need["$t0"]; ok {
+		t.Fatal("branch-scoped temporary escaped into the method declarations")
 	}
 }

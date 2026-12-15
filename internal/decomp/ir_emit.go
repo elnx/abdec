@@ -1,5 +1,7 @@
 package decomp
 
+import "fmt"
+
 // This file renders the value IR back to the existing Expr/Stmt AST. Pure
 // values are inlined at their uses. Values whose evaluation must stay at a
 // specific point (calls, new, awaits, property/index reads, conversions and
@@ -9,17 +11,33 @@ package decomp
 
 // irEmitter renders one lifted method.
 type irEmitter struct {
-	d *dctx
+	d    *dctx
+	meth *irMethod
+
+	// seedFor reserves, per conditional node, the accumulator Phi that gets a
+	// pre-branch seed binding. seedDone records the Phis already bound while
+	// emitting. Reserving at planning time keeps a nested conditional that
+	// shares the join from declaring the variable in an inner scope.
+	seedFor  map[*region]*irPhi
+	seedDone map[*irPhi]bool
 }
 
 // emitIR materializes the planned values and emits the effect statements of
-// meth into d.stmts. It returns false only for a malformed IR instruction.
+// meth into d.stmts. It returns false only for a malformed IR instruction or a
+// region tree the IR code generator cannot render. With a CFG-derived region
+// tree the emitter walks regions only; a synthetic method without one falls
+// back to a straight block walk so unit tests can build IR by hand.
 func emitIR(d *dctx, meth *irMethod) bool {
 	if d == nil || meth == nil {
 		return false
 	}
 	irPlanMaterialization(meth)
-	e := &irEmitter{d: d}
+	e := &irEmitter{d: d, meth: meth}
+	e.planPhiNames()
+	if d.cfg != nil && d.regions != nil && len(meth.Blocks) == len(d.cfg.blocks) {
+		e.planPhiSeeds(d.regions)
+		return e.emitRegion(d.regions, len(meth.Blocks))
+	}
 	for _, b := range meth.Blocks {
 		for _, in := range b.Insns {
 			if !e.emitInsn(in) {
@@ -28,6 +46,44 @@ func emitIR(d *dctx, meth *irMethod) bool {
 		}
 	}
 	return true
+}
+
+// planPhiNames gives every Phi its emitted variable and makes sure the variable
+// is declared at method entry. A register Phi reuses the register name, so a
+// local register joins the declaration list; an accumulator Phi gets a fresh
+// compiler accumulator temporary that is declared at entry unless a seed
+// binding declares it in the scope of its conditional. Assigning a Phi inside a
+// branch therefore never declares the variable there.
+func (e *irEmitter) planPhiNames() {
+	numVRegs := -1
+	if e.meth.m != nil && e.meth.m.Code != nil {
+		numVRegs = int(e.meth.m.Code.NumVRegs)
+	}
+	for _, b := range e.meth.Blocks {
+		for _, phi := range b.Phis {
+			if phi.Result == nil {
+				continue
+			}
+			if phi.Acc {
+				// Keep the emitter's accumulator naming convention so the
+				// short-circuit post pass recognizes the merged value.
+				name := fmt.Sprintf("$acc%d", e.d.tempN)
+				e.d.tempN++
+				phi.Result.name = name
+				phi.Result.hasName = true
+				e.d.need[name] = true
+				continue
+			}
+			name := e.d.regName(phi.Reg)
+			phi.Result.name = name
+			phi.Result.hasName = true
+			// A local register is declared by resultDecls; an argument
+			// register is bound from args and must not be redeclared.
+			if numVRegs < 0 || phi.Reg < uint32(numVRegs) {
+				e.d.used[phi.Reg] = true
+			}
+		}
+	}
 }
 
 // irPlanMaterialization decides which values get a temporary. The rules are:
@@ -57,6 +113,20 @@ func irPlanMaterialization(meth *irMethod) {
 		uses := v.effectiveUses()
 		if len(uses) == 0 {
 			continue
+		}
+		// An ordered value that feeds a Phi is evaluated at its definition
+		// point. Inlining it into the arm-end assignment would move the read
+		// across every statement in between.
+		if v.ordered {
+			for _, u := range uses {
+				if u.op == irOpPhi {
+					v.materialize = true
+					break
+				}
+			}
+			if v.materialize {
+				continue
+			}
 		}
 		if len(uses) > 1 {
 			v.materialize = true
