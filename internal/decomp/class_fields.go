@@ -236,7 +236,7 @@ func buildClassFieldPlan(f *abc.File, c *abc.Class, cache *methodCache, names me
 		if m == nil || !m.IsConstructor() {
 			continue
 		}
-		hoist, inits := constructorHoistInits(f, m, cache)
+		hoist, inits := constructorHoistInitsInClass(f, c, m, cache, names)
 		if hoist {
 			for _, hi := range inits {
 				field := plan.add(hi.name, hi.typ, 0)
@@ -248,6 +248,7 @@ func buildClassFieldPlan(f *abc.File, c *abc.Class, cache *methodCache, names me
 		if !ok {
 			continue
 		}
+		stmts, _ = normalizeConstructorReceiverCells(stmts)
 		typeOf := methodFieldTypeResolver(f, m, cache)
 		collectFieldAssignments(stmts, func(name string, value Expr, static bool) {
 			flags := uint32(0)
@@ -436,15 +437,25 @@ func staticFieldInitExpr(f *abc.File, c *abc.Class, owner *abc.Method, cache *me
 	}
 	if v, ok := value.(*Var); ok {
 		// A class-group lambda assigned to a static field is the source's
-		// arrow-function field initializer. Consume it only when its body is a
-		// simple return so the inlined arrow is provably equivalent.
+		// arrow-function field initializer. Consume it once its body can be
+		// rendered as an arrow expression.
 		if lm := findLambdaMethodForField(f, c, owner, cache, names, className, v.Name); lm != nil {
-			if arrow, ok := renderSimpleLambdaArrow(f, lm, cache); ok {
+			if arrow, ok := renderLambdaArrow(f, lm, cache); ok {
 				return arrow, "any", lm, true
 			}
 		}
 	}
 	return "", "", nil, false
+}
+
+// isFieldLambdaMethod reports whether m is a compiler lambda method usable as
+// an arrow field initializer. Besides ordinary arrows, class-group field
+// initializer lambdas are encoded with a "=@" tail.
+func isFieldLambdaMethod(m *abc.Method) bool {
+	if methodIsLambda(m) {
+		return true
+	}
+	return m != nil && strings.Contains(m.Name, "=@")
 }
 
 func findLambdaMethodForField(f *abc.File, c *abc.Class, owner *abc.Method, cache *methodCache, names methodNames, className, refName string) *abc.Method {
@@ -454,7 +465,7 @@ func findLambdaMethodForField(f *abc.File, c *abc.Class, owner *abc.Method, cach
 	// Names may be built from a different class view; recompute only when the
 	// candidate method is not present in the supplied map.
 	for _, cand := range c.Methods {
-		if cand == nil || cand == owner || !methodIsLambda(cand) {
+		if cand == nil || cand == owner || !isFieldLambdaMethod(cand) {
 			continue
 		}
 		if owner != nil && !sameMethodGroup(owner, cand) {
@@ -758,69 +769,39 @@ type ctorFieldInit struct {
 	name     string
 	typ      string
 	initText string
+	lambda   *abc.Method
 }
 
 // constructorHoistInits reports whether m is a constructor whose entire body
-// is a sequence of unconditional literal field initializations plus a trivial
-// return. Such a constructor is equivalent to class field initializers.
+// is a sequence of unconditional field initializations plus compiler
+// scaffolding. The class-aware analysis lives in constructorHoistInitsInClass;
+// this wrapper resolves the owning class for callers that only hold f and m.
 func constructorHoistInits(f *abc.File, m *abc.Method, cache *methodCache) (bool, []ctorFieldInit) {
-	if m == nil || !m.IsConstructor() || m.Code == nil || cache == nil {
+	if f == nil || m == nil || cache == nil {
 		return false, nil
 	}
-	if m.AccessFlags&(accessPrivate|accessProtected) != 0 {
-		return false, nil
-	}
-	e := cache.get(f, m)
-	if e == nil || e.err != nil || e.res == nil {
-		return false, nil
-	}
-	w := cachedBodyRewrite(m, e)
-	if len(w.params) > 0 {
-		return false, nil
-	}
-	n := int(m.Code.NumArgs)
-	if hiddenArgCount(m, n) > 0 && n > hiddenArgCount(m, n) {
-		return false, nil
-	}
-	if hiddenArgCount(m, n) == 0 && n > 0 {
-		return false, nil
-	}
-	stmts := normalizeMethodStmts(f, m, cache, e, w)
-	var out []ctorFieldInit
-	seen := map[string]bool{}
-	for i, s := range stmts {
-		switch x := s.(type) {
-		case *Comment:
-			continue
-		case *Return:
-			if i != len(stmts)-1 || !moduleTrivialDefaultReturn(x.Value) {
-				return false, nil
+	c := f.ClassAt(m.ClassID)
+	if c == nil {
+		for _, cand := range f.Classes {
+			if cand == nil {
+				continue
 			}
-		case *Assign:
-			name, objName, ok := assignmentFieldTarget(x.Target)
-			if !ok || objName != "this" || seen[name] {
-				return false, nil
-			}
-			initText, ok := literalInitializer(x.Value)
-			typ := fieldTypeForValue(x.Value)
-			if !ok {
-				enumType, isEnum := moduleEnumMemberType(moduleEnumMembersForMethod(f, m), x.Value)
-				if !isEnum {
-					return false, nil
+			for _, cm := range cand.Methods {
+				if cm == m {
+					c = cand
+					break
 				}
-				initText = exprString(x.Value)
-				typ = enumType
 			}
-			seen[name] = true
-			out = append(out, ctorFieldInit{name: name, typ: typ, initText: initText})
-		default:
-			return false, nil
+			if c != nil {
+				break
+			}
 		}
 	}
-	if len(out) == 0 {
-		return false, nil
+	var names methodNames
+	if c != nil {
+		names = classMethodNames(c)
 	}
-	return true, out
+	return constructorHoistInitsInClass(f, c, m, cache, names)
 }
 
 // syntheticConstructor reports whether m is a compiler-emitted default
@@ -914,9 +895,10 @@ func trivialArgsExpr(e Expr) bool {
 }
 
 // isConsumedFieldLambda reports whether lambda method m is rendered inline as
-// a static field initializer and therefore must not also appear as a method.
+// a static or constructor field initializer and therefore must not also appear
+// as a method.
 func isConsumedFieldLambda(f *abc.File, c *abc.Class, m *abc.Method, cache *methodCache) bool {
-	if c == nil || m == nil || cache == nil || !methodIsLambda(m) {
+	if c == nil || m == nil || cache == nil || !isFieldLambdaMethod(m) {
 		return false
 	}
 	names := classMethodNames(c)
@@ -933,6 +915,20 @@ func isConsumedFieldLambda(f *abc.File, c *abc.Class, m *abc.Method, cache *meth
 		}
 		for _, a := range res.assigns {
 			if a.lambda == m {
+				return true
+			}
+		}
+	}
+	for _, ctor := range c.Methods {
+		if ctor == nil || !ctor.IsConstructor() || !sameMethodGroup(ctor, m) {
+			continue
+		}
+		hoist, inits := constructorHoistInitsInClass(f, c, ctor, cache, names)
+		if !hoist {
+			continue
+		}
+		for _, hi := range inits {
+			if hi.lambda == m {
 				return true
 			}
 		}

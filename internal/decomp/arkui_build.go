@@ -2116,6 +2116,9 @@ func arkuiIsCompilerConstructor(f *abc.File, m *abc.Method, cache *methodCache) 
 	if !ok {
 		return false
 	}
+	if hasConstructorReceiverCell(stmts) {
+		return true
+	}
 	for _, s := range stmts {
 		switch x := s.(type) {
 		case *Let:
@@ -2138,6 +2141,7 @@ func arkuiIsCompilerConstructor(f *abc.File, m *abc.Method, cache *methodCache) 
 // filterArkUIConstructorStmts removes compiler scaffolding from a template
 // constructor while preserving user field initializers and other user code.
 func filterArkUIConstructorStmts(stmts []Stmt) []Stmt {
+	stmts, _ = normalizeConstructorReceiverCells(stmts)
 	out := make([]Stmt, 0, len(stmts))
 	for _, s := range stmts {
 		switch x := s.(type) {
