@@ -79,6 +79,9 @@ type dctx struct {
 	exportNames  map[uint8]string
 	// Shared method-level analysis derived from the decoded CFG.
 	features methodFeatures
+	// regions is the CFG-derived structured view. It is used by the try and
+	// fallback layers; normal emission still uses the specialized block emitters.
+	regions *region
 	// Generator/async lowering state; see generator_ops.go.
 	generatorPending string
 	generatorAwaitN  int
@@ -151,6 +154,7 @@ func newDctx(f *abc.File, m *abc.Method) *dctx {
 		m:             m,
 		cfg:           c,
 		features:      classifyCFG(c),
+		regions:       buildRegionTree(c),
 		env:           &env{reg: map[uint32]Expr{}, lex: [][]Expr{{}}},
 		decls:         map[string]bool{},
 		need:          map[string]bool{},
@@ -765,6 +769,9 @@ func hasLoopContinue(stmts []Stmt) bool {
 					return true
 				}
 			}
+			if hasLoopContinue(x.Finally) {
+				return true
+			}
 		case *While:
 			if hasLabeledContinue(x.Body) {
 				return true
@@ -833,6 +840,9 @@ func hasLabeledContinue(stmts []Stmt) bool {
 				if hasLabeledContinue(c.Body) {
 					return true
 				}
+			}
+			if hasLabeledContinue(x.Finally) {
+				return true
 			}
 		}
 	}

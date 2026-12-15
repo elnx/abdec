@@ -165,6 +165,9 @@ func forHasUpdate(stmts []Stmt, name string) bool {
 					return true
 				}
 			}
+			if forHasUpdate(x.Finally, name) {
+				return true
+			}
 		case *While:
 			if forHasUpdate(x.Body, name) {
 				return true
@@ -231,7 +234,7 @@ func forStmtHasRaw(s Stmt) bool {
 			}
 		}
 	case *Try:
-		return forStmtsHaveRaw(x.Body) || forCatchesHaveRaw(x.Catches)
+		return forStmtsHaveRaw(x.Body) || forCatchesHaveRaw(x.Catches) || forStmtsHaveRaw(x.Finally)
 	case *RawStmt:
 		return true
 	}

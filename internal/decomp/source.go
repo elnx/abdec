@@ -841,6 +841,7 @@ func collectThisFields(stmts []Stmt, add func(string, string)) {
 			for _, c := range x.Catches {
 				collectThisFields(c.Body, add)
 			}
+			collectThisFields(x.Finally, add)
 		}
 	}
 }

@@ -489,18 +489,21 @@ type Catch struct {
 	Body  []Stmt
 }
 
-// Try is try/catch exception handling. Handlers are kept in source order.
+// Try is try/catch/finally exception handling. Handlers are kept in source
+// order. Finally is emitted after all catch clauses and may be present without
+// catches (for a try/finally with no catch).
 type Try struct {
 	Body    []Stmt
 	Catches []Catch
+	Finally []Stmt
 }
 
 func (t *Try) writeStmt(b *strings.Builder, indent int) {
 	writeIndent(b, indent)
 	b.WriteString("try {\n")
 	b.WriteString(stmtsString(t.Body, indent+1))
-	if len(t.Catches) == 0 {
-		// A try statement always needs at least one catch clause.
+	if len(t.Catches) == 0 && len(t.Finally) == 0 {
+		// A try statement always needs at least one catch or finally clause.
 		writeIndent(b, indent)
 		b.WriteString("} catch ($exception: any) {\n")
 		writeIndent(b, indent+1)
@@ -525,6 +528,11 @@ func (t *Try) writeStmt(b *strings.Builder, indent int) {
 		b.WriteString(typ)
 		b.WriteString(") {\n")
 		b.WriteString(stmtsString(c.Body, indent+1))
+	}
+	if len(t.Finally) > 0 {
+		writeIndent(b, indent)
+		b.WriteString("} finally {\n")
+		b.WriteString(stmtsString(t.Finally, indent+1))
 	}
 	writeIndent(b, indent)
 	b.WriteString("}\n")

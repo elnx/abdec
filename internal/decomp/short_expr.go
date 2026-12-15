@@ -43,6 +43,7 @@ func scExprVisit(stmts []Stmt) []Stmt {
 			for i := range x.Catches {
 				x.Catches[i].Body = scExprVisit(x.Catches[i].Body)
 			}
+			x.Finally = scExprVisit(x.Finally)
 		}
 	}
 	stmts = scExprFoldList(stmts)
@@ -341,6 +342,9 @@ func scExprAssignsTo(stmts []Stmt, name string) bool {
 				if scExprAssignsTo(c.Body, name) {
 					return true
 				}
+			}
+			if scExprAssignsTo(x.Finally, name) {
+				return true
 			}
 		}
 	}

@@ -507,6 +507,7 @@ func forEachStmt(stmts []Stmt, fn func(Stmt)) {
 				for _, c := range x.Catches {
 					walk(c.Body)
 				}
+				walk(x.Finally)
 			}
 		}
 	}

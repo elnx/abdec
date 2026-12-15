@@ -201,6 +201,7 @@ func (d *dctx) pruneGeneratorGuards(stmts []Stmt) []Stmt {
 			for i := range x.Catches {
 				x.Catches[i].Body = d.pruneGeneratorGuards(x.Catches[i].Body)
 			}
+			x.Finally = d.pruneGeneratorGuards(x.Finally)
 		}
 		out = append(out, s)
 	}
@@ -342,6 +343,9 @@ func stmtsHaveAwait(stmts []Stmt) bool {
 				if stmtsHaveAwait(c.Body) {
 					return true
 				}
+			}
+			if stmtsHaveAwait(x.Finally) {
+				return true
 			}
 		}
 	}

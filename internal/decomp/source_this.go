@@ -429,6 +429,7 @@ func walkBody(stmts []Stmt, exprFn func(Expr), rawFn func(string)) {
 				for _, c := range x.Catches {
 					walkStmts(c.Body)
 				}
+				walkStmts(x.Finally)
 			case *RawStmt:
 				if rawFn != nil {
 					rawFn(x.Text)
@@ -568,10 +569,14 @@ func renameStmt(s Stmt, renames map[string]string) Stmt {
 			}
 			catches[i] = Catch{Type: c.Type, Param: c.Param, Body: nb}
 		}
+		finally := renameStmtList(x.Finally, renames)
+		if !sameStmtSlice(finally, x.Finally) {
+			changed = true
+		}
 		if !changed {
 			return x
 		}
-		return &Try{Body: body, Catches: catches}
+		return &Try{Body: body, Catches: catches, Finally: finally}
 	}
 	return s
 }

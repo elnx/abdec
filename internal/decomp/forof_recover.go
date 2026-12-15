@@ -783,6 +783,7 @@ func forOfWalkStmt(s Stmt, visit func(Stmt)) {
 		for _, h := range x.Catches {
 			forOfWalkStmts(h.Body, visit)
 		}
+		forOfWalkStmts(x.Finally, visit)
 	}
 }
 
@@ -1191,6 +1192,9 @@ func (p *forOfProtocol) closeStmt(st Stmt) bool {
 				return true
 			}
 		}
+		if slices.ContainsFunc(x.Finally, p.closeStmt) {
+			return true
+		}
 	case *If:
 		return slices.ContainsFunc(x.Then, p.closeStmt) || slices.ContainsFunc(x.Else, p.closeStmt)
 	}
@@ -1422,6 +1426,9 @@ func forOfHasProtocolCallStmt(st Stmt) bool {
 			if forOfHasProtocolCall(h.Body) {
 				return true
 			}
+		}
+		if forOfHasProtocolCall(x.Finally) {
+			return true
 		}
 	case *RawStmt:
 		return forOfRawProtocolText(x.Text)
@@ -1675,6 +1682,9 @@ func forOfSubstValueStmt(st Stmt, resultName, elem string) Stmt {
 			}
 			out.Catches = append(out.Catches, nc)
 		}
+		for _, s := range x.Finally {
+			out.Finally = append(out.Finally, forOfSubstValueStmt(s, resultName, elem))
+		}
 		return out
 	}
 	return st
@@ -1812,6 +1822,7 @@ func forOfReadCountStmt(st Stmt, name string) int {
 		for _, h := range x.Catches {
 			n += forOfReadCount(name, h.Body)
 		}
+		n += forOfReadCount(name, x.Finally)
 		return n
 	case *RawStmt:
 		if forOfTokenIn(x.Text, name) {
@@ -1889,6 +1900,9 @@ func forOfMentionsStmt(st Stmt, name string) bool {
 				return true
 			}
 		}
+		if forOfMentionsStmts(x.Finally, name) {
+			return true
+		}
 	case *RawStmt:
 		return forOfTokenIn(x.Text, name)
 	}
@@ -1954,6 +1968,9 @@ func forOfMentionsParamStmt(st Stmt, name string, p *forOfProtocol) bool {
 			if forOfMentionsParam(h.Body, name, p) {
 				return true
 			}
+		}
+		if forOfMentionsParam(x.Finally, name, p) {
+			return true
 		}
 	case *RawStmt:
 		return forOfTokenIn(x.Text, name)

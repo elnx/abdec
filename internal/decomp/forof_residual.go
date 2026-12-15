@@ -61,6 +61,7 @@ func forOfRewriteList(d *dctx, stmts []Stmt, proto *forOfProtocol, inLoop, inCat
 			for i, h := range x.Catches {
 				cp.Catches[i] = Catch{Type: h.Type, Param: h.Param, Body: forOfRewriteList(d, h.Body, proto, inLoop, true)}
 			}
+			cp.Finally = forOfRewriteList(d, x.Finally, proto, inLoop, inCatch)
 			prepared = append(prepared, &cp)
 		default:
 			prepared = append(prepared, s)
@@ -229,6 +230,9 @@ func forOfFlatUnsafeControl(stmts []Stmt) bool {
 					return true
 				}
 			}
+			if forOfFlatUnsafeControl(x.Finally) {
+				return true
+			}
 		}
 	}
 	return false
@@ -354,6 +358,7 @@ func forOfDropDeadTempAssignsList(stmts []Stmt, counts map[string]int) []Stmt {
 			for i, h := range x.Catches {
 				cp.Catches[i] = Catch{Type: h.Type, Param: h.Param, Body: forOfDropDeadTempAssignsList(h.Body, counts)}
 			}
+			cp.Finally = forOfDropDeadTempAssignsList(x.Finally, counts)
 			s = &cp
 		}
 		out = append(out, s)
@@ -406,6 +411,7 @@ func forOfCollectReads(stmts []Stmt, counts map[string]int) {
 			for _, h := range x.Catches {
 				forOfCollectReads(h.Body, counts)
 			}
+			forOfCollectReads(x.Finally, counts)
 		case *RawStmt:
 			for i := 0; i < len(x.Text); {
 				if !forOfIdentByte(x.Text[i]) {
@@ -508,6 +514,7 @@ func forOfDropLabelsInList(stmts []Stmt, refs map[string]bool) []Stmt {
 			for i, h := range x.Catches {
 				cp.Catches[i] = Catch{Type: h.Type, Param: h.Param, Body: forOfDropLabelsInList(h.Body, refs)}
 			}
+			cp.Finally = forOfDropLabelsInList(x.Finally, refs)
 			s = &cp
 		}
 		out = append(out, s)

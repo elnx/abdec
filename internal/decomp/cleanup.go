@@ -30,6 +30,7 @@ func cleanup(stmts []Stmt) []Stmt {
 			for i := range s.Catches {
 				s.Catches[i].Body = cleanup(s.Catches[i].Body)
 			}
+			s.Finally = cleanup(s.Finally)
 		}
 	}
 	// Raw statements are emitted verbatim, so their operands cannot be
@@ -155,6 +156,7 @@ func rawText(stmts []Stmt) string {
 				for _, c := range x.Catches {
 					walk(c.Body)
 				}
+				walk(x.Finally)
 			}
 		}
 	}
@@ -291,6 +293,9 @@ func collectUses(s Stmt, out map[string]int) {
 				collectUses(st, out)
 			}
 		}
+		for _, st := range x.Finally {
+			collectUses(st, out)
+		}
 	}
 }
 
@@ -404,6 +409,9 @@ func countUses(s Stmt, name string) int {
 			for _, st := range c.Body {
 				n += countUses(st, name)
 			}
+		}
+		for _, st := range x.Finally {
+			n += countUses(st, name)
 		}
 		return n
 	}
@@ -525,6 +533,9 @@ func substStmt(s Stmt, name string, repl Expr) Stmt {
 			for j := range x.Catches[i].Body {
 				x.Catches[i].Body[j] = substStmt(x.Catches[i].Body[j], name, repl)
 			}
+		}
+		for i := range x.Finally {
+			x.Finally[i] = substStmt(x.Finally[i], name, repl)
 		}
 	}
 	return s

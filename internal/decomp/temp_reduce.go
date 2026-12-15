@@ -172,6 +172,7 @@ func tempCollect(stmts []Stmt, stats map[string]*tempInfo, opaque *strings.Build
 			for i := range x.Catches {
 				tempCollect(x.Catches[i].Body, stats, opaque)
 			}
+			tempCollect(x.Finally, stats, opaque)
 		case *RawStmt:
 			opaque.WriteString(x.Text)
 			opaque.WriteByte('\n')
@@ -350,6 +351,7 @@ func tempDropDead(stmts []Stmt, dead map[string]bool) []Stmt {
 			for i := range x.Catches {
 				x.Catches[i].Body = tempDropDead(x.Catches[i].Body, dead)
 			}
+			x.Finally = tempDropDead(x.Finally, dead)
 		}
 		out = append(out, s)
 	}
@@ -384,6 +386,7 @@ func tempFreshen(stmts []Stmt, stats map[string]*tempInfo, raw string) []Stmt {
 			for i := range x.Catches {
 				x.Catches[i].Body = tempFreshen(x.Catches[i].Body, stats, raw)
 			}
+			x.Finally = tempFreshen(x.Finally, stats, raw)
 		}
 	}
 	for i := 0; i < len(stmts); {
@@ -635,6 +638,7 @@ func tempDropRedundant(stmts []Stmt) []Stmt {
 			for j := range x.Catches {
 				x.Catches[j].Body = tempDropRedundant(x.Catches[j].Body)
 			}
+			x.Finally = tempDropRedundant(x.Finally)
 		case *Assign:
 			target, ok := x.Target.(*Var)
 			if !ok {
