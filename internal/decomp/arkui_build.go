@@ -569,11 +569,19 @@ func (st *builderLambdaState) exprStmt(e Expr) bool {
 		}
 	}
 	if prop.Name == "call" {
-		recv, ok := prop.Obj.(*Var)
-		if !ok {
-			return false
+		// The compiler emits `let t = Comp.create; t.call(Comp, ...)`; temp
+		// inlining can collapse that to `Comp.create.call(Comp, ...)`, so
+		// accept both shapes.
+		direct := false
+		switch obj := prop.Obj.(type) {
+		case *Var:
+			direct = st.createTemps[obj.Name] == st.comp
+		case *Prop:
+			if recv, ok := obj.Obj.(*Var); ok && recv.Name == st.comp && (obj.Name == "create" || obj.Name == "createWithLabel") {
+				direct = true
+			}
 		}
-		if st.createTemps[recv.Name] != st.comp || len(call.Args) == 0 {
+		if !direct || len(call.Args) == 0 {
 			return false
 		}
 		first, ok := call.Args[0].(*Var)

@@ -87,6 +87,34 @@ func TestArkUIBuildSimpleComponentChain(t *testing.T) {
 	}
 }
 
+func TestArkUIBuildAcceptsInlinedCreateCall(t *testing.T) {
+	initial := &abc.Method{ID: 0x31, Name: "initialRender"}
+	ta := &abc.Method{ID: 0x32, Name: "$lambda_3"}
+	call := &ExprStmt{Value: &Call{
+		Callee: &Prop{
+			Obj:  &Prop{Obj: varExpr("TextArea"), Name: "create"},
+			Name: "call",
+		},
+		Args: []Expr{varExpr("TextArea"), &ObjectLit{Fields: []ObjectField{{Key: "text", Value: propExpr("this", "status")}}}},
+	}}
+	out := arkuiRenderFixture(t, []*abc.Method{initial, ta}, map[string][]Stmt{
+		initial.Name: {
+			arkuiCmpObserve("$lambda_3", "TextArea"),
+			arkuiCmpPop("TextArea"),
+			&Return{},
+		},
+		ta.Name: {
+			call,
+			arkUIStep("TextArea", "width", stringExpr("100%")),
+			&Return{},
+		},
+	})
+	want := `    TextArea({ text: this.status }).width("100%")`
+	if !strings.Contains(out, want) {
+		t.Fatalf("build with inlined create.call missing %q:\n%s", want, out)
+	}
+}
+
 func TestArkUIBuildNestedChildrenAndAttributes(t *testing.T) {
 	initial := &abc.Method{ID: 0x21, Name: "initialRender"}
 	col := &abc.Method{ID: 0x22, Name: "$lambda_3"}
