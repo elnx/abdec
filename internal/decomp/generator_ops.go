@@ -103,6 +103,8 @@ func (d *dctx) suspendGenerator(in *isa.Inst) {
 		d.generatorPending = name
 	case *Raw:
 		// Compiler intrinsic; not source information. Consume as a no-op.
+	case *ProtocolExpr:
+		// Typed compiler intrinsic; same as Raw, consume as a no-op.
 	default:
 		if c, ok := value.(*Const); ok && c.Text == "undefined" {
 			break

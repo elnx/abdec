@@ -10,29 +10,26 @@ import (
 // call-with-argument-array opcodes. It returns false for anything else so the
 // generic fallback keeps the instruction visible.
 //
-// The iterator opcodes keep the compiler helper spelling that
-// forof_recover.go matches (lowercase getiterator/getpropiterator/
-// getnextpropname raw calls) because for-of/for-in recovery runs on the
-// already emitted statements and consumes those exact shapes. Everything else
-// is rendered as ordinary ArkTS constructs.
+// The iterator setup opcodes emit a typed ProtocolExpr that for-of/for-in
+// recovery matches in the statement IR instead of through rendered text. The
+// marker renders the historical lowercase getiterator/getpropiterator helper
+// spelling, so the rendered source keeps the same shapes. The remaining
+// protocol opcodes render as ordinary ArkTS constructs or compiler helper text.
 func (d *dctx) execProtocolOp(in *isa.Inst) bool {
 	m := baseMnemonic(in.Insn.Mnemonic)
 	regs := regsOf(in)
 	switch m {
 	case "getiterator":
-		// acc is the iterable; imm selects the lowering variant. The variant
-		// with imm 0 is the one for-of recovery understands, so keep its
-		// two-argument helper text. Other variants keep a readable name.
-		iterable := exprString(d.acc())
-		if firstImm(in) == 0 {
-			d.setAcc(&Raw{Text: fmt.Sprintf("getiterator(%s, 0)", iterable)})
-			return true
-		}
-		d.setAcc(&Raw{Text: fmt.Sprintf("getIterator(%s)", iterable)})
+		// acc is the iterable; imm selects the lowering variant. The typed
+		// marker keeps the variant: imm 0 is the synchronous for-of setup and
+		// renders as the two-argument helper, other variants render as the
+		// readable capitalized helper.
+		d.setAcc(&ProtocolExpr{Kind: ProtocolIterator, Target: d.acc(), Variant: int(firstImm(in))})
 		return true
 	case "getpropiterator":
-		// acc is the object. for-in recovery consumes this helper spelling.
-		d.setAcc(&Raw{Text: fmt.Sprintf("getpropiterator(%s)", exprString(d.acc()))})
+		// acc is the object. The typed marker renders the helper spelling
+		// for-in recovery builds on.
+		d.setAcc(&ProtocolExpr{Kind: ProtocolPropIterator, Target: d.acc()})
 		return true
 	case "getnextpropname":
 		if len(regs) == 0 {

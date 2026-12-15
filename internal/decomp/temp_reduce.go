@@ -62,7 +62,7 @@ func tempPure(e Expr) bool {
 		return tempPure(x.Obj)
 	case *Index:
 		return tempPure(x.Obj) && tempPure(x.Idx)
-	case *Call, *New, *Await, *Raw, *ObjectLit, *ArrayLit:
+	case *Call, *New, *Await, *Raw, *ProtocolExpr, *ObjectLit, *ArrayLit:
 		return false
 	case *Bin:
 		return tempPure(x.L) && tempPure(x.R)
@@ -86,7 +86,7 @@ func tempSafe(e Expr) bool {
 	switch x := e.(type) {
 	case nil, *Const, *Var:
 		return true
-	case *Prop, *Index, *Call, *New, *Await, *Raw, *ObjectLit, *ArrayLit:
+	case *Prop, *Index, *Call, *New, *Await, *Raw, *ProtocolExpr, *ObjectLit, *ArrayLit:
 		return false
 	case *Bin:
 		return tempSafe(x.L) && tempSafe(x.R)
@@ -189,6 +189,11 @@ func tempCollectExpr(e Expr, stats map[string]*tempInfo, opaque *strings.Builder
 		}
 	case *Raw:
 		opaque.WriteString(x.Text)
+		opaque.WriteByte('\n')
+	case *ProtocolExpr:
+		// A typed compiler intrinsic hides its operands from the structural
+		// walk just like Raw text; keep its rendered form opaque.
+		opaque.WriteString(exprString(x))
 		opaque.WriteByte('\n')
 	case *Prop:
 		tempCollectExpr(x.Obj, stats, opaque)
@@ -696,6 +701,9 @@ func exprEqual(a, b Expr) bool {
 	case *Raw:
 		y, ok := b.(*Raw)
 		return ok && x.Text == y.Text
+	case *ProtocolExpr:
+		y, ok := b.(*ProtocolExpr)
+		return ok && exprString(x) == exprString(y)
 	case *Var:
 		y, ok := b.(*Var)
 		return ok && x.Name == y.Name

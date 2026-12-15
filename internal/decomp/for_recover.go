@@ -137,8 +137,11 @@ func forExprReads(e Expr, name string) bool {
 	}
 	// countUsesInExpr does not look inside Raw text; an unresolved operand may
 	// still mention the variable.
-	if r, ok := e.(*Raw); ok {
-		return strings.Contains(r.Text, name)
+	switch x := e.(type) {
+	case *Raw:
+		return strings.Contains(x.Text, name)
+	case *ProtocolExpr:
+		return strings.Contains(exprString(x), name)
 	}
 	return false
 }
@@ -252,7 +255,7 @@ func forCatchesHaveRaw(catches []Catch) bool {
 
 func forExprHasRaw(e Expr) bool {
 	switch x := e.(type) {
-	case *Raw:
+	case *Raw, *ProtocolExpr:
 		return true
 	case *Prop:
 		return forExprHasRaw(x.Obj)

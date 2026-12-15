@@ -364,19 +364,17 @@ func forOfResultCall(st Stmt) (forOfCallInfo, bool) {
 		if len(call.Args) != 0 {
 			return forOfCallInfo{}, false
 		}
-		switch obj := callee.Obj.(type) {
-		case *Var:
+		if obj, ok := callee.Obj.(*Var); ok {
 			if obj.Name == "" {
 				return forOfCallInfo{}, false
 			}
 			return forOfCallInfo{name: name, iterName: obj.Name}, true
-		case *Raw:
-			arg, ok := forOfIterRawArg(obj)
-			if !ok || arg == "" {
-				return forOfCallInfo{}, false
-			}
-			return forOfCallInfo{name: name, iterable: &Raw{Text: arg}}, true
 		}
+		arg, ok := forOfIterRawArg(callee.Obj)
+		if !ok || arg == "" {
+			return forOfCallInfo{}, false
+		}
+		return forOfCallInfo{name: name, iterable: &Raw{Text: arg}}, true
 	case "call":
 		if len(call.Args) != 1 {
 			return forOfCallInfo{}, false
@@ -418,11 +416,7 @@ func forOfDirectDoneGuard(st Stmt) (Expr, bool) {
 		if !ok || callee.Name != "next" || len(obj.Args) != 0 {
 			return nil, false
 		}
-		raw, ok := callee.Obj.(*Raw)
-		if !ok {
-			return nil, false
-		}
-		arg, ok := forOfIterRawArg(raw)
+		arg, ok := forOfIterRawArg(callee.Obj)
 		if !ok || arg == "" {
 			return nil, false
 		}
@@ -889,8 +883,8 @@ func (p *forOfProtocol) protocolSource(e Expr) bool {
 	switch x := e.(type) {
 	case *Var:
 		return p.tempName(x.Name)
-	case *Raw:
-		return forOfIsInventoryRaw(x)
+	case *Raw, *ProtocolExpr:
+		return forOfIsProtocolCall(x)
 	case *Prop:
 		return x.Name == "next" && p.protocolSource(x.Obj)
 	}
@@ -956,8 +950,8 @@ func (p *forOfProtocol) closeGuardIf(x *If) bool {
 	switch obj := prop.Obj.(type) {
 	case *Var:
 		return p.tempName(obj.Name)
-	case *Raw:
-		return forOfIsInventoryRaw(obj)
+	case *Raw, *ProtocolExpr:
+		return forOfIsProtocolCall(obj)
 	}
 	return false
 }
@@ -1019,8 +1013,8 @@ func (p *forOfProtocol) protocolValue(e Expr) bool {
 		switch obj := prop.Obj.(type) {
 		case *Var:
 			return p.tempName(obj.Name)
-		case *Raw:
-			return forOfIsInventoryRaw(obj)
+		case *Raw, *ProtocolExpr:
+			return forOfIsProtocolCall(obj)
 		}
 	case *Prop:
 		switch x.Name {
@@ -1031,24 +1025,26 @@ func (p *forOfProtocol) protocolValue(e Expr) bool {
 		switch obj := x.Obj.(type) {
 		case *Var:
 			return p.tempName(obj.Name)
-		case *Raw:
-			return forOfIsInventoryRaw(obj)
+		case *Raw, *ProtocolExpr:
+			return forOfIsProtocolCall(obj)
 		}
 	case *Raw:
 		return forOfRawIteratorValue(x.Text)
+	case *ProtocolExpr:
+		return true
 	}
 	return false
 }
 
 func forOfRawIteratorValue(text string) bool {
 	text = strings.TrimSpace(text)
-	if forOfIsInventoryRaw(&Raw{Text: text}) {
+	if forOfIsProtocolCall(&Raw{Text: text}) {
 		return true
 	}
 	for _, suffix := range []string{".next()", ".next", ".return()", ".return", ".throw()", ".throw"} {
 		if before, ok := strings.CutSuffix(text, suffix); ok {
 			base := strings.TrimSpace(before)
-			if forOfIsInventoryRaw(&Raw{Text: base}) {
+			if forOfIsProtocolCall(&Raw{Text: base}) {
 				return true
 			}
 		}
@@ -1100,7 +1096,9 @@ func (p *forOfProtocol) rethrowValue(e Expr, param string) bool {
 	return v.Name == param || p.tempName(v.Name) || forLooksLikeTemp(v.Name)
 }
 
-func forOfIsInventoryRaw(e Expr) bool {
+// forOfIsProtocolCall reports whether e is one of the compiler iterator or
+// property-enumeration setup helpers, typed or legacy text.
+func forOfIsProtocolCall(e Expr) bool {
 	for _, name := range []string{"getiterator", "getpropiterator", "getnextpropname"} {
 		if _, ok := forOfRawArgs(e, name); ok {
 			return true
@@ -1123,8 +1121,9 @@ func forOfRawNames(name string) []string {
 	return []string{name}
 }
 
-// forOfIterRawArg parses getiterator(x) or getiterator(x, 0) and returns the
-// iterable expression text.
+// forOfIterRawArg parses a typed or textual getiterator setup, such as
+// getiterator(xs) or getiterator(xs, 0), and returns the iterable expression
+// text.
 func forOfIterRawArg(e Expr) (string, bool) {
 	args, ok := forOfRawArgs(e, "getiterator")
 	if !ok || len(args) < 1 || len(args) > 2 || len(args) == 2 && args[1] != "0" {
@@ -1456,8 +1455,8 @@ func (p *forOfProtocol) closeExpr(e Expr) bool {
 			if p.tempName(obj.Name) {
 				found = true
 			}
-		case *Raw:
-			if forOfIsInventoryRaw(obj) {
+		case *Raw, *ProtocolExpr:
+			if forOfIsProtocolCall(obj) {
 				found = true
 			}
 		}
@@ -1688,6 +1687,8 @@ func forOfHasProtocolCallExpr(e Expr) bool {
 			if forOfRawProtocolText(v.Text) {
 				found = true
 			}
+		case *ProtocolExpr:
+			found = true
 		}
 	})
 	return found
@@ -1739,22 +1740,25 @@ func forOfNoiseComment(text string) bool {
 	return false
 }
 
-// forOfRawArgs parses an unresolved intrinsic call such as getiterator(a, 0).
+// forOfRawArgs parses a compiler protocol call such as getiterator(a, 0). The
+// typed marker emitted by the instruction handlers is the primary shape; legacy
+// Raw helper text is normalized by asProtocolExpr first and, for shapes the
+// marker cannot represent, parsed below so other producers keep working.
 func forOfRawArgs(e Expr, name string) ([]string, bool) {
+	if p, ok := asProtocolExpr(e); ok {
+		if p.Kind.name() != name {
+			return nil, false
+		}
+		return p.args(), true
+	}
 	raw, ok := e.(*Raw)
 	if !ok {
 		return nil, false
 	}
 	for _, alias := range forOfRawNames(name) {
-		prefix := alias + "("
-		if !strings.HasPrefix(raw.Text, prefix) || !strings.HasSuffix(raw.Text, ")") {
-			continue
+		if args, ok := protocolCallTextArgs(raw.Text, alias); ok {
+			return args, true
 		}
-		inner := raw.Text[len(prefix) : len(raw.Text)-1]
-		if strings.TrimSpace(inner) == "" {
-			return nil, true
-		}
-		return forOfSplitArgs(inner), true
 	}
 	return nil, false
 }
@@ -2276,6 +2280,8 @@ func forOfWalkExpr(e Expr, visit func(Expr)) {
 		}
 	case *Await:
 		forOfWalkExpr(x.X, visit)
+	case *ProtocolExpr:
+		forOfWalkExpr(x.Target, visit)
 	}
 }
 

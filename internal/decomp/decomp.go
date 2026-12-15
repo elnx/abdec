@@ -368,7 +368,7 @@ func (d *dctx) materializeValue(e Expr) Expr {
 
 func needsIdentity(e Expr) bool {
 	switch e.(type) {
-	case *ObjectLit, *ArrayLit, *New, *Raw:
+	case *ObjectLit, *ArrayLit, *New, *Raw, *ProtocolExpr:
 		return true
 	}
 	return false

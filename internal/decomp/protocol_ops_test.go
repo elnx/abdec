@@ -125,6 +125,13 @@ func TestGetIteratorSyncKeepsRecoveryShape(t *testing.T) {
 	d := newTestDctx()
 	d.env.acc = varExpr("xs")
 	d.exec(testInst(0x0067, immOperand(0)))
+	marker, ok := d.acc().(*ProtocolExpr)
+	if !ok {
+		t.Fatalf("acc = %T, want *ProtocolExpr", d.acc())
+	}
+	if marker.Kind != ProtocolIterator || marker.Variant != 0 {
+		t.Fatalf("marker = %+v, want sync iterator variant 0", marker)
+	}
 	if got, want := exprString(d.acc()), "getiterator(xs, 0)"; got != want {
 		t.Fatalf("acc = %s, want %s", got, want)
 	}
@@ -134,6 +141,13 @@ func TestGetIteratorOtherKindIsReadable(t *testing.T) {
 	d := newTestDctx()
 	d.env.acc = varExpr("xs")
 	d.exec(testInst(0x00ab, immOperand(1))) // 16-bit immediate form
+	marker, ok := d.acc().(*ProtocolExpr)
+	if !ok {
+		t.Fatalf("acc = %T, want *ProtocolExpr", d.acc())
+	}
+	if marker.Kind != ProtocolIterator || marker.Variant != 1 {
+		t.Fatalf("marker = %+v, want iterator variant 1", marker)
+	}
 	if got, want := exprString(d.acc()), "getIterator(xs)"; got != want {
 		t.Fatalf("acc = %s, want %s", got, want)
 	}
@@ -143,6 +157,13 @@ func TestGetPropIteratorWrapsAccumulator(t *testing.T) {
 	d := newTestDctx()
 	d.env.acc = varExpr("o")
 	d.exec(testInst(0x0066))
+	marker, ok := d.acc().(*ProtocolExpr)
+	if !ok {
+		t.Fatalf("acc = %T, want *ProtocolExpr", d.acc())
+	}
+	if marker.Kind != ProtocolPropIterator {
+		t.Fatalf("marker = %+v, want property iterator", marker)
+	}
 	if got, want := exprString(d.acc()), "getpropiterator(o)"; got != want {
 		t.Fatalf("acc = %s, want %s", got, want)
 	}

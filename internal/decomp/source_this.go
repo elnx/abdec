@@ -221,8 +221,11 @@ func rawIdentRefs(stmts []Stmt) map[string]bool {
 		}
 	}
 	walkBody(stmts, func(e Expr) {
-		if r, ok := e.(*Raw); ok {
-			collect(r.Text)
+		switch x := e.(type) {
+		case *Raw:
+			collect(x.Text)
+		case *ProtocolExpr:
+			collect(exprString(x))
 		}
 	}, collect)
 	return refs
