@@ -191,7 +191,7 @@ native 侧 C/C++ 实现不在 ABC 中，abdec 不会反编译 `.so` 函数体；
 `tools/genisa.py` 从 OpenHarmony `arkcompiler/runtime_core/isa/isa.yaml` 生成 `internal/isa/table_gen.go`，包含：
 
 - 332 个具体 opcode 编码（含 `throw.` / `wide.` / `deprecated.` / `callruntime.` 前缀）；
-- 每个字段的位偏移、位宽、操作数类型、累加器读写效果、跳转/条件跳转/返回标记；
+- 每个字段的位偏移、位宽、操作数类型、操作数读写方向、累加器读写效果、跳转/条件跳转/返回标记；
 - 解码器按位读取（支持 4 位寄存器、跨字节字段、64 位立即数）。
 
 生成文件已提交，构建不需要 Python 或 YAML 解析器。修改 ISA 后重新生成：
@@ -208,8 +208,9 @@ python3 tools/genisa.py /path/to/arkcompiler/runtime_core/isa/isa.yaml > interna
 2. **支配关系**：计算 dominator、post-dominator、直接后支配节点，识别自然循环。
 3. **结构恢复**：恢复 `if/else`、`while (true) { ... break ... }`、早退 return 守卫；循环使用显式 `break`，避免依赖复杂的 phi 恢复。
 4. **表达式重建**：寄存器/累加器符号执行，折叠 `sta`/`lda`/`mov`/`ldobjbyname`/`stobjbyname` 等链；函数调用立即落成临时变量以保证求值顺序。
-5. **分支合并**：在汇合点把分支内写过的寄存器和累加器物化成变量；单次使用的临时变量在最后做保守内联。
-6. **源工程组织**：按 `SOURCE_FILE` 分组，输出类、字段、构造器、方法、模块初始化函数。
+5. **数据流与变量恢复**：基于 CFG 的 def-use/liveness 只把汇合点仍存活的值写回；删除未读取的临时变量和纯局部存储，未使用但有副作用的表达式保留为语句；从 debug info、方法原型、字段和赋值重建局部变量名与类型。
+6. **分支合并**：在汇合点物化分支内写过的值；两臂对同一变量的纯值赋值合并为 ternary（phi-lite），单次使用的临时变量做保守内联。
+7. **源工程组织**：按 `SOURCE_FILE` 分组，输出类、字段、构造器、方法、模块初始化函数。
 
 已覆盖大部分 ArkTS 应用常见指令，包括：
 
@@ -237,6 +238,7 @@ python3 tools/genisa.py /path/to/arkcompiler/runtime_core/isa/isa.yaml > interna
 - **闭包/装饰器**：`#~@N>#foo`、`$lambda`、`$lex` 等编译器内部命名会保留或清洗为伪变量，不等同于原始源码。
 - **NAPI/native**：只恢复 ArkTS 侧的 import 与调用边界；native 函数体、参数类型和返回值语义在 `.so` 中，不在 ABC 内。
 - **控制流**：不可归约控制流、生成器/异步状态机会输出 `unstructured ...` 注释和保守代码。
+- **变量名与类型**：局部名和类型只在 debug info 的 live range 稳定时采用，类型还会从赋值、字段和 `new` 保守推断；缺失或冲突时回退 `vN`/`any`。目前不是完整 SSA，也不是完整类型系统。
 - **不是可编译工程**：类型、可见性、装饰器、泛型、import 关系等元数据在字节码中不完整，输出主要用于阅读、审计和二次分析。
 
 ## 致谢
