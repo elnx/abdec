@@ -2,6 +2,7 @@ package decomp
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/elnx/abdec/internal/abc"
@@ -106,15 +107,15 @@ func validModuleGroupPrefix(prefix string) bool {
 // groups in different lambdas never merge; tail is the text after the numeric
 // group index.
 func moduleGroupMarker(n string) (key, tail string, ok bool) {
-	i := strings.Index(n, "~@")
-	if i < 0 {
+	before, after, ok := strings.Cut(n, "~@")
+	if !ok {
 		return "", "", false
 	}
-	prefix := n[:i]
+	prefix := before
 	if !validModuleGroupPrefix(prefix) {
 		return "", "", false
 	}
-	rest := n[i+2:]
+	rest := after
 	j := 0
 	for j < len(rest) && !strings.ContainsRune("=><#*", rune(rest[j])) {
 		j++
@@ -794,10 +795,8 @@ func moduleEnumMembersForMethod(f *abc.File, m *abc.Method) map[string]map[strin
 		if c == nil {
 			continue
 		}
-		for _, cm := range c.Methods {
-			if cm == m {
-				return moduleEnumMembersForClass(f, c)
-			}
+		if slices.Contains(c.Methods, m) {
+			return moduleEnumMembersForClass(f, c)
 		}
 	}
 	return nil
