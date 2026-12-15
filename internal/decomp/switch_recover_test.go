@@ -371,8 +371,11 @@ func syntheticResumeGuardLoopCFG(mode int64, terminal uint16) *cfg {
 			{Offset: 45, Insn: isa.Table[0x0061], Values: []isa.Value{regOperand(3)}},
 			{Offset: 47, Insn: isa.Table[0x004d], Target: 0},
 		}},
+		// The loop body writes v3; the exit reads it so the write is live at
+		// the header and the emitted backedge update keeps it.
 		{start: 60, insts: []isa.Inst{
-			{Offset: 60, Insn: isa.Table[0x0064]},
+			{Offset: 60, Insn: isa.Table[0x0060], Values: []isa.Value{regOperand(3)}},
+			{Offset: 62, Insn: isa.Table[0x0064]},
 		}},
 	}
 	succ := [][]int{{4, 1}, {3, 2}, nil, {0}, nil}

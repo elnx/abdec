@@ -40,14 +40,22 @@ func (d *dctx) emitRegionIf(r *region, i, hi int, lp *loop) (int, bool) {
 	}
 
 	// Materialize branch-written registers and the accumulator exactly like
-	// emitConditional, then capture each arm from the same base state.
+	// emitConditional, then capture each arm from the same base state. The
+	// materialization stays complete, while only registers the join still
+	// observes need an arm writeback.
 	regs := d.cfg.writtenRegs(i+1, r.join)
 	d.materialize(regs)
-	accName := fmt.Sprintf("$acc%d", d.tempN)
-	d.tempN++
-	d.setLet(accName, d.acc())
+	writeback := d.liveRegsAt(r.join, regs)
+	accName := ""
+	if d.accLiveAt(r.join) {
+		accName = fmt.Sprintf("$acc%d", d.tempN)
+		d.tempN++
+		d.setLet(accName, d.acc())
+	}
 	base := d.env.clone()
-	base.acc = varExpr(accName)
+	if accName != "" {
+		base.acc = varExpr(accName)
+	}
 
 	emitArm := func(child *region) []Stmt {
 		if child == nil {
@@ -58,7 +66,7 @@ func (d *dctx) emitRegionIf(r *region, i, hi int, lp *loop) (int, bool) {
 		// stopping at the arm boundary would turn that edge into a goto. The
 		// first arm already claimed the shared [t,join) blocks, so the second
 		// walk skips them.
-		return d.captureBranch(regs, accName, base, func() {
+		return d.captureBranch(writeback, accName, base, func() {
 			d.emitRange(child.lo, r.join, lp)
 		})
 	}
@@ -89,7 +97,12 @@ func (d *dctx) emitRegionIf(r *region, i, hi int, lp *loop) (int, bool) {
 		d.declare(name)
 		d.env.reg[rr] = varExpr(name)
 	}
-	d.env.acc = varExpr(accName)
+	if accName != "" {
+		d.env.acc = varExpr(accName)
+	} else {
+		// The join never reads the accumulator before overwriting it.
+		d.setAcc(undefinedExpr())
+	}
 	return r.join, true
 }
 

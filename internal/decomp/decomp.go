@@ -104,6 +104,9 @@ type dctx struct {
 	// debug holds the stable source name and type of local registers recovered
 	// from the method's debug info; see debug_names.go.
 	debug *debugLocals
+	// flow is the shared liveness model, built on the first query. It decides
+	// which merged registers and accumulator a join still observes.
+	flow *dataflow
 }
 
 // emitRangeSpan records one active emitRange span [lo,hi).
@@ -709,30 +712,46 @@ func (d *dctx) emitConditional(b *block, i, hi int, lp *loop, last isa.Inst) int
 	hii := max4(i+1, t, f, join)
 	regs := d.cfg.writtenRegs(lo, hii)
 	d.materialize(regs)
-	accName := fmt.Sprintf("$acc%d", d.tempN)
-	d.tempN++
-	d.setLet(accName, d.acc())
+	// The pre-branch materialization above stays complete: an arm may read a
+	// register that is dead after the join. Only registers the join still
+	// observes need an arm writeback.
+	writeback := d.liveRegsAt(join, regs)
+	accName := ""
+	if d.accLiveAt(join) {
+		accName = fmt.Sprintf("$acc%d", d.tempN)
+		d.tempN++
+		d.setLet(accName, d.acc())
+	}
 	base := d.env.clone()
-	base.acc = varExpr(accName)
+	if accName != "" {
+		base.acc = varExpr(accName)
+	}
 
 	var thenStmts, elseStmts []Stmt
 	if t == join {
-		thenStmts = d.captureBranch(regs, accName, base, func() { d.emitRange(f, join, lp) })
+		thenStmts = d.captureBranch(writeback, accName, base, func() { d.emitRange(f, join, lp) })
 		d.emit(&If{Cond: negate(cond), Then: thenStmts})
 	} else if f == join {
-		thenStmts = d.captureBranch(regs, accName, base, func() { d.emitRange(t, join, lp) })
+		thenStmts = d.captureBranch(writeback, accName, base, func() { d.emitRange(t, join, lp) })
 		d.emit(&If{Cond: cond, Then: thenStmts})
 	} else {
-		thenStmts = d.captureBranch(regs, accName, base, func() { d.emitRange(t, join, lp) })
-		elseStmts = d.captureBranch(regs, accName, base, func() { d.emitRange(f, join, lp) })
+		thenStmts = d.captureBranch(writeback, accName, base, func() { d.emitRange(t, join, lp) })
+		elseStmts = d.captureBranch(writeback, accName, base, func() { d.emitRange(f, join, lp) })
 		d.emit(&If{Cond: cond, Then: thenStmts, Else: elseStmts})
 	}
+	// Every written register keeps its canonical name so a later read never
+	// picks up a stale arm expression, even when its writeback was skipped.
 	for r := range regs {
 		name := d.regName(r)
 		d.declare(name)
 		d.env.reg[r] = varExpr(name)
 	}
-	d.env.acc = varExpr(accName)
+	if accName != "" {
+		d.env.acc = varExpr(accName)
+	} else {
+		// The join never reads the accumulator before overwriting it.
+		d.setAcc(undefinedExpr())
+	}
 	return join
 }
 
@@ -772,7 +791,9 @@ func (d *dctx) take() []Stmt {
 // captureBranch emits one arm of a conditional from a cloned base environment
 // and returns its statements. A non-terminal arm writes the registers and the
 // accumulator it changed back to their canonical names before merging at the
-// join; a terminal arm never reaches the join and needs no writeback.
+// join; a terminal arm never reaches the join and needs no writeback. regs is
+// the writeback set the join still observes, and an empty accName means the
+// join never reads the accumulator, so the arm writes none back.
 func (d *dctx) captureBranch(regs map[uint32]bool, accName string, base *env, fn func()) []Stmt {
 	d.env = base.clone()
 	saved := d.stmts
@@ -787,7 +808,7 @@ func (d *dctx) captureBranch(regs map[uint32]bool, accName string, base *env, fn
 				d.env.reg[rr] = varExpr(name)
 			}
 		}
-		if d.env.acc != nil && !isVar(d.env.acc, accName) {
+		if accName != "" && d.env.acc != nil && !isVar(d.env.acc, accName) {
 			d.stmts = append(d.stmts, &Assign{Target: varExpr(accName), Value: d.env.acc})
 		}
 	}
@@ -1010,8 +1031,11 @@ func (d *dctx) emitLoop(l *loop) {
 	// Straight-line local writes stay symbolic while a block is emitted.
 	// Materialize them at the loop backedge, before the trailing continue, or
 	// the body would appear empty and the loop would lose its computations.
+	// Only registers live at the header are observable on the next iteration;
+	// a dead one is overwritten before any read back at the header.
+	live := d.liveRegsAt(l.header, regs)
 	var updates []Stmt
-	for _, rr := range scope(regs) {
+	for _, rr := range scope(live) {
 		name := d.regName(rr)
 		cur, ok := d.env.reg[rr]
 		if !ok || isVar(cur, name) {

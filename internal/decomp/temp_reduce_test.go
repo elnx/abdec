@@ -425,15 +425,22 @@ func TestReduceTempsIsIdempotent(t *testing.T) {
 // lowerer compiles into a dead accumulator diamond, an accumulator condition,
 // a conditional call and an await. The pre-pass statement list is rendered
 // first so the reduction is measured, not just asserted as an absence.
+//
+// Liveness now drops the dead accumulator join temps of accCond and diamond
+// before this pass runs, so those methods arrive already reduced. The boolean
+// diamond of the value fixture still carries temporaries that only reduceTemps
+// can eliminate, which keeps the measurement meaningful.
 func TestReduceTempsFixture(t *testing.T) {
 	const path = "../../testdata/temp_reduce.abc"
-	names := []string{
-		"#*#accCond", "#*#callUse", "#*#diamond", "#*#awaitUse",
-		"#*#deadCall", "#*#deadPure", "#*#pureChain",
+	cases := []struct{ path, name string }{
+		{path, "#*#accCond"}, {path, "#*#callUse"}, {path, "#*#diamond"},
+		{path, "#*#awaitUse"}, {path, "#*#deadCall"}, {path, "#*#deadPure"},
+		{path, "#*#pureChain"},
+		{"../../testdata/opcodes_value.abc", "#*#bool"},
 	}
 	var before, after strings.Builder
-	for _, name := range names {
-		stmts := decompileBeforeTemps(t, path, name)
+	for _, tc := range cases {
+		stmts := decompileBeforeTemps(t, tc.path, tc.name)
 		before.WriteString(StmtsToString(stmts))
 		d := &dctx{}
 		after.WriteString(StmtsToString(d.reduceTemps(stmts)))

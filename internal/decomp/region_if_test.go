@@ -20,12 +20,15 @@ func regionIfTestCtx(blocks []*block) *dctx {
 
 // regionIfDiamondBlocks is the canonical if/else diamond: block 0 branches to
 // the then block 2 or falls through to the else block 1, and both arms merge
-// at block 3.
+// at block 3. The join reads both arm registers, so their writes are live
+// there and stay in the emitted arms; a dead join write is dropped by the
+// liveness-filtered emitter and covered by live_merge_test.go.
 func regionIfDiamondBlocks() []*block {
 	jnez := flowInsn("jnez")
 	jmp := flowInsn("jmp")
 	ldai := flowInsn("ldai")
 	sta := flowInsn("sta")
+	lda := flowInsn("lda")
 	ret := flowInsn("return")
 	return []*block{
 		{index: 0, start: 0, insts: []isa.Inst{{Offset: 0, Insn: jnez, Target: 2}}, succ: []int{2, 1}},
@@ -39,7 +42,11 @@ func regionIfDiamondBlocks() []*block {
 			{Offset: 5, Insn: sta, Values: []isa.Value{regOperand(1)}},
 			{Offset: 6, Insn: jmp, Target: 3},
 		}, pred: []int{0}, succ: []int{3}},
-		{index: 3, start: 3, insts: []isa.Inst{{Offset: 7, Insn: ret}}, pred: []int{1, 2}},
+		{index: 3, start: 3, insts: []isa.Inst{
+			{Offset: 7, Insn: lda, Values: []isa.Value{regOperand(0)}},
+			{Offset: 8, Insn: lda, Values: []isa.Value{regOperand(1)}},
+			{Offset: 9, Insn: ret},
+		}, pred: []int{1, 2}},
 	}
 }
 
@@ -233,6 +240,15 @@ func TestRegionIfFixturesStayStructured(t *testing.T) {
 // crosses the handler end nor touches a foreign entry.
 func TestRegionIfEmitsHandlerDiamond(t *testing.T) {
 	blocks := regionHandlerDiamondBlocks()
+	// The handler join only loads an immediate and returns, so both arm
+	// registers are dead there. Make it read them so the arm writebacks stay in
+	// the emitted if/else this test inspects; dead join writes are covered by
+	// live_merge_test.go.
+	lda := flowInsn("lda")
+	blocks[4].insts = append([]isa.Inst{
+		{Offset: 90, Insn: lda, Values: []isa.Value{regOperand(1)}},
+		{Offset: 91, Insn: lda, Values: []isa.Value{regOperand(2)}},
+	}, blocks[4].insts...)
 	d := regionTryTestCtx(blocks, handlerTry(1, 5))
 	d.env.acc = varExpr("c")
 
@@ -380,6 +396,14 @@ func TestRegionIfEmitsProtectedDiamond(t *testing.T) {
 		{index: 4, start: 4, insts: []isa.Inst{{Offset: 8, Insn: ret}}, pred: []int{2, 3}},
 		{index: 5, start: 5, insts: []isa.Inst{{Offset: 9, Insn: ldai, Values: []isa.Value{{Kind: isa.Imm, I: 9}}}, {Offset: 10, Insn: ret}}},
 	}
+	// The join reads both arm registers so the arm writebacks stay in the
+	// emitted if/else this test inspects; dead join writes are covered by
+	// live_merge_test.go.
+	lda := flowInsn("lda")
+	blocks[4].insts = append([]isa.Inst{
+		{Offset: 11, Insn: lda, Values: []isa.Value{regOperand(1)}},
+		{Offset: 12, Insn: lda, Values: []isa.Value{regOperand(2)}},
+	}, blocks[4].insts...)
 	d := regionTryTestCtx(blocks, func(c *cfg) {
 		h := tryCatch{tryIndex: 0, typeName: "any", start: 5, end: 6}
 		c.tries = []tryRegion{{blockStart: 0, blockEnd: 5, catches: []tryCatch{h}}}
