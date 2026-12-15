@@ -198,7 +198,8 @@ export class Index {
 - `.so` / `.dylib` / `.dll` 请求会输出真实 `import` 语句，并通过扫描字节码恢复在 native 对象上实际调用的导出名；
 - `abdec-report.json` 增加：
   - `abc[].native_imports`：本地名、导入名、`.so`、已使用导出；
-  - `native_libs`：HAP 内 `.so` 列表，以及是否通过 `napi_module_register` / `napi_define_properties` 判定为 NAPI 模块。
+  - `native_libs`：HAP 内 `.so` 列表，以及是否通过 `napi_module_register` / `napi_define_properties` 判定为 NAPI 模块；
+  - `abc[].audit_warning_counts` / `abc[].audit_warnings`：审计校验告警计数与有界详情（未初始化或未绑定的 `$capture_*`/`$lex*`、无定义标签、`// unstructured` 回退、未解析标识符、常量条件、unsupported/unknown opcode）。CLI 也会打印 `audit warnings: N (...)` 摘要；详情列表按文件和 ABC 有上限，计数保持完整。
 
 native 侧 C/C++ 实现不在 ABC 中，abdec 不会反编译 `.so` 函数体；需要分析 native 漏洞时，可结合 `readelf`、`objdump` 或 Ghidra 对 `.so` 进一步分析。`libnfcprobe.so` 的示例报告：
 

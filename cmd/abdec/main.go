@@ -23,16 +23,18 @@ import (
 var version = "dev"
 
 type abcReport struct {
-	Source                string                `json:"source"`
-	Version               string                `json:"version"`
-	Classes               int                   `json:"classes"`
-	Methods               int                   `json:"methods"`
-	Files                 int                   `json:"files"`
-	UnsupportedComments   int                   `json:"unsupported_comments"`
-	UnknownOpcodeComments int                   `json:"unknown_opcode_comments"`
-	IRMethods             int                   `json:"ir_methods,omitempty"`
-	NativeImports         []decomp.NativeImport `json:"native_imports,omitempty"`
-	Warnings              []string              `json:"warnings,omitempty"`
+	Source                string                     `json:"source"`
+	Version               string                     `json:"version"`
+	Classes               int                        `json:"classes"`
+	Methods               int                        `json:"methods"`
+	Files                 int                        `json:"files"`
+	UnsupportedComments   int                        `json:"unsupported_comments"`
+	UnknownOpcodeComments int                        `json:"unknown_opcode_comments"`
+	IRMethods             int                        `json:"ir_methods,omitempty"`
+	NativeImports         []decomp.NativeImport      `json:"native_imports,omitempty"`
+	Warnings              []string                   `json:"warnings,omitempty"`
+	AuditWarningCounts    *decomp.AuditWarningCounts `json:"audit_warning_counts,omitempty"`
+	AuditWarnings         []decomp.AuditWarning      `json:"audit_warnings,omitempty"`
 }
 
 type report struct {
@@ -111,6 +113,9 @@ func run() error {
 	fmt.Printf("abdec: %d abc file(s), %d output file(s), %d ms\n", len(rep.ABC), len(rep.Outputs), rep.ElapsedMS)
 	for _, a := range rep.ABC {
 		fmt.Printf("  %-40s abc %-10s classes=%-5d methods=%-6d files=%d\n", a.Source, a.Version, a.Classes, a.Methods, a.Files)
+		if line := auditSummaryLine(a.Source, a.AuditWarningCounts); line != "" {
+			fmt.Println(line)
+		}
 	}
 	return nil
 }
@@ -124,12 +129,20 @@ func decompileABC(data []byte, name string, w *project.Writer, rep *report, modu
 	if err := w.Add(files, name); err != nil {
 		return err
 	}
+	var auditCounts *decomp.AuditWarningCounts
+	if stats.AuditWarningCounts.Total() > 0 {
+		c := stats.AuditWarningCounts
+		auditCounts = &c
+	}
 	rep.ABC = append(rep.ABC, abcReport{
 		Source: name, Version: f.Header.VersionString(), Classes: stats.Classes,
 		Methods: stats.Methods, Files: stats.Files,
 		UnsupportedComments: stats.UnsupportedComments, UnknownOpcodeComments: stats.UnknownOpcodeComments,
-		IRMethods:     stats.IRMethods,
-		NativeImports: stats.NativeImports, Warnings: warnings,
+		IRMethods:          stats.IRMethods,
+		NativeImports:      stats.NativeImports,
+		Warnings:           warnings,
+		AuditWarningCounts: auditCounts,
+		AuditWarnings:      stats.AuditWarnings,
 	})
 	fmt.Printf("abdec: decompiled %s (abc %s): %d classes, %d methods (%d via IR)\n", name, f.Header.VersionString(), stats.Classes, stats.Methods, stats.IRMethods)
 	return nil
@@ -196,6 +209,19 @@ func decompileDir(dir string, w *project.Writer, rep *report, module string, job
 		}
 	}
 	return nil
+}
+
+// auditSummaryLine renders the concise CLI audit warning summary for one ABC.
+// It returns "" when the ABC has no audit warnings.
+func auditSummaryLine(source string, counts *decomp.AuditWarningCounts) string {
+	if counts == nil {
+		return ""
+	}
+	total := counts.Total()
+	if total == 0 {
+		return ""
+	}
+	return fmt.Sprintf("  %-40s audit warnings: %d (%s)", source, total, counts.Summary())
 }
 
 func writeReport(w *project.Writer, rep *report) error {

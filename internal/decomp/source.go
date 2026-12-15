@@ -43,6 +43,10 @@ type BuildStats struct {
 	// migration coverage signal; unsupported methods still use the legacy
 	// emitter.
 	IRMethods int
+	// AuditWarningCounts is the complete validation tally for the generated
+	// source. AuditWarnings holds a bounded, deterministic sample of details.
+	AuditWarningCounts AuditWarningCounts
+	AuditWarnings      []AuditWarning
 }
 
 type sourceGroup struct {
@@ -61,6 +65,9 @@ type methodCache struct {
 	mu      sync.Mutex
 	m       map[*abc.Method]*methodEntry
 	inlined map[*abc.Method]bool
+	// audit is attached to one group build after prewarming. Rendering for a
+	// group is single-threaded, so the session needs no lock.
+	audit *auditSession
 }
 
 func newMethodCache() *methodCache {
@@ -157,6 +164,8 @@ type groupBuild struct {
 	warnings              []string
 	unsupportedComments   int
 	unknownOpcodeComments int
+	auditWarnings         []AuditWarning
+	auditCounts           AuditWarningCounts
 }
 
 // BuildProject groups records by their SOURCE_FILE tag and renders one ArkTS
@@ -225,6 +234,15 @@ func BuildProjectWithWorkers(f *abc.File, abcName, defaultModule string, workers
 		stats.Files++
 		stats.UnsupportedComments += r.unsupportedComments
 		stats.UnknownOpcodeComments += r.unknownOpcodeComments
+		stats.AuditWarningCounts.merge(r.auditCounts)
+		if len(r.auditWarnings) > 0 && len(stats.AuditWarnings) < maxAuditWarningsPerABC {
+			room := maxAuditWarningsPerABC - len(stats.AuditWarnings)
+			add := r.auditWarnings
+			if len(add) > room {
+				add = add[:room]
+			}
+			stats.AuditWarnings = append(stats.AuditWarnings, add...)
+		}
 		stats.NativeImports = appendUniqueImports(stats.NativeImports, r.native)
 		warnings = append(warnings, r.warnings...)
 		out = append(out, r.file)
@@ -249,6 +267,12 @@ func buildGroup(f *abc.File, g *sourceGroup, abcName string, sem chan struct{}, 
 	prepareGroupRendering(f, g.classes, cache)
 	nativeImports := collectNativeImports(f, g.classes)
 	imports, exports := collectModuleData(f, g.classes)
+	cache.audit = newAuditSession(g.path, newAuditScope(f, g.classes, imports, nativeImports))
+	for _, c := range g.classes {
+		for m, name := range classMethodNames(c).byPtr {
+			cache.audit.setMethodName(m, name)
+		}
+	}
 	var body strings.Builder
 	seen := map[string]int{}
 	exportedLocals := moduleLocalExportNames(exports)
@@ -286,6 +310,7 @@ func buildGroup(f *abc.File, g *sourceGroup, abcName string, sem chan struct{}, 
 			mt := methodTypesForEntry(f, m, cache.get(f, m))
 			ret := methodReturnAnnotation(f, m, cache, mt)
 			rewrite := cachedBodyRewrite(m, cache.get(f, m))
+			cache.audit.setMethodName(m, name)
 			fmt.Fprintf(&body, "%sfunction %s(%s): %s {\n", async, name, rewrite.paramList(), ret)
 			renderMethodBodyWithRewrite(&body, f, m, cache, nil, rewrite)
 			body.WriteString("}\n\n")
@@ -335,6 +360,15 @@ func buildGroup(f *abc.File, g *sourceGroup, abcName string, sem chan struct{}, 
 		b.WriteByte('\n')
 	}
 	st.unsupportedComments, st.unknownOpcodeComments = countGeneratedDiagnostics(body.String())
+	if cache.audit != nil {
+		st.auditWarnings, st.auditCounts = cache.audit.result()
+		if st.unsupportedComments > st.auditCounts.UnsupportedOpcode {
+			st.auditCounts.UnsupportedOpcode = st.unsupportedComments
+		}
+		if st.unknownOpcodeComments > st.auditCounts.UnknownOpcode {
+			st.auditCounts.UnknownOpcode = st.unknownOpcodeComments
+		}
+	}
 	st.file = SourceFile{Path: g.path, Content: []byte(strings.TrimRight(b.String(), "\n") + "\n")}
 	return st
 }
@@ -731,7 +765,12 @@ func renderClass(b *strings.Builder, f *abc.File, c *abc.Class, seen map[string]
 		if plan != nil && plan.skip[m] {
 			if m == plan.build.InitialRender && plan.build != nil {
 				stats.methods++
-				writeArkUIBuildMethod(b, plan.build.Roots)
+				var buildBody strings.Builder
+				writeArkUIBuildMethod(&buildBody, plan.build.Roots)
+				b.WriteString(buildBody.String())
+				if cache.audit != nil {
+					cache.audit.auditRenderedText("build", buildBody.String())
+				}
 			}
 			continue
 		}
@@ -744,6 +783,7 @@ func renderClass(b *strings.Builder, f *abc.File, c *abc.Class, seen map[string]
 			stats.irMethods++
 		}
 		rewrite := cachedBodyRewrite(m, e)
+		cache.audit.setMethodName(m, mn)
 		params := rewrite.paramList()
 		ctor := m.IsConstructor() || mn == "constructor"
 		if ctor {
@@ -1117,6 +1157,7 @@ func renderMethodBodyWithRewrite(b *strings.Builder, f *abc.File, m *abc.Method,
 	// already contain some aN names; those are skipped to avoid duplicate
 	// lets.
 	argNames := map[string]bool{}
+	var argBindNames []string
 	if m.Code != nil && m.Code.NumArgs > 0 {
 		n := int(m.Code.NumArgs)
 		for i := range n {
@@ -1137,6 +1178,7 @@ func renderMethodBodyWithRewrite(b *strings.Builder, f *abc.File, m *abc.Method,
 				if !read[name] {
 					continue
 				}
+				argBindNames = append(argBindNames, name)
 				if i < len(mt.Params) && mt.Params[i] != "" {
 					binds = append(binds, fmt.Sprintf("%s: %s = args[%d]", name, mt.Params[i], i))
 				} else {
@@ -1174,6 +1216,21 @@ func renderMethodBodyWithRewrite(b *strings.Builder, f *abc.File, m *abc.Method,
 	}
 	for _, s := range stmts {
 		s.writeStmt(b, 2)
+	}
+	if cache != nil && cache.audit != nil {
+		var params []string
+		if rewrite.realParams {
+			for _, p := range rewrite.params {
+				params = append(params, p.name)
+			}
+		}
+		cache.audit.auditMethod(m, auditMethodInput{
+			stmts:        stmts,
+			locals:       locals,
+			argBinds:     argBindNames,
+			params:       params,
+			variadicArgs: !rewrite.realParams,
+		})
 	}
 }
 

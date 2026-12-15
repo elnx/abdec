@@ -1,0 +1,1214 @@
+package decomp
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/elnx/abdec/internal/abc"
+)
+
+// Audit warning kinds. They are intentionally narrow and actionable: each
+// warning points at a construct in the generated source that an auditor should
+// review because the decompiler could not prove the original binding or
+// control flow.
+const (
+	AuditUnboundCapture          = "unbound_capture"
+	AuditUninitializedCapture    = "uninitialized_capture"
+	AuditUnresolvedLabel         = "unresolved_label"
+	AuditUnstructuredControlFlow = "unstructured_control_flow"
+	AuditFreeIdentifier          = "free_identifier"
+	AuditSuspiciousCondition     = "suspicious_condition"
+	AuditUnsupportedOpcode       = "unsupported_opcode"
+	AuditUnknownOpcode           = "unknown_opcode"
+)
+
+const (
+	// maxAuditWarningsPerFile bounds the detailed warning list kept for one
+	// generated source file. Counts are always complete.
+	maxAuditWarningsPerFile = 64
+	// maxAuditWarningsPerABC bounds the detailed warning list returned in
+	// BuildStats/AuditWarnings for one ABC or HAP report. Counts stay complete.
+	maxAuditWarningsPerABC = 256
+)
+
+// AuditWarning is one validation diagnostic for generated source. File is the
+// generated project-relative path, Method is the rendered method name when one
+// is available, and Detail describes the concrete hazard. Line is optional and
+// left zero when the warning is attributed only to its method.
+type AuditWarning struct {
+	File   string `json:"file"`
+	Method string `json:"method,omitempty"`
+	Kind   string `json:"kind"`
+	Detail string `json:"detail"`
+	Line   int    `json:"line,omitempty"`
+}
+
+// AuditWarningCounts is the complete per-kind warning tally for one ABC or
+// report entry. Detailed warnings may be capped; these counts are not.
+type AuditWarningCounts struct {
+	UnboundCapture          int `json:"unbound_capture,omitempty"`
+	UninitializedCapture    int `json:"uninitialized_capture,omitempty"`
+	UnresolvedLabel         int `json:"unresolved_label,omitempty"`
+	UnstructuredControlFlow int `json:"unstructured_control_flow,omitempty"`
+	FreeIdentifier          int `json:"free_identifier,omitempty"`
+	SuspiciousCondition     int `json:"suspicious_condition,omitempty"`
+	UnsupportedOpcode       int `json:"unsupported_opcode,omitempty"`
+	UnknownOpcode           int `json:"unknown_opcode,omitempty"`
+}
+
+func (c *AuditWarningCounts) add(kind string, n int) {
+	switch kind {
+	case AuditUnboundCapture:
+		c.UnboundCapture += n
+	case AuditUninitializedCapture:
+		c.UninitializedCapture += n
+	case AuditUnresolvedLabel:
+		c.UnresolvedLabel += n
+	case AuditUnstructuredControlFlow:
+		c.UnstructuredControlFlow += n
+	case AuditFreeIdentifier:
+		c.FreeIdentifier += n
+	case AuditSuspiciousCondition:
+		c.SuspiciousCondition += n
+	case AuditUnsupportedOpcode:
+		c.UnsupportedOpcode += n
+	case AuditUnknownOpcode:
+		c.UnknownOpcode += n
+	}
+}
+
+func (c *AuditWarningCounts) merge(other AuditWarningCounts) {
+	c.UnboundCapture += other.UnboundCapture
+	c.UninitializedCapture += other.UninitializedCapture
+	c.UnresolvedLabel += other.UnresolvedLabel
+	c.UnstructuredControlFlow += other.UnstructuredControlFlow
+	c.FreeIdentifier += other.FreeIdentifier
+	c.SuspiciousCondition += other.SuspiciousCondition
+	c.UnsupportedOpcode += other.UnsupportedOpcode
+	c.UnknownOpcode += other.UnknownOpcode
+}
+
+// Total returns the total number of audit warnings counted.
+func (c AuditWarningCounts) Total() int {
+	return c.UnboundCapture + c.UninitializedCapture + c.UnresolvedLabel +
+		c.UnstructuredControlFlow + c.FreeIdentifier + c.SuspiciousCondition +
+		c.UnsupportedOpcode + c.UnknownOpcode
+}
+
+// Summary renders nonzero counts in a stable, human-readable order.
+func (c AuditWarningCounts) Summary() string {
+	type entry struct {
+		name  string
+		count int
+	}
+	entries := []entry{
+		{AuditUnboundCapture, c.UnboundCapture},
+		{AuditUninitializedCapture, c.UninitializedCapture},
+		{AuditUnresolvedLabel, c.UnresolvedLabel},
+		{AuditUnstructuredControlFlow, c.UnstructuredControlFlow},
+		{AuditFreeIdentifier, c.FreeIdentifier},
+		{AuditSuspiciousCondition, c.SuspiciousCondition},
+		{AuditUnsupportedOpcode, c.UnsupportedOpcode},
+		{AuditUnknownOpcode, c.UnknownOpcode},
+	}
+	parts := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if e.count != 0 {
+			parts = append(parts, fmt.Sprintf("%s=%d", e.name, e.count))
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
+// auditScope holds file-level bindings that are visible to every method body:
+// imports, module variables, exports, top-level functions and class names.
+type auditScope struct {
+	names map[string]bool
+}
+
+func newAuditScope(f *abc.File, classes []*abc.Class, imports []abc.ModuleImport, native []NativeImport) *auditScope {
+	s := &auditScope{names: map[string]bool{}}
+	for _, imp := range imports {
+		if imp.LocalName != "" {
+			s.names[imp.LocalName] = true
+		}
+	}
+	for _, imp := range native {
+		if imp.Local != "" {
+			s.names[imp.Local] = true
+		}
+	}
+	for _, d := range collectModuleVars(f, classes) {
+		if d != nil && d.name != "" {
+			s.names[d.name] = true
+		}
+	}
+	for _, c := range classes {
+		if c == nil {
+			continue
+		}
+		if c.Name != "" && validIdent(c.Name) {
+			s.names[c.Name] = true
+		}
+		layout := buildModuleLayout(c, nil)
+		if !layout.failSafe {
+			for _, g := range layout.groups {
+				if g.name != "" {
+					s.names[g.name] = true
+				}
+			}
+			for _, e := range layout.enums {
+				if e.name != "" {
+					s.names[e.name] = true
+				}
+			}
+		}
+		names := moduleClassMethodNames(c, layout)
+		for _, name := range names.byPtr {
+			if name != "" {
+				s.names[name] = true
+			}
+		}
+	}
+	return s
+}
+
+func (s *auditScope) has(name string) bool {
+	return s != nil && s.names[name]
+}
+
+// auditSession collects validation warnings for one generated source file.
+type auditSession struct {
+	file        string
+	scope       *auditScope
+	methodNames map[*abc.Method]string
+	warnings    []AuditWarning
+	counts      AuditWarningCounts
+}
+
+func newAuditSession(file string, scope *auditScope) *auditSession {
+	return &auditSession{
+		file:        file,
+		scope:       scope,
+		methodNames: map[*abc.Method]string{},
+	}
+}
+
+func (s *auditSession) setMethodName(m *abc.Method, name string) {
+	if s == nil || m == nil || name == "" {
+		return
+	}
+	s.methodNames[m] = name
+}
+
+func (s *auditSession) methodName(m *abc.Method) string {
+	if m == nil {
+		return ""
+	}
+	if s != nil {
+		if name, ok := s.methodNames[m]; ok && name != "" {
+			return name
+		}
+	}
+	if m.Name != "" {
+		if name := methodDisplayName(m, map[string]int{}); name != "" {
+			return name
+		}
+		return m.Name
+	}
+	return ""
+}
+
+func (s *auditSession) add(method, kind, detail string) {
+	if s == nil || kind == "" {
+		return
+	}
+	s.counts.add(kind, 1)
+	if len(s.warnings) >= maxAuditWarningsPerFile {
+		return
+	}
+	s.warnings = append(s.warnings, AuditWarning{
+		File:   s.file,
+		Method: method,
+		Kind:   kind,
+		Detail: detail,
+	})
+}
+
+func (s *auditSession) result() ([]AuditWarning, AuditWarningCounts) {
+	if s == nil {
+		return nil, AuditWarningCounts{}
+	}
+	return s.warnings, s.counts
+}
+
+type auditMethodInput struct {
+	stmts        []Stmt
+	locals       []string
+	argBinds     []string
+	params       []string
+	variadicArgs bool
+}
+
+func isCaptureName(name string) bool {
+	return strings.HasPrefix(name, "$capture_") || strings.HasPrefix(name, "$lex")
+}
+
+// knownGlobalNames is the conservative whitelist for ECMAScript, ArkTS and
+// ArkUI ambient identifiers. A missing entry causes a warning, so this list
+// favours false negatives over noise.
+var knownGlobalNames = map[string]bool{
+	// ECMAScript/TypeScript globals, builtins and type helpers.
+	"undefined": true, "NaN": true, "Infinity": true, "globalThis": true, "global": true,
+	"Object": true, "Function": true, "Boolean": true, "Symbol": true,
+	"Error": true, "EvalError": true, "RangeError": true, "ReferenceError": true,
+	"SyntaxError": true, "TypeError": true, "URIError": true, "AggregateError": true,
+	"Number": true, "BigInt": true, "Math": true, "Date": true, "String": true, "RegExp": true,
+	"Array": true, "Int8Array": true, "Uint8Array": true, "Uint8ClampedArray": true,
+	"Int16Array": true, "Uint16Array": true, "Int32Array": true, "Uint32Array": true,
+	"Float32Array": true, "Float64Array": true, "BigInt64Array": true, "BigUint64Array": true,
+	"Map": true, "Set": true, "WeakMap": true, "WeakSet": true, "WeakRef": true,
+	"FinalizationRegistry": true, "ArrayBuffer": true, "SharedArrayBuffer": true,
+	"DataView": true, "Atomics": true, "JSON": true, "Promise": true, "Proxy": true,
+	"Reflect": true, "Intl": true, "WebAssembly": true, "console": true,
+	"Generator": true, "AsyncGenerator": true, "GeneratorFunction": true, "AsyncFunction": true,
+	"parseInt": true, "parseFloat": true, "isNaN": true, "isFinite": true,
+	"decodeURI": true, "decodeURIComponent": true, "encodeURI": true, "encodeURIComponent": true,
+	"escape": true, "unescape": true, "eval": true,
+	"setTimeout": true, "clearTimeout": true, "setInterval": true, "clearInterval": true,
+	"queueMicrotask": true, "structuredClone": true, "atob": true, "btoa": true,
+	"TextEncoder": true, "TextDecoder": true, "URL": true, "URLSearchParams": true,
+	"Response": true, "Request": true, "Headers": true, "fetch": true,
+	"AbortController": true, "AbortSignal": true, "FormData": true, "Blob": true, "File": true,
+	"FileReader": true, "crypto": true, "performance": true, "process": true,
+	"Buffer": true, "require": true, "module": true, "exports": true,
+	"__dirname": true, "__filename": true,
+	"this": true, "super": true, "arguments": true, "args": true,
+	"PropertyKey": true, "ThisType": true, "Partial": true, "Required": true,
+	"Readonly": true, "Pick": true, "Omit": true, "Record": true, "Exclude": true,
+	"Extract": true, "NonNullable": true, "Parameters": true, "ReturnType": true,
+	"InstanceType": true, "Awaited": true, "Uppercase": true, "Lowercase": true,
+	"Capitalize": true, "Uncapitalize": true,
+
+	// ArkTS runtime helpers and common ambient SDK globals.
+	"Runtime": true, "ErrorCallback": true, "AsyncCallback": true, "Callback": true,
+	"BusinessError": true, "Want": true, "AbilityConstant": true, "UIAbility": true,
+	"AbilityStage": true, "ServiceExtensionAbility": true, "ExtensionAbility": true,
+	"DataAbilityHelper": true, "featureAbility": true, "ohos": true,
+	"getContext": true, "window": true, "windowManager": true, "display": true,
+	"hilog": true, "router": true, "prompt": true, "common": true,
+	"commonEventManager": true, "abilityAccessCtrl": true, "AppStorage": true,
+	"AppStorageV2": true, "PersistenceV2": true, "PersistentStorage": true,
+	"Environment": true, "EnvironmentVars": true, "LocalStorage": true,
+	"UIUtils": true, "UIContext": true, "ComponentContent": true, "FrameNode": true,
+	"NodeController": true, "BuilderNode": true, "OffscreenCanvas": true,
+	"OffscreenCanvasRenderingContext2D": true, "CanvasRenderingContext2D": true,
+	"CanvasGradient": true, "CanvasPattern": true, "Path2D": true, "ImageData": true,
+	"PixelMap": true, "PixelMapFormat": true, "ImagePacker": true, "ImageSource": true,
+	"createImageSource": true, "createPixelMap": true, "WantAgent": true,
+	"resourceManager": true, "i18n": true, "intl": true, "accessibility": true,
+	"account": true, "appAccount": true, "bundleManager": true, "camera": true,
+	"cameraPicker": true, "certificateManager": true, "cryptoFramework": true,
+	"dataShare": true, "dataSharePredicates": true, "deviceInfo": true,
+	"deviceAttest": true, "distributedDeviceManager": true, "distributedKVStore": true,
+	"distributedObject": true, "distributedRelationalStore": true, "dragController": true,
+	"enterpriseDeviceManagement": true, "fileApi": true, "fileIo": true, "fs": true,
+	"fileShare": true, "fileUri": true, "geoLocationManager": true, "hichecker": true,
+	"hidebug": true, "hiTraceMeter": true, "hiAppEvent": true, "input": true,
+	"inputDevice": true, "inputEventClient": true, "inputMethod": true, "keyCode": true,
+	"light": true, "location": true, "media": true, "mediaLibrary": true,
+	"multimedia": true, "nfcController": true, "notificationManager": true,
+	"pasteboard": true, "permission": true, "privacyManager": true, "radios": true,
+	"relationalStore": true, "request": true, "screen": true, "screenLock": true,
+	"sensor": true, "sms": true, "telephony": true, "thermal": true, "time": true,
+	"unifiedDataChannel": true, "uniformTypeDescriptor": true, "usbManager": true,
+	"userAuth": true, "vibrator": true, "wantAgent": true, "weather": true,
+	"wifiManager": true, "workScheduler": true, "zlib": true, "util": true, "url": true,
+	"uri": true, "xml": true, "convertxml": true, "taskpool": true, "worker": true,
+	"measure": true, "expect": true,
+	"getAbilityContext": true, "getUIContext": true, "businessError": true,
+
+	// ArkUI component, decorator and enum globals.
+	"Text": true, "Column": true, "Row": true, "Button": true, "Image": true,
+	"Stack": true, "List": true, "ListItem": true, "ListItemGroup": true,
+	"ForEach": true, "LazyForEach": true, "Scroll": true, "Swiper": true, "Grid": true,
+	"GridItem": true, "Flex": true, "Blank": true, "Divider": true, "Progress": true,
+	"Slider": true, "TextInput": true, "TextArea": true, "Toggle": true, "Checkbox": true,
+	"Radio": true, "Select": true, "Navigator": true, "Web": true, "Canvas": true,
+	"Shape": true, "Path": true, "Circle": true, "Rect": true, "Line": true,
+	"Polyline": true, "Polygon": true, "LoadingProgress": true, "Refresh": true,
+	"Badge": true, "Marquee": true, "Counter": true, "DatePicker": true, "TimePicker": true,
+	"TextPicker": true, "Span": true, "ImageSpan": true, "SymbolGlyph": true,
+	"SymbolSpan": true, "Search": true, "Rating": true, "Stepper": true,
+	"StepperItem": true, "NavDestination": true, "Navigation": true, "NavRouter": true,
+	"SideBarContainer": true, "TabContent": true, "Tabs": true, "RelativeContainer": true,
+	"WaterFlow": true, "FlowItem": true, "AlphabetIndexer": true, "PatternLock": true,
+	"RichText": true, "RichEditor": true, "XComponent": true, "PluginComponent": true,
+	"RemoteWindow": true, "FormComponent": true, "FormLink": true, "ContentSlot": true,
+	"EffectComponent": true, "EmbeddedComponent": true, "UIExtensionComponent": true,
+	"AbilityComponent": true, "Menu": true, "MenuItem": true, "MenuItemGroup": true,
+	"Popup": true, "Dialog": true, "CustomDialogController": true, "AlertDialog": true,
+	"ActionSheet": true, "TextOverflow": true, "FontWeight": true, "FontStyle": true,
+	"Color": true, "Alignment": true, "AlignmentRule": true, "HorizontalAlign": true,
+	"VerticalAlign": true, "FlexAlign": true, "FlexDirection": true, "FlexWrap": true,
+	"ItemAlign": true, "JustifyContent": true, "TextAlign": true,
+	"TextAlignVertical": true, "TextDecorationType": true, "TextCase": true,
+	"TextHeightAdaptivePolicy": true, "ImageFit": true, "ImageInterpolation": true,
+	"ImageRepeat": true, "ImageRenderMode": true, "ObjectFit": true, "BorderStyle": true,
+	"BorderWidth": true, "Visibility": true, "Edge": true, "EdgeWidths": true,
+	"EdgeColors": true, "EdgeStyles": true, "Padding": true, "Margin": true,
+	"BorderRadiuses": true, "BorderOptions": true, "ColorStop": true, "GradientColor": true,
+	"LinearGradient": true, "SweepGradient": true, "RadialGradient": true,
+	"ShadowOptions": true, "ShadowStyle": true, "BlurStyle": true, "BlurOptions": true,
+	"Curve": true, "PlayMode": true, "ScrollBar": true, "BarState": true,
+	"ScrollState": true, "ScrollDirection": true, "ScrollAlign": true, "ScrollEdge": true,
+	"EdgeEffect": true, "NestedScrollMode": true, "ListDirection": true,
+	"ListItemStyle": true, "Axis": true, "SwiperIndicator": true,
+	"SwiperDisplayMode": true, "GridDirection": true, "GridItemAlignment": true,
+	"GridItemStyle": true, "GridRow": true, "GridCol": true, "BreakpointsReference": true,
+	"GridRowDirection": true, "FlexOptions": true, "FlexSpaceOptions": true,
+	"LayoutWeight": true, "ConstraintSizeOptions": true, "SizeOptions": true,
+	"Position": true, "TranslateOptions": true, "ScaleOptions": true, "RotateOptions": true,
+	"RotateAngleOptions": true, "Matrix4Transit": true, "Point": true, "TouchObject": true,
+	"TouchEvent": true, "MouseEvent": true, "ClickEvent": true, "KeyEvent": true,
+	"GestureEvent": true, "DragEvent": true, "PanGestureEvent": true,
+	"TapGestureEvent": true, "Gesture": true, "TapGesture": true, "LongPressGesture": true,
+	"PanGesture": true, "PinchGesture": true, "RotationGesture": true, "SwipeGesture": true,
+	"GestureGroup": true, "GestureMode": true, "GestureMask": true,
+	"GesturePriorityMask": true, "HitTestMode": true, "ResponseRegion": true,
+	"TouchType": true, "SourceType": true, "ToolbarItem": true, "TitleOptions": true,
+	"SheetOptions": true, "BindOptions": true, "CustomBuilder": true, "BuilderParam": true,
+	"Component": true, "ComponentV2": true, "Entry": true, "Preview": true,
+	"Builder": true, "Styles": true, "Extend": true, "AnimatableExtend": true,
+	"State": true, "Prop": true, "Link": true, "Provide": true, "Consume": true,
+	"Observed": true, "ObservedV2": true, "Trace": true, "Watch": true, "Track": true,
+	"ObjectLink": true, "StorageLink": true, "StorageProp": true,
+	"LocalStorageLink": true, "LocalStorageProp": true, "Require": true,
+	"Reusable": true, "CustomDialog": true, "Concurrent": true, "Sendable": true,
+	"Type": true, "Observe": true, "Once": true, "Event": true, "Param": true,
+	"Monitor": true, "Computed": true, "Local": true, "Provider": true, "Consumer": true,
+	"Model": true, "ReusableV2": true, "New": true,
+	"$r": true, "$rawfile": true, "$ohos": true, "$preview": true, "$context": true,
+	"$app": true, "$global": true, "$favorite": true, "$dynamic": true,
+
+	// ArkUI compiler/runtime globals injected around generated components.
+	"ObservedPropertySimplePU": true, "ObservedPropertyObjectPU": true,
+	"ObservedPropertyAbstractPU": true, "ObservedPropertyPU": true,
+	"ObservedPropertyObjectV2": true, "SynchedPropertySimpleOneWayPU": true,
+	"SynchedPropertySimpleTwoWayPU": true, "SynchedPropertyObjectOneWayPU": true,
+	"SynchedPropertyObjectTwoWayPU": true, "SynchedPropertyNesedObjectPU": true,
+	"SynchedPropertyNesedObjectV2": true, "SubscriberManager": true,
+	"ViewPU": true, "ViewV2": true, "View": true, "ViewBase": true, "PUV2ViewBase": true,
+	"ViewStackProcessor": true, "registerNamedRoute": true, "requireNapi": true,
+	"Scroller": true, "makeObserved": true, "makeV1Observed": true, "wrapBuilder": true,
+	"getUINodeInstance": true, "updateStateVars": true, "resetStateVarsOnReuse": true,
+	"initialRender": true, "rerender": true, "getEntryName": true, "sendEventByElmtId": true,
+	"NativeViewPartialUpdate": true, "stateMgmt": true,
+}
+
+type auditAnalyzer struct {
+	session *auditSession
+	method  string
+	scope   *auditScope
+
+	bound    map[string]bool
+	declared map[string]bool
+	assigned map[string]bool
+
+	warned       map[string]bool
+	checkedConds map[Expr]bool
+	labels       map[string]bool
+	gotos        []string
+	comments     []*Comment
+	notes        []*Label
+}
+
+// auditMethod validates one rendered method body. Stmts are the final renamed,
+// cast-applied and filtered statements; locals/argBinds/params describe the
+// bindings the renderer emitted before them.
+func (s *auditSession) auditMethod(m *abc.Method, in auditMethodInput) {
+	if s == nil {
+		return
+	}
+	a := &auditAnalyzer{
+		session:      s,
+		method:       s.methodName(m),
+		scope:        s.scope,
+		bound:        map[string]bool{"this": true, "arguments": true, "$exception": true, "$item": true},
+		declared:     map[string]bool{},
+		assigned:     map[string]bool{},
+		warned:       map[string]bool{},
+		checkedConds: map[Expr]bool{},
+		labels:       map[string]bool{},
+	}
+	if in.variadicArgs {
+		a.bound["args"] = true
+	}
+	initState := map[string]bool{}
+	for _, name := range in.locals {
+		if name == "" {
+			continue
+		}
+		a.bound[name] = true
+		if isCaptureName(name) {
+			a.declared[name] = true
+		}
+	}
+	for _, name := range in.argBinds {
+		if name == "" {
+			continue
+		}
+		a.bound[name] = true
+		if isCaptureName(name) {
+			a.declared[name] = true
+			initState[name] = true
+		}
+	}
+	for _, name := range in.params {
+		if name == "" {
+			continue
+		}
+		a.bound[name] = true
+		if isCaptureName(name) {
+			a.declared[name] = true
+			initState[name] = true
+		}
+	}
+	a.collectBindings(in.stmts)
+	a.collectMarkers(in.stmts)
+	a.reportMarkers()
+	a.walkStmts(in.stmts, initState)
+}
+
+// collectBindings records every name declared by the method body and every
+// simple assignment to a capture/lex cell (used for deferred arrow bodies).
+func (a *auditAnalyzer) collectBindings(stmts []Stmt) {
+	for _, s := range stmts {
+		a.collectStmtBindings(s)
+	}
+}
+
+func (a *auditAnalyzer) declare(name string) {
+	if name == "" {
+		return
+	}
+	a.bound[name] = true
+	if isCaptureName(name) {
+		a.declared[name] = true
+	}
+}
+
+func (a *auditAnalyzer) noteAssign(name string) {
+	if name != "" && isCaptureName(name) {
+		a.assigned[name] = true
+	}
+}
+
+func (a *auditAnalyzer) collectStmtBindings(s Stmt) {
+	switch x := s.(type) {
+	case *Let:
+		if x.Decl {
+			a.declare(x.Name)
+		}
+		if x.Value != nil {
+			a.collectExprBindings(x.Value)
+			if x.Decl {
+				a.noteAssign(x.Name)
+			}
+		}
+		if !x.Decl {
+			a.noteAssign(x.Name)
+		}
+	case *Assign:
+		a.collectExprBindings(x.Target)
+		a.collectExprBindings(x.Value)
+		if v, ok := x.Target.(*Var); ok {
+			a.noteAssign(v.Name)
+		}
+	case *ExprStmt:
+		a.collectExprBindings(x.Value)
+	case *Return:
+		a.collectExprBindings(x.Value)
+	case *Throw:
+		a.collectExprBindings(x.Value)
+	case *If:
+		a.collectExprBindings(x.Cond)
+		a.collectBindings(x.Then)
+		a.collectBindings(x.Else)
+	case *While:
+		a.collectExprBindings(x.Cond)
+		a.collectBindings(x.Body)
+	case *DoWhile:
+		a.collectBindings(x.Body)
+		a.collectExprBindings(x.Cond)
+	case *For:
+		a.collectBindings(x.Init)
+		a.collectExprBindings(x.Cond)
+		a.collectBindings(x.Post)
+		a.collectBindings(x.Body)
+	case *ForOf:
+		a.collectExprBindings(x.Iterable)
+		if x.Decl != "" {
+			a.declare(x.Decl)
+		}
+		a.collectBindings(x.Body)
+	case *Switch:
+		a.collectExprBindings(x.Discriminant)
+		for _, c := range x.Cases {
+			a.collectExprBindings(c.Value)
+			a.collectBindings(c.Body)
+		}
+	case *Try:
+		a.collectBindings(x.Body)
+		for _, c := range x.Catches {
+			if c.Param != "" {
+				a.declare(c.Param)
+			}
+			a.collectBindings(c.Body)
+		}
+		a.collectBindings(x.Finally)
+	}
+}
+
+func (a *auditAnalyzer) collectExprBindings(e Expr) {
+	if e == nil {
+		return
+	}
+	switch x := e.(type) {
+	case *Prop:
+		a.collectExprBindings(x.Obj)
+	case *Index:
+		a.collectExprBindings(x.Obj)
+		a.collectExprBindings(x.Idx)
+	case *Call:
+		a.collectExprBindings(x.Callee)
+		for _, arg := range x.Args {
+			a.collectExprBindings(arg)
+		}
+	case *New:
+		a.collectExprBindings(x.Callee)
+		for _, arg := range x.Args {
+			a.collectExprBindings(arg)
+		}
+	case *Bin:
+		a.collectExprBindings(x.L)
+		a.collectExprBindings(x.R)
+	case *Un:
+		a.collectExprBindings(x.X)
+	case *Ternary:
+		a.collectExprBindings(x.Cond)
+		a.collectExprBindings(x.Then)
+		a.collectExprBindings(x.Else)
+	case *ObjectLit:
+		for _, f := range x.Fields {
+			a.collectExprBindings(f.Value)
+		}
+	case *ArrayLit:
+		for _, el := range x.Elems {
+			a.collectExprBindings(el)
+		}
+	case *Await:
+		a.collectExprBindings(x.X)
+	case *Cast:
+		a.collectExprBindings(x.X)
+	case *ProtocolExpr:
+		a.collectExprBindings(x.Target)
+	case *Arrow:
+		for _, p := range x.Params {
+			a.declare(p)
+		}
+		a.collectBindings(x.Body)
+		a.collectExprBindings(x.Result)
+	}
+}
+
+func (a *auditAnalyzer) collectMarkers(stmts []Stmt) {
+	add := func(s Stmt) {
+		switch x := s.(type) {
+		case *Label:
+			if x.Name != "" {
+				a.labels[x.Name] = true
+			}
+			if x.Note != "" && strings.HasPrefix(strings.ToLower(x.Note), "unstructured") {
+				a.notes = append(a.notes, x)
+			}
+		case *Goto:
+			if x.Name != "" {
+				a.gotos = append(a.gotos, x.Name)
+			}
+		case *Comment:
+			a.comments = append(a.comments, x)
+		}
+	}
+	forEachStmt(stmts, add)
+	walkBody(stmts, func(e Expr) {
+		if arrow, ok := e.(*Arrow); ok {
+			forEachStmt(arrow.Body, add)
+		}
+	}, nil)
+}
+
+func (a *auditAnalyzer) reportMarkers() {
+	missing := map[string]bool{}
+	for _, target := range a.gotos {
+		if a.labels[target] || missing[target] {
+			continue
+		}
+		missing[target] = true
+		a.session.add(a.method, AuditUnresolvedLabel, fmt.Sprintf("goto %s has no matching label", target))
+	}
+	for _, note := range a.notes {
+		detail := fmt.Sprintf("label %s: // %s", note.Name, note.Note)
+		if note.Name == "" {
+			detail = "// " + note.Note
+		}
+		a.session.add(a.method, AuditUnstructuredControlFlow, detail)
+	}
+	for _, c := range a.comments {
+		text := strings.TrimSpace(c.Text)
+		switch {
+		case strings.HasPrefix(text, "unsupported "):
+			a.session.add(a.method, AuditUnsupportedOpcode, "// "+text)
+		case strings.HasPrefix(text, "unknown opcode "):
+			a.session.add(a.method, AuditUnknownOpcode, "// "+text)
+		case strings.HasPrefix(strings.ToLower(text), "unstructured"):
+			a.session.add(a.method, AuditUnstructuredControlFlow, "// "+text)
+		}
+	}
+}
+
+func cloneInit(state map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(state))
+	for name, ok := range state {
+		if ok {
+			out[name] = true
+		}
+	}
+	return out
+}
+
+func intersectInit(a, b map[string]bool) map[string]bool {
+	out := map[string]bool{}
+	for name := range a {
+		if b[name] {
+			out[name] = true
+		}
+	}
+	return out
+}
+
+func unionInit(a, b map[string]bool) map[string]bool {
+	out := cloneInit(a)
+	for name, ok := range b {
+		if ok {
+			out[name] = true
+		}
+	}
+	return out
+}
+
+func (a *auditAnalyzer) walkStmts(stmts []Stmt, state map[string]bool) map[string]bool {
+	for _, s := range stmts {
+		state = a.walkStmt(s, state)
+	}
+	return state
+}
+
+func (a *auditAnalyzer) walkStmt(s Stmt, state map[string]bool) map[string]bool {
+	switch x := s.(type) {
+	case *Let:
+		a.visitExpr(x.Value, state)
+		if isCaptureName(x.Name) && x.Name != "" {
+			if x.Value != nil || !x.Decl {
+				state[x.Name] = true
+			} else {
+				delete(state, x.Name)
+			}
+		}
+	case *Assign:
+		if v, ok := x.Target.(*Var); ok {
+			a.visitExpr(x.Value, state)
+			if isCaptureName(v.Name) {
+				state[v.Name] = true
+			}
+			return state
+		}
+		a.visitExpr(x.Target, state)
+		a.visitExpr(x.Value, state)
+	case *ExprStmt:
+		a.visitExpr(x.Value, state)
+	case *Return:
+		a.visitExpr(x.Value, state)
+	case *Throw:
+		a.visitExpr(x.Value, state)
+	case *If:
+		a.checkCondition(x.Cond, "if")
+		a.visitExpr(x.Cond, state)
+		thenState := a.walkStmts(x.Then, cloneInit(state))
+		elseState := state
+		if len(x.Else) > 0 {
+			elseState = a.walkStmts(x.Else, cloneInit(state))
+		}
+		return intersectInit(thenState, elseState)
+	case *While:
+		if x.Cond != nil {
+			a.checkCondition(x.Cond, "while")
+			a.visitExpr(x.Cond, state)
+		}
+		_ = a.walkStmts(x.Body, cloneInit(state))
+		return state
+	case *DoWhile:
+		bodyState := a.walkStmts(x.Body, cloneInit(state))
+		if x.Cond != nil {
+			a.checkCondition(x.Cond, "do")
+			a.visitExpr(x.Cond, bodyState)
+		}
+		return bodyState
+	case *For:
+		initState := cloneInit(state)
+		initState = a.walkStmts(x.Init, initState)
+		if x.Cond != nil {
+			a.checkCondition(x.Cond, "for")
+			a.visitExpr(x.Cond, initState)
+		}
+		bodyState := a.walkStmts(x.Body, cloneInit(initState))
+		_ = a.walkStmts(x.Post, bodyState)
+		return initState
+	case *ForOf:
+		a.visitExpr(x.Iterable, state)
+		bodyState := cloneInit(state)
+		if x.Decl != "" && isCaptureName(x.Decl) {
+			bodyState[x.Decl] = true
+		}
+		_ = a.walkStmts(x.Body, bodyState)
+		return state
+	case *Switch:
+		a.visitExpr(x.Discriminant, state)
+		pre := cloneInit(state)
+		var outs []map[string]bool
+		hasDefault := false
+		for _, c := range x.Cases {
+			if c.Value == nil {
+				hasDefault = true
+			} else {
+				a.visitExpr(c.Value, pre)
+			}
+			outs = append(outs, a.walkStmts(c.Body, cloneInit(pre)))
+		}
+		if !hasDefault {
+			outs = append(outs, pre)
+		}
+		if len(outs) == 0 {
+			return pre
+		}
+		out := cloneInit(outs[0])
+		for _, o := range outs[1:] {
+			out = intersectInit(out, o)
+		}
+		return out
+	case *Try:
+		pre := cloneInit(state)
+		tryOut := a.walkStmts(x.Body, cloneInit(pre))
+		may := unionInit(pre, tryOut)
+		for _, c := range x.Catches {
+			cs := cloneInit(may)
+			if c.Param != "" && isCaptureName(c.Param) {
+				cs[c.Param] = true
+			}
+			co := a.walkStmts(c.Body, cs)
+			may = unionInit(may, co)
+		}
+		if len(x.Finally) > 0 {
+			return a.walkStmts(x.Finally, may)
+		}
+		return may
+	case *RawStmt:
+		a.scanRaw(x.Text, state)
+	}
+	return state
+}
+
+func (a *auditAnalyzer) checkCondition(cond Expr, context string) {
+	if cond == nil || a.checkedConds[cond] {
+		return
+	}
+	a.checkedConds[cond] = true
+	if isLiteralExpr(cond) {
+		text := exprString(cond)
+		// while (true) / do ... while (true) are idiomatic loops, not a
+		// decompiler conditional collapse.
+		if !(context == "while" || context == "do") || text != "true" {
+			a.session.add(a.method, AuditSuspiciousCondition, "literal condition: "+text)
+		}
+	}
+	a.scanConditionExpr(cond)
+}
+
+func (a *auditAnalyzer) scanConditionExpr(e Expr) {
+	switch x := e.(type) {
+	case *Bin:
+		switch x.Op {
+		case "<", "<=", ">", ">=", "==", "!=", "===", "!==":
+			if isLiteralExpr(x.L) && isLiteralExpr(x.R) {
+				a.session.add(a.method, AuditSuspiciousCondition, "constant comparison: "+exprString(x))
+			}
+		case "&&", "||":
+			a.scanConditionExpr(x.L)
+			a.scanConditionExpr(x.R)
+		}
+	case *Un:
+		if x.Op == "!" || x.Op == "!!" {
+			a.scanConditionExpr(x.X)
+		}
+	case *Ternary:
+		a.checkCondition(x.Cond, "ternary")
+	}
+}
+
+func isLiteralExpr(e Expr) bool {
+	switch x := e.(type) {
+	case *Const:
+		return true
+	case *Un:
+		switch x.Op {
+		case "!", "!!", "-", "+", "~", "typeof", "void":
+			return isLiteralExpr(x.X)
+		}
+	}
+	return false
+}
+
+func (a *auditAnalyzer) visitExpr(e Expr, state map[string]bool) {
+	if e == nil {
+		return
+	}
+	switch x := e.(type) {
+	case *Var:
+		a.readIdentifier(x.Name, state)
+	case *Raw:
+		a.scanRaw(x.Text, state)
+	case *ProtocolExpr:
+		a.visitExpr(x.Target, state)
+	case *Prop:
+		a.visitExpr(x.Obj, state)
+	case *Index:
+		a.visitExpr(x.Obj, state)
+		a.visitExpr(x.Idx, state)
+	case *Call:
+		a.visitExpr(x.Callee, state)
+		for _, arg := range x.Args {
+			a.visitExpr(arg, state)
+		}
+	case *New:
+		a.visitExpr(x.Callee, state)
+		for _, arg := range x.Args {
+			a.visitExpr(arg, state)
+		}
+	case *Bin:
+		a.visitExpr(x.L, state)
+		a.visitExpr(x.R, state)
+	case *Un:
+		a.visitExpr(x.X, state)
+	case *Ternary:
+		a.checkCondition(x.Cond, "ternary")
+		a.visitExpr(x.Cond, state)
+		a.visitExpr(x.Then, state)
+		a.visitExpr(x.Else, state)
+	case *ObjectLit:
+		for _, f := range x.Fields {
+			a.visitExpr(f.Value, state)
+		}
+	case *ArrayLit:
+		for _, el := range x.Elems {
+			a.visitExpr(el, state)
+		}
+	case *Await:
+		a.visitExpr(x.X, state)
+	case *Cast:
+		a.visitExpr(x.X, state)
+	case *Arrow:
+		a.analyzeArrow(x, state)
+	}
+}
+
+func (a *auditAnalyzer) analyzeArrow(arrow *Arrow, state map[string]bool) {
+	if arrow == nil {
+		return
+	}
+	// An arrow may run later, after outer assignments. Treat values assigned
+	// anywhere in the method as may-initialized inside the arrow so deferred
+	// callbacks do not create false positives; genuinely never-assigned
+	// captures still warn.
+	arrowState := unionInit(state, a.assigned)
+	for _, p := range arrow.Params {
+		if isCaptureName(p) {
+			arrowState[p] = true
+		}
+	}
+	if arrow.Result != nil {
+		a.visitExpr(arrow.Result, arrowState)
+	}
+	_ = a.walkStmts(arrow.Body, arrowState)
+}
+
+func (a *auditAnalyzer) readIdentifier(name string, state map[string]bool) {
+	if name == "" {
+		return
+	}
+	if isCaptureName(name) {
+		if state[name] {
+			return
+		}
+		kind := AuditUnboundCapture
+		detail := fmt.Sprintf("%s is read without a declaration or assignment", name)
+		if a.declared[name] {
+			kind = AuditUninitializedCapture
+			detail = fmt.Sprintf("%s is read without an initializer", name)
+		}
+		key := kind + ":" + name
+		if a.warned[key] {
+			return
+		}
+		a.warned[key] = true
+		a.session.add(a.method, kind, detail)
+		return
+	}
+	if a.bound[name] || a.scope.has(name) || knownGlobalNames[name] || isReservedWord(name) {
+		return
+	}
+	if !validIdent(name) {
+		return
+	}
+	key := "free:" + name
+	if a.warned[key] {
+		return
+	}
+	a.warned[key] = true
+	a.session.add(a.method, AuditFreeIdentifier, fmt.Sprintf("unresolved identifier %q", name))
+}
+
+// scanRaw inspects opaque raw expression/statement text. It skips strings and
+// comments, ignores property names after a dot, and is deliberately
+// conservative for plain identifiers (only internal/register-like names are
+// reported as free). Capture/lex cells are checked for initialization using
+// simple `name =` assignment detection.
+func (a *auditAnalyzer) scanRaw(text string, state map[string]bool) {
+	scanRawTokens(text, func(tok string, prev, next byte, assignment bool) {
+		if prev == '.' {
+			return
+		}
+		if isCaptureName(tok) {
+			if assignment {
+				state[tok] = true
+				return
+			}
+			a.readIdentifier(tok, state)
+			return
+		}
+		if !isRawFreeCandidate(tok) {
+			return
+		}
+		if assignment {
+			return
+		}
+		a.readIdentifier(tok, state)
+	})
+}
+
+func isRawFreeCandidate(tok string) bool {
+	if tok == "" {
+		return false
+	}
+	if tok[0] == '$' {
+		return true
+	}
+	if len(tok) >= 2 && (tok[0] == 'v' || tok[0] == 'a') {
+		allDigits := true
+		for i := 1; i < len(tok); i++ {
+			if tok[i] < '0' || tok[i] > '9' {
+				allDigits = false
+				break
+			}
+		}
+		return allDigits
+	}
+	return false
+}
+
+// scanRawTokens tokenizes opaque source text while skipping comments and
+// quoted strings. prev is the previous non-space byte (or 0), next is the next
+// non-space byte after the token, and assignment reports a simple single '='
+// immediately following the token.
+func scanRawTokens(text string, visit func(tok string, prev, next byte, assignment bool)) {
+	i := 0
+	for i < len(text) {
+		c := text[i]
+		switch {
+		case c == ' ' || c == '\t' || c == '\r' || c == '\n':
+			i++
+			continue
+		case c == '/' && i+1 < len(text) && text[i+1] == '/':
+			i += 2
+			for i < len(text) && text[i] != '\n' {
+				i++
+			}
+			continue
+		case c == '/' && i+1 < len(text) && text[i+1] == '*':
+			i += 2
+			for i+1 < len(text) && !(text[i] == '*' && text[i+1] == '/') {
+				i++
+			}
+			i += 2
+			continue
+		case c == '\'' || c == '"' || c == '`':
+			q := c
+			i++
+			for i < len(text) {
+				if text[i] == '\\' {
+					i += 2
+					continue
+				}
+				if text[i] == q {
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		}
+		if !isIdentByte(c) {
+			i++
+			continue
+		}
+		start := i
+		for i < len(text) && isIdentByte(text[i]) {
+			i++
+		}
+		tok := text[start:i]
+		if tok[0] >= '0' && tok[0] <= '9' {
+			continue
+		}
+		prev := byte(0)
+		for j := start - 1; j >= 0; j-- {
+			if text[j] != ' ' && text[j] != '\t' && text[j] != '\r' && text[j] != '\n' {
+				prev = text[j]
+				break
+			}
+		}
+		j := i
+		for j < len(text) && (text[j] == ' ' || text[j] == '\t' || text[j] == '\r' || text[j] == '\n') {
+			j++
+		}
+		next := byte(0)
+		if j < len(text) {
+			next = text[j]
+		}
+		assignment := false
+		if next == '=' {
+			after := byte(0)
+			if j+1 < len(text) {
+				after = text[j+1]
+			}
+			assignment = after != '=' && after != '>'
+		}
+		visit(tok, prev, next, assignment)
+	}
+}
+
+func isIdentByte(c byte) bool {
+	return c == '_' || c == '$' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+}
+
+// auditRenderedText validates a rendered method whose AST is unavailable (the
+// ArkUI build method is emitted directly from the page plan). It only checks
+// explicit decompiler markers and capture/lex initialization in line order.
+func (s *auditSession) auditRenderedText(method, text string) {
+	if s == nil || text == "" {
+		return
+	}
+	labels := map[string]bool{}
+	var gotos []string
+	type marker struct {
+		line         int
+		text         string
+		unsupported  bool
+		unknown      bool
+		unstructured bool
+	}
+	var markers []marker
+	declared := map[string]bool{}
+	initialized := map[string]bool{}
+	warned := map[string]bool{}
+	lines := strings.Split(text, "\n")
+	for i, line := range lines {
+		trim := strings.TrimSpace(line)
+		if strings.HasPrefix(trim, "// unsupported ") {
+			markers = append(markers, marker{line: i + 1, text: trim, unsupported: true})
+			continue
+		}
+		if strings.HasPrefix(trim, "// unknown opcode ") {
+			markers = append(markers, marker{line: i + 1, text: trim, unknown: true})
+			continue
+		}
+		if strings.HasPrefix(strings.ToLower(trim), "// unstructured") {
+			markers = append(markers, marker{line: i + 1, text: trim, unstructured: true})
+			continue
+		}
+		if strings.HasPrefix(trim, "goto ") {
+			name := strings.TrimSuffix(strings.TrimSpace(strings.TrimPrefix(trim, "goto ")), ";")
+			if name != "" {
+				gotos = append(gotos, name)
+			}
+		}
+		if idx := strings.Index(trim, ":"); idx > 0 {
+			name := strings.TrimSpace(trim[:idx])
+			if isIdentByte(name[0]) && validIdent(name) && !strings.ContainsAny(name, "()=.") {
+				labels[name] = true
+			}
+		}
+		isLet := strings.HasPrefix(trim, "let ")
+		scanRawTokens(line, func(tok string, prev, next byte, assignment bool) {
+			if prev == '.' || !isCaptureName(tok) {
+				return
+			}
+			if isLet {
+				declared[tok] = true
+				if assignment {
+					initialized[tok] = true
+				}
+				return
+			}
+			if assignment {
+				initialized[tok] = true
+				return
+			}
+			if initialized[tok] || warned[tok] {
+				return
+			}
+			warned[tok] = true
+			if declared[tok] {
+				s.add(method, AuditUninitializedCapture, fmt.Sprintf("%s is read without an initializer (rendered text)", tok))
+			} else {
+				s.add(method, AuditUnboundCapture, fmt.Sprintf("%s is read without a declaration or assignment (rendered text)", tok))
+			}
+		})
+	}
+	for _, m := range markers {
+		switch {
+		case m.unsupported:
+			s.add(method, AuditUnsupportedOpcode, m.text)
+		case m.unknown:
+			s.add(method, AuditUnknownOpcode, m.text)
+		case m.unstructured:
+			s.add(method, AuditUnstructuredControlFlow, m.text)
+		}
+	}
+	missing := map[string]bool{}
+	for _, target := range gotos {
+		if labels[target] || missing[target] {
+			continue
+		}
+		missing[target] = true
+		s.add(method, AuditUnresolvedLabel, fmt.Sprintf("goto %s has no matching label", target))
+	}
+}
