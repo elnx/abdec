@@ -31,14 +31,19 @@ type Result struct {
 }
 
 type env struct {
-	reg map[uint32]Expr
-	acc Expr
-	lex [][]Expr
+	reg   map[uint32]Expr
+	names map[uint32]string
+	acc   Expr
+	lex   [][]Expr
 }
 
 func (e *env) clone() *env {
 	c := &env{reg: make(map[uint32]Expr, len(e.reg)), acc: e.acc}
 	maps.Copy(c.reg, e.reg)
+	if len(e.names) > 0 {
+		c.names = make(map[uint32]string, len(e.names))
+		maps.Copy(c.names, e.names)
+	}
 	c.lex = make([][]Expr, len(e.lex))
 	for i := range e.lex {
 		c.lex[i] = append([]Expr(nil), e.lex[i]...)
@@ -106,6 +111,9 @@ type dctx struct {
 	// debug holds the stable source name and type of local registers recovered
 	// from the method's debug info; see debug_names.go.
 	debug *debugLocals
+	// pc is the byte offset of the instruction currently being lowered, used to
+	// resolve PC-scoped debug local ranges when registers are reused.
+	pc uint32
 	// scopeSeq, scopeStack and scopeDecls track which statement-list scopes a
 	// declaration is visible in during legacy emission, so debug-name adoption
 	// never assigns through a declaration that lives in a sibling or already
@@ -160,11 +168,34 @@ func Method(f *abc.File, m *abc.Method) (res *Result, err error) {
 func (d *dctx) resultDecls() (decls []string, declTypes map[string]string) {
 	m := d.m
 	var regs []int
+	var keys []uint32
 	// Argument registers (r >= NumVRegs) are bound by the renderer from the
-	// method signature; only locals need declarations here.
+	// method signature; only locals need declarations here. Synthetic keys
+	// record PC-scoped debug local names that were referenced without a
+	// register-wide stable binding.
 	for r := range d.used {
+		if r&debugNameKeyBase != 0 {
+			keys = append(keys, r)
+			continue
+		}
 		if r < m.Code.NumVRegs {
 			regs = append(regs, int(r))
+		}
+	}
+	sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
+	for _, key := range keys {
+		info, ok := d.debug.infoForKey(key)
+		if !ok || d.decls[info.name] {
+			continue
+		}
+		decls = appendUnique(decls, info.name)
+		if info.typ != "" {
+			if declTypes == nil {
+				declTypes = map[string]string{}
+			}
+			if _, exists := declTypes[info.name]; !exists {
+				declTypes[info.name] = info.typ
+			}
 		}
 	}
 	sort.Ints(regs)
@@ -178,7 +209,9 @@ func (d *dctx) resultDecls() (decls []string, declTypes map[string]string) {
 			if declTypes == nil {
 				declTypes = map[string]string{}
 			}
-			declTypes[n] = typ
+			if _, exists := declTypes[n]; !exists {
+				declTypes[n] = typ
+			}
 		}
 	}
 	for n := range d.need {
@@ -401,6 +434,16 @@ func (d *dctx) reg(r uint32) Expr {
 	if e, ok := d.env.reg[r]; ok {
 		return e
 	}
+	if name, _ := d.debugNameAt(r); name != "" {
+		d.markDebugNameUsed(name)
+		e := varExpr(name)
+		d.env.reg[r] = e
+		if d.env.names == nil {
+			d.env.names = map[uint32]string{}
+		}
+		d.env.names[r] = name
+		return e
+	}
 	d.used[r] = true
 	e := varExpr(d.regName(r))
 	d.env.reg[r] = e
@@ -412,7 +455,13 @@ func (d *dctx) setReg(r uint32, e Expr) {
 	if d.adoptDebugName(r, e) {
 		return
 	}
+	if d.bindDebugNameValue(r, e) {
+		return
+	}
 	d.env.reg[r] = e
+	if d.env.names != nil {
+		delete(d.env.names, r)
+	}
 }
 
 func (d *dctx) acc() Expr {
@@ -771,8 +820,15 @@ func (d *dctx) emitConditional(b *block, i, hi int, lp *loop, last isa.Inst) int
 	// picks up a stale arm expression, even when its writeback was skipped.
 	for r := range regs {
 		name := d.regName(r)
+		if base.names != nil && base.names[r] != "" {
+			name = base.names[r]
+		}
 		d.declare(name)
 		d.env.reg[r] = varExpr(name)
+		if d.env.names == nil {
+			d.env.names = map[uint32]string{}
+		}
+		d.env.names[r] = name
 	}
 	if accName != "" {
 		d.env.acc = varExpr(accName)
@@ -832,10 +888,17 @@ func (d *dctx) captureBranch(regs map[uint32]bool, accName string, base *env, fn
 	if !endsTerminal(d.stmts) {
 		for _, rr := range scope(regs) {
 			name := d.regName(rr)
+			if base != nil && base.names != nil && base.names[rr] != "" {
+				name = base.names[rr]
+			}
 			cur, ok := d.env.reg[rr]
 			if ok && !isVar(cur, name) {
 				d.stmts = append(d.stmts, &Assign{Target: varExpr(name), Value: cur})
 				d.env.reg[rr] = varExpr(name)
+				if d.env.names == nil {
+					d.env.names = map[uint32]string{}
+				}
+				d.env.names[rr] = name
 			}
 		}
 		if accName != "" && d.env.acc != nil && !isVar(d.env.acc, accName) {
@@ -855,11 +918,15 @@ func (d *dctx) materialize(regs map[uint32]bool) {
 	sort.Ints(list)
 	for _, rr := range list {
 		r := uint32(rr)
-		name := d.regName(r)
+		name := d.activeRegName(r)
 		cur, ok := d.env.reg[r]
 		if ok {
 			if v, isVar := cur.(*Var); isVar && v.Name == name {
 				d.declare(name)
+				if d.env.names == nil {
+					d.env.names = map[uint32]string{}
+				}
+				d.env.names[r] = name
 				continue
 			}
 			d.setLet(name, cur)
@@ -869,6 +936,10 @@ func (d *dctx) materialize(regs map[uint32]bool) {
 			}
 		}
 		d.env.reg[r] = varExpr(name)
+		if d.env.names == nil {
+			d.env.names = map[uint32]string{}
+		}
+		d.env.names[r] = name
 	}
 }
 
@@ -1052,6 +1123,14 @@ func (d *dctx) emitLoop(l *loop) {
 	old := d.loop
 	d.loop = l
 	d.loopStack = append(d.loopStack, l)
+	headNames := map[uint32]string{}
+	for rr := range regs {
+		if d.env.names != nil && d.env.names[rr] != "" {
+			headNames[rr] = d.env.names[rr]
+		} else {
+			headNames[rr] = d.regName(rr)
+		}
+	}
 	body := d.capture(func() {
 		d.emitRange(l.header, l.end, l)
 	})
@@ -1066,13 +1145,20 @@ func (d *dctx) emitLoop(l *loop) {
 	live := d.liveRegsAt(l.header, regs)
 	var updates []Stmt
 	for _, rr := range scope(live) {
-		name := d.regName(rr)
+		name := headNames[rr]
+		if name == "" {
+			name = d.regName(rr)
+		}
 		cur, ok := d.env.reg[rr]
 		if !ok || isVar(cur, name) {
 			continue
 		}
 		updates = append(updates, &Assign{Target: varExpr(name), Value: cur})
 		d.env.reg[rr] = varExpr(name)
+		if d.env.names == nil {
+			d.env.names = map[uint32]string{}
+		}
+		d.env.names[rr] = name
 	}
 	if len(updates) > 0 {
 		if n := len(body); n > 0 {
@@ -1102,9 +1188,16 @@ func (d *dctx) emitLoop(l *loop) {
 	// After a while(true), the environment is whatever the body left in
 	// materialized variables.
 	for _, r := range scope(regs) {
-		name := d.regName(r)
+		name := headNames[r]
+		if name == "" {
+			name = d.regName(r)
+		}
 		d.declare(name)
 		d.env.reg[r] = varExpr(name)
+		if d.env.names == nil {
+			d.env.names = map[uint32]string{}
+		}
+		d.env.names[r] = name
 	}
 	d.setAcc(undefinedExpr())
 }
@@ -1266,6 +1359,7 @@ func max4(a, b, c, d int) int {
 
 // exec executes a non-control instruction.
 func (d *dctx) exec(in *isa.Inst) {
+	d.pc = uint32(in.Offset)
 	if in.Unknown {
 		d.emit(&Comment{Text: fmt.Sprintf("unknown opcode 0x%x", in.Opcode)})
 		return

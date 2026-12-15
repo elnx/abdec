@@ -2,6 +2,7 @@ package decomp
 
 import (
 	"slices"
+	"sort"
 	"strings"
 )
 
@@ -114,40 +115,172 @@ func (d *dctx) envMentionsIdent(name string, skipReg uint32, skipTempAcc bool, t
 	return false
 }
 
-// adoptDebugName renames the fresh temporary declaration at the end of the
-// current statement list to the stable debug name of register r. It only does
-// so when the temporary is not shared with another live register or lexical
-// cell, when the name is not already bound to a different value, and when an
-// existing declaration is visible in the current scope.
+// debugNameAt returns the source name and type active at the current legacy
+// instruction PC. Ranges outside a debug local's live range carry no name, so
+// compiler scratch use of a debug register does not become a source write.
+func (d *dctx) debugNameAt(r uint32) (string, string) {
+	return d.debugNameAtPC(r, d.pc)
+}
+
+// debugNameAtPC resolves the source name and type of register r at one
+// bytecode offset.
+func (d *dctx) debugNameAtPC(r uint32, pc uint32) (string, string) {
+	if d == nil || d.debug == nil {
+		return "", ""
+	}
+	name := d.debug.nameAt(r, pc)
+	if name == "" {
+		return "", ""
+	}
+	return name, d.debug.typAt(r, pc)
+}
+
+// markDebugNameUsed records that a PC-scoped debug local name is referenced.
+// The synthetic key lives in d.used so every existing probe/snapshot copy
+// already preserves it.
+func (d *dctx) markDebugNameUsed(name string) {
+	if d == nil || d.debug == nil || name == "" {
+		return
+	}
+	key, ok := d.debug.keyForName(name)
+	if !ok {
+		return
+	}
+	if d.used == nil {
+		d.used = map[uint32]bool{}
+	}
+	d.used[key] = true
+}
+
+// activeRegName returns the source binding currently held by register r. When
+// no binding is recorded, it falls back to the register-wide stable name or
+// the vN placeholder.
+func (d *dctx) activeRegName(r uint32) string {
+	if d.env != nil && d.env.names != nil {
+		if name := d.env.names[r]; name != "" {
+			return name
+		}
+	}
+	return d.regName(r)
+}
+
+func (d *dctx) setActiveRegName(r uint32, name string) {
+	if d.env == nil || name == "" {
+		return
+	}
+	if d.env.names == nil {
+		d.env.names = map[uint32]string{}
+	}
+	d.env.names[r] = name
+}
+
+// inCatchHandler reports whether the current instruction is inside an
+// exception handler body. Assignment materialization in handlers stays
+// symbolic, which keeps compiler rethrow wrappers recognizable.
+func (d *dctx) inCatchHandler() bool {
+	if d == nil || d.cfg == nil || len(d.cfg.blocks) == 0 || len(d.cfg.handlers) == 0 {
+		return false
+	}
+	pc := int(d.pc)
+	blocks := d.cfg.blocks
+	bi := sort.Search(len(blocks), func(i int) bool { return blocks[i].start > pc }) - 1
+	if bi < 0 || pc >= blocks[bi].end {
+		return false
+	}
+	for _, h := range d.cfg.handlers {
+		if bi >= h.start && bi < h.end {
+			return true
+		}
+	}
+	return false
+}
+
+// bindDebugNameValue binds the first declaration of a PC-scoped source local.
+func (d *dctx) bindDebugNameValue(r uint32, e Expr) bool {
+	if d == nil || d.debug == nil || d.env == nil || e == nil {
+		return false
+	}
+	if v, ok := e.(*Var); ok && isNumberedDebugTemp(v.Name) {
+		return false
+	}
+	name, _ := d.debugNameAt(r)
+	if name == "" || d.need[name] || strings.HasPrefix(name, "$") {
+		return false
+	}
+	if d.decls[name] {
+		// Later writes to an already declared local stay symbolic. Materializing
+		// them here would duplicate control-flow recovery patterns (loop
+		// element copies, protocol registers) and is not needed for the
+		// declaration itself; branch and loop materialization still commit
+		// them where they cross a join.
+		return false
+	}
+	if exprMentionsIdent(e, name) || d.envMentionsIdent(name, r, false, "") {
+		return false
+	}
+	d.setLet(name, e)
+	d.finishDebugBind(r, name, e)
+	return true
+}
+
+func (d *dctx) finishDebugBind(r uint32, name string, e Expr) {
+	d.env.reg[r] = varExpr(name)
+	d.setActiveRegName(r, name)
+	if d.env.acc != nil && d.env.acc == e {
+		d.env.acc = varExpr(name)
+	}
+	d.markDebugNameUsed(name)
+}
+
+// adoptDebugName renames a call/new/await/temporary declaration to the source
+// name of register r at the current PC. The declaration may be the last
+// statement (the common call/new shape) or an earlier statement in the same
+// scope, as with an await result followed by the compiler resume guard or an
+// object literal whose property stores were emitted after its creation.
 func (d *dctx) adoptDebugName(r uint32, e Expr) bool {
 	v, ok := e.(*Var)
 	if !ok || v == nil || !isNumberedDebugTemp(v.Name) {
 		return false
 	}
-	name := d.debug.name(r)
+	name, _ := d.debugNameAt(r)
 	if name == "" || name == v.Name || d.need[name] {
 		return false
 	}
-	if len(d.stmts) == 0 {
+	idx := -1
+	for i := len(d.stmts) - 1; i >= 0; i-- {
+		l, ok := d.stmts[i].(*Let)
+		if ok && l.Name == v.Name && l.Decl && l.Value != nil {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
 		return false
 	}
-	l, ok := d.stmts[len(d.stmts)-1].(*Let)
-	if !ok || l.Name != v.Name || !l.Decl || l.Value == nil {
-		return false
+	// A declaration that is not the most recent statement may be shared with
+	// compiler state (the await resume register or an object under
+	// construction). Renaming it is safe for await results and literal
+	// identities because every emitted and environment reference is rewritten
+	// together. Other shared temporaries keep the conservative old check: two
+	// live registers holding one call result may represent distinct source
+	// values, and rewriting an older declaration would duplicate an assignment
+	// pattern that the control-flow recovery passes rely on.
+	shared := d.envMentionsIdent(v.Name, r, true, v.Name)
+	if shared {
+		l := d.stmts[idx].(*Let)
+		if !sharedTempRenameSafe(v.Name, l.Value) {
+			return false
+		}
 	}
-	// The temporary must not be observed by any other register or lexical
-	// cell; the accumulator is allowed because it is updated with it.
-	if d.envMentionsIdent(v.Name, r, true, v.Name) {
-		return false
-	}
+	l := d.stmts[idx].(*Let)
 	if d.decls[name] {
-		if !d.nameVisible(name) {
+		if !d.nameVisible(name) || d.inCatchHandler() {
 			return false
 		}
 		if d.envMentionsIdent(name, r, false, "") {
 			return false
 		}
-		d.stmts[len(d.stmts)-1] = &Assign{Target: varExpr(name), Value: l.Value}
+		d.stmts[idx] = &Assign{Target: varExpr(name), Value: l.Value}
 	} else {
 		if d.envMentionsIdent(name, r, false, "") {
 			return false
@@ -156,11 +289,37 @@ func (d *dctx) adoptDebugName(r uint32, e Expr) bool {
 		d.decls[name] = true
 		d.recordScopeDecl(name)
 	}
-	if isVar(d.env.acc, v.Name) {
-		d.env.acc = varExpr(name)
+	renames := map[string]string{v.Name: name}
+	d.stmts = renameStmts(d.stmts, renames)
+	for rr, ex := range d.env.reg {
+		d.env.reg[rr] = renameExpr(ex, renames)
+	}
+	if d.env.acc != nil {
+		d.env.acc = renameExpr(d.env.acc, renames)
+	}
+	for i := range d.env.lex {
+		for j := range d.env.lex[i] {
+			d.env.lex[i][j] = renameExpr(d.env.lex[i][j], renames)
+		}
+	}
+	if d.generatorPending == v.Name {
+		d.generatorPending = name
 	}
 	d.env.reg[r] = varExpr(name)
+	d.setActiveRegName(r, name)
+	d.markDebugNameUsed(name)
 	return true
+}
+
+func sharedTempRenameSafe(temp string, value Expr) bool {
+	if strings.HasPrefix(temp, "$await") {
+		return true
+	}
+	switch value.(type) {
+	case *ObjectLit, *ArrayLit, *New:
+		return true
+	}
+	return false
 }
 
 // noteDebugRegister remembers that value src is stored into register r. During
@@ -172,7 +331,7 @@ func (l *irLifter) noteDebugRegister(r uint32, src *irValue) {
 	if l == nil || l.d == nil || l.d.debug == nil || src == nil {
 		return
 	}
-	name := l.d.debug.name(r)
+	name, _ := l.d.debugNameAtPC(r, l.pc)
 	if name == "" {
 		return
 	}

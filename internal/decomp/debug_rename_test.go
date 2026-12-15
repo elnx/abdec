@@ -46,6 +46,42 @@ func TestAdoptDebugNameNewObject(t *testing.T) {
 	}
 }
 
+func TestAdoptDebugNameAwaitResultFollowedByGuard(t *testing.T) {
+	m := debugMethod(4, 1, nil, local("result", "any", 2, 0, 20))
+	d := newDebugRenameCtx(m, nil)
+	d.stmts = []Stmt{
+		&Let{Name: "$await0", Value: &Await{X: &Call{Callee: varExpr("fetchOne")}}, Decl: true},
+		&If{Cond: &Bin{Op: "==", L: intExpr(1), R: varExpr("$resumeMode")}, Then: []Stmt{&Throw{Value: varExpr("$await0")}}},
+	}
+	d.decls["$await0"] = true
+	d.env.reg[3] = varExpr("$await0") // compiler resume register holds the same result
+	d.env.acc = varExpr("$await0")
+	d.setReg(2, varExpr("$await0"))
+	got := StmtsToString(d.stmts)
+	if !strings.Contains(got, "let result = await fetchOne();") || strings.Contains(got, "$await0") {
+		t.Fatalf("await result was not renamed across guard:\n%s", got)
+	}
+	if got, want := exprString(d.env.reg[3]), "result"; got != want {
+		t.Fatalf("alias register = %q, want %q", got, want)
+	}
+}
+
+func TestAdoptDebugNameReusedRegisterSecondRange(t *testing.T) {
+	m := debugMethod(4, 1, nil,
+		local("data", "any", 2, 0, 10),
+		local("e", "any", 2, 10, 20),
+	)
+	d := newDebugRenameCtx(m, nil)
+	d.pc = 0
+	d.setReg(2, d.call(varExpr("create"), nil))
+	d.pc = 12
+	d.setReg(2, d.call(varExpr("recover"), nil))
+	got := StmtsToString(d.stmts)
+	if !strings.Contains(got, "let data = create();") || !strings.Contains(got, "let e = recover();") {
+		t.Fatalf("disjoint debug ranges were not split:\n%s", got)
+	}
+}
+
 func TestAdoptDebugNameAwaitResult(t *testing.T) {
 	m := debugMethod(4, 1, nil, local("value", "any", 2, 0, 20))
 	d := newDebugRenameCtx(m, nil)
@@ -117,8 +153,8 @@ func TestAdoptDebugNameReusedRegisterFallback(t *testing.T) {
 	d := newDebugRenameCtx(m, nil)
 	d.setReg(2, d.call(varExpr("create"), nil))
 	got := StmtsToString(d.stmts)
-	if !strings.Contains(got, "let $t0 = create();") {
-		t.Fatalf("unstable register was renamed:\n%s", got)
+	if !strings.Contains(got, "let data = create();") {
+		t.Fatalf("reused register range was not named:\n%s", got)
 	}
 }
 

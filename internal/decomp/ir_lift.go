@@ -319,6 +319,9 @@ type irLifter struct {
 	meth *irMethod
 	regs map[uint32]*irValue
 	acc  *irValue
+	// pc is the byte offset of the instruction currently being lifted, used to
+	// resolve PC-scoped debug local ranges when registers are reused.
+	pc uint32
 
 	// initial holds the shared source-level value of a register no lifted
 	// write has overwritten. Sharing it across blocks keeps untouched
@@ -506,12 +509,27 @@ func (l *irLifter) implicitReg(r uint32) *irValue {
 	if v, ok := l.initial[r]; ok {
 		return v
 	}
-	in := &irInsn{index: l.meth.nextInsn, op: irOpReg, name: l.d.regName(r)}
+	name := ""
+	if l.d != nil {
+		if n, _ := l.d.debugNameAtPC(r, l.pc); n != "" {
+			name = n
+		}
+	}
+	if name == "" {
+		name = l.d.regName(r)
+		if l.d != nil {
+			l.d.used[r] = true
+		}
+	} else if name != l.d.regName(r) {
+		l.d.markDebugNameUsed(name)
+	} else {
+		l.d.used[r] = true
+	}
+	in := &irInsn{index: l.meth.nextInsn, op: irOpReg, name: name}
 	l.meth.nextInsn++
 	v := l.meth.newValue()
 	in.setResult(v)
 	l.initial[r] = v
-	l.d.used[r] = true
 	return v
 }
 
@@ -806,6 +824,7 @@ func (l *irLifter) lift(in *isa.Inst) bool {
 	if in == nil || in.Insn == nil || in.Unknown {
 		return false
 	}
+	l.pc = uint32(in.Offset)
 	raw := in.Insn.Mnemonic
 	m := baseMnemonic(raw)
 	regs := regsOf(in)

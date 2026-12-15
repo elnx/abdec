@@ -1,6 +1,7 @@
 package decomp
 
 import (
+	"sort"
 	"strings"
 
 	"github.com/elnx/abdec/internal/abc"
@@ -13,18 +14,43 @@ type debugLocal struct {
 	typ  string
 }
 
+// debugRange is one debug-info live range of a register. Ranges of the same
+// register may carry different source names when the compiler reuses the
+// register for disjoint locals (for example an object local followed by the
+// catch binding).
+type debugRange struct {
+	name  string
+	typ   string
+	start uint32
+	end   uint32
+}
+
+// debugNameKeyBase marks synthetic identifiers stored in dctx.used to record a
+// debug local name that was referenced without a stable register binding. The
+// key space is disjoint from register indices, and storing names in d.used
+// keeps every existing probe/snapshot/rollback copy working unchanged.
+const debugNameKeyBase uint32 = 0x80000000
+
+type debugNameInfo struct {
+	name string
+	typ  string
+}
+
 // debugLocals maps local registers to the debug name and type that every live
-// range of that register agrees on.
+// range of that register agrees on, plus per-PC ranges for registers that are
+// reused by different source variables in disjoint ranges.
 //
-// Only stable names are recovered: a register whose debug ranges carry
-// different names is reused by the compiler (or spans a scope switch), so a
-// single function-entry declaration cannot represent it. Such a register keeps
-// its vN placeholder. Selecting a name per program counter is deliberately not
-// attempted here: the renderer emits one declaration per register at function
-// entry, and a PC-sensitive name would need the declaration itself to move into
-// the owning scope.
+// Two views are kept on purpose. name/typ expose only a register-wide stable
+// name, which is what branch and loop materialization can use wherever the
+// current program counter is not a single instruction. nameAt/typAt resolve
+// the active source binding at one instruction offset, so a reused register
+// does not lose both names and compiler scratch use outside a local's range is
+// not mistaken for a write to the source local.
 type debugLocals struct {
-	byReg map[uint32]debugLocal
+	byReg   map[uint32]debugLocal
+	ranges  map[uint32][]debugRange
+	nameIDs map[string]uint32
+	byID    []debugNameInfo
 }
 
 // name returns the stable debug name of local register r, or "" when the
@@ -45,11 +71,85 @@ func (dl *debugLocals) typ(r uint32) string {
 	return dl.byReg[r].typ
 }
 
+// nameAt returns the debug name active for register r at bytecode offset pc.
+// An overlapping range with a disagreeing name is ambiguous and yields "".
+func (dl *debugLocals) nameAt(r uint32, pc uint32) string {
+	if dl == nil {
+		return ""
+	}
+	ranges := dl.ranges[r]
+	if len(ranges) == 0 {
+		return ""
+	}
+	local := ""
+	for _, rg := range ranges {
+		if pc < rg.start || rg.end != 0 && pc >= rg.end {
+			continue
+		}
+		if local != "" && local != rg.name {
+			return ""
+		}
+		local = rg.name
+	}
+	return local
+}
+
+// typAt returns the debug type active for register r at bytecode offset pc.
+func (dl *debugLocals) typAt(r uint32, pc uint32) string {
+	if dl == nil {
+		return ""
+	}
+	name := dl.nameAt(r, pc)
+	if name == "" {
+		return ""
+	}
+	typ := ""
+	for _, rg := range dl.ranges[r] {
+		if rg.name != name || pc < rg.start || rg.end != 0 && pc >= rg.end {
+			continue
+		}
+		if rg.typ == "" {
+			continue
+		}
+		if typ != "" && typ != rg.typ {
+			return ""
+		}
+		typ = rg.typ
+	}
+	return typ
+}
+
+// keyForName returns the synthetic d.used key for a debug name, if the name
+// was recovered by this method.
+func (dl *debugLocals) keyForName(name string) (uint32, bool) {
+	if dl == nil || name == "" {
+		return 0, false
+	}
+	id, ok := dl.nameIDs[name]
+	if !ok || id >= debugNameKeyBase {
+		return 0, false
+	}
+	return debugNameKeyBase | id, true
+}
+
+// infoForKey maps a synthetic d.used key back to its source name and type.
+func (dl *debugLocals) infoForKey(key uint32) (debugNameInfo, bool) {
+	if dl == nil || key&debugNameKeyBase == 0 {
+		return debugNameInfo{}, false
+	}
+	id := key &^ debugNameKeyBase
+	if uint64(id) >= uint64(len(dl.byID)) {
+		return debugNameInfo{}, false
+	}
+	return dl.byID[id], true
+}
+
 // buildDebugLocals derives the stable debug name and type of every local
-// register of m. Registers at or above Code.NumVRegs are argument registers and
-// are left to the parameter-name handling in the renderer. reservedNames holds
-// identifiers the method already refers to from its enclosing scope (module
-// bindings), which a hoisted local declaration must not shadow.
+// register of m, plus the per-PC range view used to recover names across
+// register reuse. Registers at or above Code.NumVRegs are argument registers
+// and are left to the parameter-name handling in the renderer. reservedNames
+// holds identifiers the method already refers to from its enclosing scope
+// (module bindings), which a hoisted local declaration must not shadow.
 func buildDebugLocals(m *abc.Method, reservedNames map[string]bool) *debugLocals {
 	if m == nil || m.Code == nil || m.DebugInfo == nil || len(m.DebugInfo.Locals) == 0 {
 		return nil
@@ -63,9 +163,10 @@ func buildDebugLocals(m *abc.Method, reservedNames map[string]bool) *debugLocals
 	// entry may be a different variable that the compiler packed into the same
 	// register.
 	type binding struct {
-		names map[string]bool
-		types map[string]bool
-		bad   bool
+		entries []debugRange
+		names   map[string]bool
+		types   map[string]bool
+		bad     bool
 	}
 	// The fixed part of the method's name space is checked per entry; build it
 	// once so a large local table stays linear.
@@ -97,26 +198,54 @@ func buildDebugLocals(m *abc.Method, reservedNames map[string]bool) *debugLocals
 			continue
 		}
 		b.names[name] = true
-		if typ := sanitizeDebugType(lv.Type); typ != "" {
+		typ := sanitizeDebugType(lv.Type)
+		if typ != "" {
 			b.types[typ] = true
 		}
+		b.entries = append(b.entries, debugRange{
+			name:  name,
+			typ:   typ,
+			start: lv.StartPC,
+			end:   lv.EndPC,
+		})
 	}
 	if len(bindings) == 0 {
 		return nil
 	}
-	out := &debugLocals{byReg: make(map[uint32]debugLocal, len(bindings))}
+	out := &debugLocals{
+		byReg:   make(map[uint32]debugLocal, len(bindings)),
+		ranges:  make(map[uint32][]debugRange, len(bindings)),
+		nameIDs: map[string]uint32{},
+	}
 	// Names must be unique across registers: two registers that would both be
 	// declared under one name cannot both keep it, so both fall back to vN.
 	counts := make(map[string]int, len(bindings))
 	for _, b := range bindings {
-		if len(b.names) != 1 || b.bad {
+		if b.bad {
 			continue
 		}
 		for name := range b.names {
 			counts[name]++
 		}
 	}
+	// Collect the per-name type once so hoisted declarations carry it.
+	typeTypes := map[string]map[string]bool{}
 	for r, b := range bindings {
+		if b.bad {
+			continue
+		}
+		for _, rg := range b.entries {
+			if counts[rg.name] != 1 {
+				continue
+			}
+			out.ranges[r] = append(out.ranges[r], rg)
+			if typeTypes[rg.name] == nil {
+				typeTypes[rg.name] = map[string]bool{}
+			}
+			if rg.typ != "" {
+				typeTypes[rg.name][rg.typ] = true
+			}
+		}
 		if len(b.names) != 1 || b.bad {
 			continue
 		}
@@ -137,7 +266,22 @@ func buildDebugLocals(m *abc.Method, reservedNames map[string]bool) *debugLocals
 		}
 		out.byReg[r] = dl
 	}
-	if len(out.byReg) == 0 {
+	names := make([]string, 0, len(typeTypes))
+	for name := range typeTypes {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for i, name := range names {
+		typ := ""
+		if len(typeTypes[name]) == 1 {
+			for t := range typeTypes[name] {
+				typ = t
+			}
+		}
+		out.nameIDs[name] = uint32(i)
+		out.byID = append(out.byID, debugNameInfo{name: name, typ: typ})
+	}
+	if len(out.byReg) == 0 && len(out.ranges) == 0 {
 		return nil
 	}
 	return out
