@@ -182,7 +182,7 @@ func (d *dctx) resultDecls() (decls []string, declTypes map[string]string) {
 			regs = append(regs, int(r))
 		}
 	}
-	sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
+	slices.Sort(keys)
 	for _, key := range keys {
 		info, ok := d.debug.infoForKey(key)
 		if !ok || d.decls[info.name] {

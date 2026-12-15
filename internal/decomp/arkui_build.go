@@ -1,6 +1,8 @@
 package decomp
 
 import (
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -316,8 +318,8 @@ func parseArkUISequence(ctx *arkuiBuildCtx, stmts []Stmt, allowEmptyPopComp stri
 					return nil, false
 				}
 				idx := -1
-				for i := len(stack) - 1; i >= 0; i-- {
-					if stack[i].Name == compVar.Name {
+				for i, s := range slices.Backward(stack) {
+					if s.Name == compVar.Name {
 						idx = i
 						break
 					}
@@ -533,19 +535,15 @@ func arkuiTempSideEffectRepeated(node *arkuiBuildNode, temps map[string]Expr) bo
 			if walk(x.Callee) {
 				return true
 			}
-			for _, a := range x.Args {
-				if walk(a) {
-					return true
-				}
+			if slices.ContainsFunc(x.Args, walk) {
+				return true
 			}
 		case *New:
 			if walk(x.Callee) {
 				return true
 			}
-			for _, a := range x.Args {
-				if walk(a) {
-					return true
-				}
+			if slices.ContainsFunc(x.Args, walk) {
+				return true
 			}
 		case *Bin:
 			found = walk(x.L) || walk(x.R)
@@ -560,10 +558,8 @@ func arkuiTempSideEffectRepeated(node *arkuiBuildNode, temps map[string]Expr) bo
 				}
 			}
 		case *ArrayLit:
-			for _, el := range x.Elems {
-				if walk(el) {
-					return true
-				}
+			if slices.ContainsFunc(x.Elems, walk) {
+				return true
 			}
 		case *Await:
 			found = walk(x.X)
@@ -580,16 +576,12 @@ func arkuiTempSideEffectRepeated(node *arkuiBuildNode, temps map[string]Expr) bo
 		}
 		return false
 	}
-	for _, e := range node.Args {
-		if check(e) {
-			return true
-		}
+	if slices.ContainsFunc(node.Args, check) {
+		return true
 	}
 	for _, a := range node.Attrs {
-		for _, e := range a.Args {
-			if check(e) {
-				return true
-			}
+		if slices.ContainsFunc(a.Args, check) {
+			return true
 		}
 	}
 	return false
@@ -706,21 +698,11 @@ func (st *builderLambdaState) cloneForBranch() *builderLambdaState {
 		declaredUse: make(map[string]int, len(st.declaredUse)),
 		bad:         st.bad,
 	}
-	for k, v := range st.temps {
-		child.temps[k] = v
-	}
-	for k, v := range st.createTemps {
-		child.createTemps[k] = v
-	}
-	for k, v := range st.localNames {
-		child.localNames[k] = v
-	}
-	for k, v := range st.declaredNil {
-		child.declaredNil[k] = v
-	}
-	for k, v := range st.declaredUse {
-		child.declaredUse[k] = v
-	}
+	maps.Copy(child.temps, st.temps)
+	maps.Copy(child.createTemps, st.createTemps)
+	maps.Copy(child.localNames, st.localNames)
+	maps.Copy(child.declaredNil, st.declaredNil)
+	maps.Copy(child.declaredUse, st.declaredUse)
 	return child
 }
 
@@ -1256,10 +1238,7 @@ func parseArkUIKeyGenerator(ctx *arkuiBuildCtx, m *abc.Method) ([]string, Expr, 
 	if m.Code != nil {
 		n = int(m.Code.NumArgs)
 	}
-	count := n - 3
-	if count < 0 {
-		count = 0
-	}
+	count := max(n-3, 0)
 	debugNames := arkuiDebugRegisterNames(m)
 	params := make([]string, count)
 	renames := map[string]string{}
@@ -1738,12 +1717,7 @@ func exprHasSideEffect(e Expr) bool {
 		}
 		return false
 	case *ArrayLit:
-		for _, e := range x.Elems {
-			if exprHasSideEffect(e) {
-				return true
-			}
-		}
-		return false
+		return slices.ContainsFunc(x.Elems, exprHasSideEffect)
 	case *Cast:
 		return exprHasSideEffect(x.X)
 	case *Call, *New, *Await, *ProtocolExpr, *Raw:

@@ -1,5 +1,7 @@
 package decomp
 
+import "slices"
+
 import "strings"
 
 // foldOrderedAccDiamonds folds the accumulator diamond shape when the seed
@@ -561,12 +563,7 @@ func exprHasEffect(e Expr) bool {
 		}
 		return false
 	case *ArrayLit:
-		for _, el := range x.Elems {
-			if exprHasEffect(el) {
-				return true
-			}
-		}
-		return false
+		return slices.ContainsFunc(x.Elems, exprHasEffect)
 	}
 	return false
 }

@@ -247,8 +247,8 @@ func (d *dctx) adoptDebugName(r uint32, e Expr) bool {
 		return false
 	}
 	idx := -1
-	for i := len(d.stmts) - 1; i >= 0; i-- {
-		l, ok := d.stmts[i].(*Let)
+	for i, v0 := range slices.Backward(d.stmts) {
+		l, ok := v0.(*Let)
 		if ok && l.Name == v.Name && l.Decl && l.Value != nil {
 			idx = i
 			break
