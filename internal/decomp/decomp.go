@@ -52,13 +52,17 @@ func (e *env) clone() *env {
 }
 
 type dctx struct {
-	f          *abc.File
-	m          *abc.Method
-	cfg        *cfg
-	env        *env
-	stmts      []Stmt
-	decls      map[string]bool
-	need       map[string]bool
+	f     *abc.File
+	m     *abc.Method
+	cfg   *cfg
+	env   *env
+	stmts []Stmt
+	decls map[string]bool
+	need  map[string]bool
+	// declValued records names that were declared with a non-nil initializer.
+	// A closed-scope placeholder declaration without a value is not a real
+	// competing binding and may be replaced by a fresh source-local Let.
+	declValued map[string]bool
 	used       map[uint32]bool
 	tempN      int
 	loop       *loop
@@ -369,6 +373,14 @@ func (d *dctx) declare(name string) {
 }
 
 func (d *dctx) setLet(name string, e Expr) {
+	if v, ok := e.(*Var); ok && v.Name == name {
+		// A self-reference initializer is compiler wiring for an already
+		// bound class/register name; "let x = x" is not valid source. Mark
+		// the binding as compiler-owned without emitting a declaration, so
+		// ArkUI builder lambdas and module wiring keep their expected shapes.
+		d.declare(name)
+		return
+	}
 	if d.decls[name] {
 		if e != nil {
 			d.emit(&Assign{Target: varExpr(name), Value: e})
@@ -377,6 +389,12 @@ func (d *dctx) setLet(name string, e Expr) {
 	}
 	d.declare(name)
 	d.recordScopeDecl(name)
+	if e != nil {
+		if d.declValued == nil {
+			d.declValued = map[string]bool{}
+		}
+		d.declValued[name] = true
+	}
 	d.emit(&Let{Name: name, Value: e, Decl: true})
 }
 

@@ -217,15 +217,38 @@ func buildDebugLocals(m *abc.Method, reservedNames map[string]bool) *debugLocals
 		ranges:  make(map[uint32][]debugRange, len(bindings)),
 		nameIDs: map[string]uint32{},
 	}
-	// Names must be unique across registers: two registers that would both be
-	// declared under one name cannot both keep it, so both fall back to vN.
-	counts := make(map[string]int, len(bindings))
-	for _, b := range bindings {
+	// A source name may appear on two registers only when their live ranges
+	// do not overlap (for example two block-scoped declarations with the same
+	// name in sequential try blocks). Overlapping ranges from different
+	// registers are ambiguous and both fall back to placeholders.
+	type rangedName struct {
+		reg uint32
+		rg  debugRange
+	}
+	byName := map[string][]rangedName{}
+	for r, b := range bindings {
 		if b.bad {
 			continue
 		}
-		for name := range b.names {
-			counts[name]++
+		for _, rg := range b.entries {
+			byName[rg.name] = append(byName[rg.name], rangedName{reg: r, rg: rg})
+		}
+	}
+	conflict := map[string]bool{}
+	for name, list := range byName {
+		for i := range list {
+			a := list[i]
+			for j := i + 1; j < len(list); j++ {
+				b := list[j]
+				if a.reg == b.reg {
+					continue
+				}
+				aBeforeBEnd := a.rg.end == 0 || b.rg.start < a.rg.end
+				bBeforeAEnd := b.rg.end == 0 || a.rg.start < b.rg.end
+				if aBeforeBEnd && bBeforeAEnd {
+					conflict[name] = true
+				}
+			}
 		}
 	}
 	// Collect the per-name type once so hoisted declarations carry it.
@@ -235,7 +258,7 @@ func buildDebugLocals(m *abc.Method, reservedNames map[string]bool) *debugLocals
 			continue
 		}
 		for _, rg := range b.entries {
-			if counts[rg.name] != 1 {
+			if conflict[rg.name] {
 				continue
 			}
 			out.ranges[r] = append(out.ranges[r], rg)
@@ -253,7 +276,7 @@ func buildDebugLocals(m *abc.Method, reservedNames map[string]bool) *debugLocals
 		for n := range b.names {
 			name = n
 		}
-		if counts[name] != 1 {
+		if conflict[name] {
 			continue
 		}
 		dl := debugLocal{name: name}

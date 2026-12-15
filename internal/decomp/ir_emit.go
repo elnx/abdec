@@ -58,9 +58,9 @@ func emitIR(d *dctx, meth *irMethod) bool {
 		}
 		e.bridge = bridge
 	}
-	e.planPhiNames()
 	e.planLexDecls()
 	irPlanDebugNames(d, meth)
+	e.planPhiNames()
 	if d.cfg != nil && d.regions != nil && len(meth.Blocks) == len(d.cfg.blocks) {
 		e.planPhiSeeds(d.regions)
 		return e.emitRegion(d.regions, len(meth.Blocks))
@@ -92,21 +92,38 @@ func (e *irEmitter) planPhiNames() {
 				continue
 			}
 			if phi.Acc {
-				// Keep the emitter's accumulator naming convention so the
-				// short-circuit post pass recognizes the merged value.
-				name := fmt.Sprintf("$acc%d", e.d.tempN)
-				e.d.tempN++
+				name := phi.Result.prefName
+				if name != "" {
+					// A stable debug local owns the merged accumulator
+					// value. Keep the entry declaration fallback; a seed or
+					// loop preheader binding replaces it with an inline Let.
+					e.d.markDebugNameUsed(name)
+					e.d.need[name] = true
+				} else {
+					// Keep the emitter's accumulator naming convention so the
+					// short-circuit post pass recognizes the merged value.
+					name = fmt.Sprintf("$acc%d", e.d.tempN)
+					e.d.tempN++
+					e.d.need[name] = true
+				}
 				phi.Result.name = name
 				phi.Result.hasName = true
-				e.d.need[name] = true
 				continue
 			}
 			name := e.d.regName(phi.Reg)
+			named := false
+			if p := phi.Result.prefName; p != "" && p != name {
+				name = p
+				named = true
+			}
 			phi.Result.name = name
 			phi.Result.hasName = true
+			if named {
+				e.d.markDebugNameUsed(name)
+			}
 			// A local register is declared by resultDecls; an argument
 			// register is bound from args and must not be redeclared.
-			if numVRegs < 0 || phi.Reg < uint32(numVRegs) {
+			if !named && (numVRegs < 0 || phi.Reg < uint32(numVRegs)) {
 				e.d.used[phi.Reg] = true
 			}
 		}
@@ -307,7 +324,7 @@ func (e *irEmitter) materialize(in *irInsn) {
 	}
 	expr := e.valueExpr(in)
 	name := e.d.temp()
-	if p := v.prefName; p != "" && !e.d.decls[p] && !e.d.need[p] {
+	if p := v.prefName; p != "" && !e.d.need[p] {
 		name = p
 	}
 	v.name = name

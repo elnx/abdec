@@ -64,6 +64,8 @@ func (e *irEmitter) emitSeed(r *region, head *irBlock) {
 	}
 	e.seedDone[phi] = true
 	delete(e.d.need, phi.Result.name)
+	e.d.declare(phi.Result.name)
+	e.d.recordScopeDecl(phi.Result.name)
 	e.d.emit(&Let{Name: phi.Result.name, Value: value, Decl: true})
 }
 

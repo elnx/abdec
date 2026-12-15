@@ -55,7 +55,7 @@ func foldOrderedAccDiamonds(stmts []Stmt) []Stmt {
 	for i := 0; i < len(stmts); {
 		if i+1 < len(stmts) {
 			if l, ok := stmts[i].(*Let); ok && l.Value != nil &&
-				strings.HasPrefix(l.Name, "$acc") && l.Value != nil &&
+				(strings.HasPrefix(l.Name, "$acc") || !strings.HasPrefix(l.Name, "$")) &&
 				optExprUses(l.Value, l.Name) == 0 {
 				if ifStmt, ok := stmts[i+1].(*If); ok && ifStmt.Cond != nil {
 					if tern, ok := orderedAccDiamondTernary(l, ifStmt); ok {
@@ -93,9 +93,10 @@ func orderedAccDiamondTernary(l *Let, ifStmt *If) (Expr, bool) {
 		return nil, false
 	}
 	var cond Expr
+	named := !strings.HasPrefix(l.Name, "$")
 	if v, ok := ifStmt.Cond.(*Var); ok && v.Name == l.Name {
 		cond = l.Value
-	} else if exprEqual(ifStmt.Cond, l.Value) {
+	} else if exprEqual(ifStmt.Cond, l.Value) && (!named || tempSafe(l.Value)) {
 		cond = l.Value
 	} else if tempSafe(l.Value) && tempPure(ifStmt.Cond) && optExprUses(ifStmt.Cond, l.Name) == 0 {
 		cond = ifStmt.Cond

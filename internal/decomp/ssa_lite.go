@@ -122,14 +122,20 @@ func foldBranchValueLet(l *Let, ifStmt *If) (Stmt, bool) {
 	if !ok || elseName != name {
 		return nil, false
 	}
-	if !tempSafe(l.Value) || !foldableBranchValue(l.Value) {
+	if !foldableBranchValue(l.Value) {
 		return nil, false
 	}
 	ternCond := ifStmt.Cond
+	condFromSeed := false
 	if v, ok := ifStmt.Cond.(*Var); ok && v.Name == l.Name {
 		ternCond = l.Value
+		condFromSeed = true
 	} else if exprEqual(ifStmt.Cond, l.Value) {
 		ternCond = l.Value
+		condFromSeed = true
+	}
+	if !condFromSeed && !tempSafe(l.Value) {
+		return nil, false
 	}
 	return &Let{
 		Name:  l.Name,

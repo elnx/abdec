@@ -267,3 +267,191 @@ func irTestBlockCall(meth *irMethod, b *irBlock, name string) *irValue {
 	b.Insns = append(b.Insns, call)
 	return v
 }
+
+func TestAdoptDebugNameAccTernaryTemp(t *testing.T) {
+	m := debugMethod(4, 1, nil, local("total", "number", 2, 0, 20))
+	d := newDebugRenameCtx(m, nil)
+	d.pc = 5
+	d.stmts = []Stmt{
+		&Let{Name: "$acc0", Value: &Bin{Op: "<", L: intExpr(1), R: intExpr(2)}, Decl: true},
+		&If{
+			Cond: varExpr("$acc0"),
+			Then: []Stmt{&Assign{Target: varExpr("$acc0"), Value: intExpr(1)}},
+			Else: []Stmt{&Assign{Target: varExpr("$acc0"), Value: intExpr(2)}},
+		},
+	}
+	d.decls["$acc0"] = true
+	d.env.acc = varExpr("$acc0")
+	d.setReg(2, varExpr("$acc0"))
+	got := StmtsToString(d.stmts)
+	if strings.Contains(got, "$acc") || !strings.Contains(got, "let total = 1 < 2;") ||
+		!strings.Contains(got, "total = 1;") || !strings.Contains(got, "total = 2;") {
+		t.Fatalf("accumulator declaration was not renamed:\n%s", got)
+	}
+}
+
+func TestAdoptDebugNameAwaitSiblingScope(t *testing.T) {
+	m := debugMethod(4, 1, nil, local("result", "any", 2, 0, 20))
+	d := newDebugRenameCtx(m, nil)
+	d.pc = 5
+	// Simulate a discarded/closed placeholder declaration and a concrete
+	// declaration with the same source name elsewhere in the method.
+	d.decls["result"] = true
+	d.declValued = map[string]bool{"result": true}
+	d.stmts = []Stmt{&Let{
+		Name:  "$await0",
+		Value: &Await{X: &Call{Callee: varExpr("load")}},
+		Decl:  true,
+	}}
+	d.env.acc = varExpr("$await0")
+	d.setReg(2, varExpr("$await0"))
+	if got, want := StmtsToString(d.stmts), "let result = await load();\n"; got != want {
+		t.Fatalf("stmts = %q, want %q", got, want)
+	}
+	if got := exprString(d.env.acc); got != "result" {
+		t.Fatalf("acc = %q, want result", got)
+	}
+}
+
+func TestBindDebugNameAssignsVisiblePlaceholder(t *testing.T) {
+	m := debugMethod(4, 1, nil, local("idx", "number", 2, 0, 20))
+	d := newDebugRenameCtx(m, nil)
+	d.pc = 5
+	d.stmts = []Stmt{&Let{Name: "idx", Decl: true}}
+	d.decls["idx"] = true
+	d.scopeDecls["idx"] = []int{0}
+	d.setReg(2, &Bin{Op: "+", L: varExpr("w"), R: varExpr("b")})
+	want := "let idx;\nidx = w + b;\n"
+	if got := StmtsToString(d.stmts); got != want {
+		t.Fatalf("stmts = %q, want %q", got, want)
+	}
+	if got := exprString(d.env.reg[2]); got != "idx" {
+		t.Fatalf("env reg = %q, want idx", got)
+	}
+}
+
+func TestIRDebugNameMaterializesSingleUsePureLocal(t *testing.T) {
+	m := debugMethod(4, 1, nil, local("idx", "number", 2, 0, 20))
+	d := newDebugRenameCtx(m, nil)
+	meth := newIRMethod(d.f, d.m)
+	b := irTestBlock(meth, 0)
+	meth.Blocks = []*irBlock{b}
+	l := &irLifter{d: d, meth: meth, pc: 5}
+	left := irTestBlockConst(meth, b, intExpr(1))
+	right := irTestBlockConst(meth, b, intExpr(2))
+	sum := irTestBlockBin(meth, b, "+", left, right)
+	l.noteDebugRegister(2, sum)
+	ret := &irInsn{index: meth.nextInsn, op: irOpReturn, effect: true}
+	meth.nextInsn++
+	ret.use(sum)
+	b.Insns = append(b.Insns, ret)
+	irOptimize(meth)
+	if !emitIR(d, meth) {
+		t.Fatal("emitIR failed")
+	}
+	if got, want := StmtsToString(d.stmts), "let idx = 1 + 2;\nreturn idx;\n"; got != want {
+		t.Fatalf("stmts = %q, want %q", got, want)
+	}
+	res := &Result{Stmts: d.stmts}
+	d.annotateTypes(res)
+	let, ok := d.stmts[0].(*Let)
+	if !ok || let.Type != "number" {
+		t.Fatalf("declared local type = %q, want number", func() string {
+			if ok {
+				return let.Type
+			}
+			return ""
+		}())
+	}
+}
+
+func TestIRDebugNameSequentialLocalUpdates(t *testing.T) {
+	m := debugMethod(4, 1, nil, local("out", "string", 2, 0, 20))
+	d := newDebugRenameCtx(m, nil)
+	meth := newIRMethod(d.f, d.m)
+	b := irTestBlock(meth, 0)
+	meth.Blocks = []*irBlock{b}
+	l := &irLifter{d: d, meth: meth, pc: 5}
+	first := irTestBlockConst(meth, b, stringExpr("a"))
+	l.noteDebugRegister(2, first)
+	right := irTestBlockConst(meth, b, stringExpr("b"))
+	l.pc = 6
+	l.noteDebugRegister(2, irTestBlockBin(meth, b, "+", first, right))
+	second := b.Insns[len(b.Insns)-1].result
+	ret := &irInsn{index: meth.nextInsn, op: irOpReturn, effect: true}
+	meth.nextInsn++
+	ret.use(second)
+	b.Insns = append(b.Insns, ret)
+	irOptimize(meth)
+	if !emitIR(d, meth) {
+		t.Fatal("emitIR failed")
+	}
+	got := StmtsToString(d.stmts)
+	want := "let out = \"a\";\nout = out + \"b\";\nreturn out;\n"
+	if got != want {
+		t.Fatalf("stmts = %q, want %q", got, want)
+	}
+}
+
+func TestIRDebugNamePhiAccUsesDebugLocal(t *testing.T) {
+	m := debugMethod(4, 1, nil, local("chr", "number", 3, 0, 20))
+	d := newDebugRenameCtx(m, nil)
+	meth := newIRMethod(d.f, d.m)
+	b := meth.Blocks[0]
+	phi := &irPhi{Acc: true}
+	phi.Result = meth.newValue()
+	b.Phis = append(b.Phis, phi)
+	(&irLifter{d: d, meth: meth, pc: 5}).noteDebugRegister(3, phi.Result)
+	irPlanDebugNames(d, meth)
+	if got := phi.Result.prefName; got != "chr" {
+		t.Fatalf("phi prefName = %q, want chr", got)
+	}
+	e := &irEmitter{d: d, meth: meth}
+	e.planPhiNames()
+	if got := phi.Result.name; got != "chr" {
+		t.Fatalf("phi name = %q, want chr", got)
+	}
+	if d.need["$acc0"] {
+		t.Fatalf("synthetic accumulator declaration survived: %v", d.need)
+	}
+}
+
+func TestFoldOrderedAccDiamondNamedLocal(t *testing.T) {
+	stmts := []Stmt{
+		&Let{Name: "chr", Value: varExpr("flag"), Decl: true},
+		&If{
+			Cond: varExpr("chr"),
+			Then: []Stmt{&Assign{Target: varExpr("chr"), Value: intExpr(1)}},
+			Else: []Stmt{&Assign{Target: varExpr("chr"), Value: intExpr(2)}},
+		},
+		&Return{Value: varExpr("chr")},
+	}
+	got := StmtsToString(foldOrderedAccDiamonds(stmts))
+	want := "let chr = flag ? 1 : 2;\nreturn chr;\n"
+	if got != want {
+		t.Fatalf("output:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestIRDebugNamePhiIncomingDifferentLocal(t *testing.T) {
+	m := debugMethod(5, 1, nil,
+		local("raw", "any", 2, 0, 20),
+		local("nid", "any", 3, 0, 20),
+	)
+	d := newDebugRenameCtx(m, nil)
+	meth := newIRMethod(d.f, d.m)
+	b := meth.Blocks[0]
+	raw := irTestBlockConst(meth, b, &Raw{Text: "want.nid"})
+	(&irLifter{d: d, meth: meth, pc: 5}).noteDebugRegister(2, raw)
+	phi := &irPhi{Reg: 3, Incoming: []*irValue{raw}}
+	phi.Result = meth.newValue()
+	b.Phis = append(b.Phis, phi)
+	meth.phiUse(phi.Incoming)
+	irPlanDebugNames(d, meth)
+	if got := raw.prefName; got != "raw" {
+		t.Fatalf("raw prefName = %q, want raw", got)
+	}
+	if !raw.materialize {
+		t.Fatal("raw value feeding a differently named Phi was not materialized")
+	}
+}

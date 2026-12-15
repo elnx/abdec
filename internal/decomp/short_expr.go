@@ -54,7 +54,12 @@ func scExprVisit(stmts []Stmt) []Stmt {
 func scExprFoldList(stmts []Stmt) []Stmt {
 	for i := 0; i+1 < len(stmts); {
 		l, ok := stmts[i].(*Let)
-		if !ok || l.Value == nil || !strings.HasPrefix(l.Name, "$acc") {
+		if !ok || l.Value == nil || (strings.HasPrefix(l.Name, "$") && !strings.HasPrefix(l.Name, "$acc")) {
+			i++
+			continue
+		}
+		named := !strings.HasPrefix(l.Name, "$")
+		if named && !tempSafe(l.Value) {
 			i++
 			continue
 		}

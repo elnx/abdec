@@ -392,3 +392,36 @@ func TestInferReceiverRecognizesDigitPrefixedDebugThis(t *testing.T) {
 		t.Fatalf("receiver = %d, %v; want 2, true", recv, ok)
 	}
 }
+
+func TestBuildDebugLocalsAllowsDisjointCrossRegisterName(t *testing.T) {
+	m := debugMethod(8, 1, nil,
+		local("reply", "any", 4, 0, 20),
+		local("reply", "any", 6, 30, 60),
+	)
+	dl := buildDebugLocals(m, nil)
+	if dl == nil {
+		t.Fatal("debug locals rejected")
+	}
+	if got := dl.nameAt(4, 10); got != "reply" {
+		t.Fatalf("nameAt(4, 10) = %q, want reply", got)
+	}
+	if got := dl.nameAt(6, 40); got != "reply" {
+		t.Fatalf("nameAt(6, 40) = %q, want reply", got)
+	}
+}
+
+func TestBuildDebugLocalsRejectsOverlappingCrossRegisterName(t *testing.T) {
+	m := debugMethod(8, 1, nil,
+		local("reply", "any", 4, 0, 30),
+		local("reply", "any", 6, 20, 60),
+	)
+	dl := buildDebugLocals(m, nil)
+	if dl != nil {
+		if got := dl.nameAt(4, 10); got != "" {
+			t.Fatalf("nameAt(4, 10) = %q, want none", got)
+		}
+		if got := dl.nameAt(6, 40); got != "" {
+			t.Fatalf("nameAt(6, 40) = %q, want none", got)
+		}
+	}
+}
