@@ -15,8 +15,9 @@ const (
 	// pathological input cannot exhaust the stack.
 	maxTypeInferDepth = 16
 	// maxTypeInferPasses bounds the declaration-type fixpoint. Every pass can
-	// resolve one link of a Var-to-Var assignment chain.
-	maxTypeInferPasses = 32
+	// resolve one link of a Var-to-Var assignment chain, so methods with up
+	// to this many declarations converge; longer methods keep their seeds.
+	maxTypeInferPasses = 64
 )
 
 // inferDeclTypes infers a conservative ArkTS declaration type for the locals in
@@ -24,12 +25,13 @@ const (
 // missing entry, or an empty value, means unknown and the renderer should fall
 // back to "any".
 //
-// Types come from three sources: debug local types, the method prototype, and
-// assignments to the declared names. All observations are merged by equality:
-// agreeing observations keep the type, disagreeing observations leave the name
-// unknown. A declaration is never given a guessed union type, and an assignment
-// whose value cannot be typed makes the declaration unknown because the
-// variable's type is no longer provable.
+// Types come from debug local types, the method prototype, assignments to the
+// declared names, and typed use positions (a field store or a typed return).
+// All observations are merged by equality: agreeing observations keep the
+// type, disagreeing observations leave the name unknown. A declaration is
+// never given a guessed union type, and an assignment whose value cannot be
+// typed makes the declaration unknown because the variable's type is no
+// longer provable.
 func inferDeclTypes(f *abc.File, m *abc.Method, stmts []Stmt, decls []string) map[string]string {
 	ti := &typeInfer{f: f, m: m, decls: make(map[string]bool, len(decls))}
 	order := make([]string, 0, len(decls))
@@ -44,6 +46,17 @@ func inferDeclTypes(f *abc.File, m *abc.Method, stmts []Stmt, decls []string) ma
 		return nil
 	}
 	base := ti.seeds()
+	// Field stores are resolved through seeded receivers (this, class names,
+	// typed arguments) before the fixpoint. A receiver typed only by an
+	// assignment appears later and its stores stay unconstrained.
+	ti.types = base
+	ti.collectUses(stmts)
+	for name, typ := range base {
+		// A use is a static fact, so a seed that contradicts it can go now.
+		if ti.useConflicts(name, typ) {
+			delete(base, name)
+		}
+	}
 	cur := make(map[string]string, len(base))
 	maps.Copy(cur, base)
 	passes := min(len(order)+2, maxTypeInferPasses)
@@ -56,6 +69,9 @@ func inferDeclTypes(f *abc.File, m *abc.Method, stmts []Stmt, decls []string) ma
 		next := make(map[string]string, len(order))
 		for _, name := range order {
 			typ := mergeObserved(base[name], ti.acc[name])
+			if ti.useConflicts(name, typ) {
+				typ = ""
+			}
 			if typ != cur[name] {
 				changed = true
 			}
@@ -133,7 +149,10 @@ type typeInfer struct {
 	decls map[string]bool
 	// types holds the types converged so far, used to resolve Var operands.
 	types map[string]string
-	acc   map[string]*typeAccum
+	// uses holds the expected type of each use position that carries a
+	// static type (field stores, typed returns).
+	uses map[string][]string
+	acc  map[string]*typeAccum
 
 	thisDone bool
 	thisCls  *abc.Class
@@ -284,32 +303,25 @@ func (c *typeInfer) exprType(e Expr, depth int) string {
 	case *Var:
 		return c.types[x.Name]
 	case *ArrayLit:
-		return "any[]"
+		return c.arrayLiteralType(x, depth)
 	case *ObjectLit:
-		return "Record<string, any>"
+		return declRecord
 	case *New:
 		return newType(x)
 	case *Call:
-		return callType(x)
+		return c.callType(x)
 	case *Bin:
 		return c.binType(x, depth)
 	case *Un:
 		return unaryType(x.Op)
 	case *Ternary:
-		return mergeTypes(c.exprType(x.Then, depth+1), c.exprType(x.Else, depth+1))
+		return typeJoin(c.exprType(x.Then, depth+1), c.exprType(x.Else, depth+1))
 	case *Prop:
 		return c.propType(x, depth)
+	case *Index:
+		return c.indexReadType(x, depth)
 	}
 	return ""
-}
-
-// mergeTypes merges two alternative expression types. Only an identical type
-// is kept; any other combination is unknown.
-func mergeTypes(a, b string) string {
-	if a == "" || b == "" || a != b {
-		return ""
-	}
-	return a
 }
 
 // constType maps a literal's rendered text to its type.
@@ -369,23 +381,6 @@ func constructedType(name string) string {
 	return name
 }
 
-// callType recognises the primitive conversion calls.
-func callType(c *Call) string {
-	v, ok := c.Callee.(*Var)
-	if !ok {
-		return ""
-	}
-	switch v.Name {
-	case "String":
-		return "string"
-	case "Number":
-		return "number"
-	case "Boolean":
-		return "boolean"
-	}
-	return ""
-}
-
 func (c *typeInfer) binType(x *Bin, depth int) string {
 	switch x.Op {
 	case "*", "/", "%", "**", "-", "&", "|", "^", "<<", ">>", ">>>":
@@ -399,6 +394,10 @@ func (c *typeInfer) binType(x *Bin, depth int) string {
 		return "number"
 	case "==", "!=", "===", "!==", "<", ">", "<=", ">=", "in", "instanceof", "&&", "||":
 		return "boolean"
+	case "??":
+		// Both operands are possible results; only an agreeing pair is
+		// provable without a union type.
+		return typeJoin(c.exprType(x.L, depth+1), c.exprType(x.R, depth+1))
 	}
 	return ""
 }
@@ -409,14 +408,20 @@ func unaryType(op string) string {
 		return "boolean"
 	case "-", "+", "~", "++", "--":
 		return "number"
+	case "void":
+		return declAny
 	}
 	return ""
 }
 
-// propType resolves a property access to a declared class field. Only a
+// propType resolves a property access. Fixed receiver contracts (array and
+// string length) are checked first, then a declared class field. Only a
 // straightforward receiver (this, a class reference, or a local already known
 // to hold that class) is resolved; anything else is unknown.
 func (c *typeInfer) propType(p *Prop, depth int) string {
+	if typ := c.propReadType(p, depth); typ != declUnknown {
+		return typ
+	}
 	cls := c.classOf(p.Obj, depth+1)
 	if cls == nil {
 		return ""
@@ -449,6 +454,11 @@ func (c *typeInfer) classOf(e Expr, depth int) *abc.Class {
 		return classByName(c.f, x.Name)
 	case *Prop:
 		return classByName(c.f, c.exprType(x, depth+1))
+	}
+	// Any expression whose proven type is a class name is a class-typed
+	// receiver: a call result, a new expression, an array element, ...
+	if typ := c.exprType(e, depth+1); typ != declUnknown {
+		return classByName(c.f, typ)
 	}
 	return nil
 }
