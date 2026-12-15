@@ -25,23 +25,29 @@ func (c *cfg) finalizerSpan(h tryCatch) (int, bool) {
 	if end <= h.start {
 		end = h.start + 1
 	}
+	pendingCheck := false
 	for end < len(c.blocks) {
 		b := end
 		if !c.reachable[b] {
 			break
 		}
-		if _, ok := c.handlerAt[b]; ok {
+		nestedHandler := c.finalizerNestedHandler(b, h.start, end)
+		if _, ok := c.handlerAt[b]; ok && !nestedHandler {
 			break
 		}
-		if c.tryStartsAt(b) {
+		// Once the pending-exception check has been included, its normal
+		// continuation is outside the dispatcher. Its throw outcome may
+		// follow in the next block, so stop at the first non-outcome block
+		// after the check rather than swallowing the continuation.
+		if pendingCheck && !terminalDispatchedBlock(c.blocks[b]) {
 			break
 		}
-		if !c.reachedFromSpan(h.start, end, b) {
+		if !nestedHandler && !c.reachedFromSpan(h.start, end, b) {
 			break
 		}
 		end++
-		if terminalDispatchedBlock(c.blocks[b]) {
-			break
+		if c.blockIsPendingExceptionCheck(b, len(c.blocks)) {
+			pendingCheck = true
 		}
 	}
 	// A trailing returnundefined is part of the dispatcher, not of the
@@ -238,6 +244,37 @@ func (c *cfg) reachedFromSpan(lo, hi, b int) bool {
 		}
 	}
 	return false
+}
+
+// finalizerNestedHandler reports whether b is the handler entry of a try
+// region nested inside the finalizer span [start,end). Cleanup code can itself
+// contain a try/catch (for example closing a descriptor inside finally); its
+// handler is reachable only through the exception table, not by normal
+// fallthrough, but it is still part of the finalizer dispatcher. A handler of
+// an unrelated outer try must not extend the span.
+func (c *cfg) finalizerNestedHandler(b, start, end int) bool {
+	if _, ok := c.handlerAt[b]; !ok {
+		return false
+	}
+	if c.tryStartsAt(b) {
+		return false
+	}
+	found := false
+	for hi := range c.handlers {
+		h := c.handlers[hi]
+		if h.start != b {
+			continue
+		}
+		found = true
+		if h.tryIndex < 0 || h.tryIndex >= len(c.tries) {
+			return false
+		}
+		reg := &c.tries[h.tryIndex]
+		if reg.blockEnd <= reg.blockStart || reg.blockStart < start || reg.blockEnd > end {
+			return false
+		}
+	}
+	return found
 }
 
 func terminalDispatchedBlock(b *block) bool {
@@ -478,11 +515,154 @@ func finallyBodyHasUnstructured(stmts []Stmt) bool {
 }
 
 // finallyBodyHasException rejects a would-be finalizer that still references
-// the catch binding. A source-level finally cannot see a catch parameter, so
-// such a body was a catch/continuation that the dispatcher heuristic mistook
-// for cleanup.
+// a free catch binding. A source-level finally cannot see the outer handler's
+// catch parameter, so such a body was a catch/continuation that the dispatcher
+// heuristic mistook for cleanup. A nested try/catch inside the cleanup binds
+// its own $exception parameter, which is valid finally source and does not
+// count as a free reference.
 func finallyBodyHasException(stmts []Stmt) bool {
-	return strings.Contains(StmtsToString(stmts), "$exception")
+	return finallyFreeException(stmts, map[string]bool{})
+}
+
+func finallyFreeException(stmts []Stmt, bound map[string]bool) bool {
+	for _, s := range stmts {
+		if finallyStmtFreeException(s, bound) {
+			return true
+		}
+	}
+	return false
+}
+
+func finallyStmtFreeException(s Stmt, bound map[string]bool) bool {
+	switch x := s.(type) {
+	case *Let:
+		return finallyExprFreeException(x.Value, bound)
+	case *Assign:
+		return finallyExprFreeException(x.Target, bound) || finallyExprFreeException(x.Value, bound)
+	case *ExprStmt:
+		return finallyExprFreeException(x.Value, bound)
+	case *Return:
+		return finallyExprFreeException(x.Value, bound)
+	case *Throw:
+		return finallyExprFreeException(x.Value, bound)
+	case *If:
+		return finallyExprFreeException(x.Cond, bound) ||
+			finallyFreeException(x.Then, bound) || finallyFreeException(x.Else, bound)
+	case *While:
+		return finallyExprFreeException(x.Cond, bound) || finallyFreeException(x.Body, bound)
+	case *DoWhile:
+		return finallyFreeException(x.Body, bound) || finallyExprFreeException(x.Cond, bound)
+	case *For:
+		if finallyFreeException(x.Init, bound) {
+			return true
+		}
+		if finallyExprFreeException(x.Cond, bound) || finallyFreeException(x.Post, bound) {
+			return true
+		}
+		return finallyFreeException(x.Body, bound)
+	case *ForOf:
+		return finallyExprFreeException(x.Iterable, bound) || finallyFreeException(x.Body, bound)
+	case *Switch:
+		if finallyExprFreeException(x.Discriminant, bound) {
+			return true
+		}
+		for _, c := range x.Cases {
+			if finallyExprFreeException(c.Value, bound) || finallyFreeException(c.Body, bound) {
+				return true
+			}
+		}
+	case *Try:
+		if finallyFreeException(x.Body, bound) || finallyFreeException(x.Finally, bound) {
+			return true
+		}
+		for _, c := range x.Catches {
+			inner := bound
+			if c.Param != "" && !bound[c.Param] {
+				inner = make(map[string]bool, len(bound)+1)
+				for k, v := range bound {
+					inner[k] = v
+				}
+				inner[c.Param] = true
+			}
+			if finallyFreeException(c.Body, inner) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func finallyExprFreeException(e Expr, bound map[string]bool) bool {
+	if e == nil {
+		return false
+	}
+	switch x := e.(type) {
+	case *Var:
+		return x.Name == "$exception" && !bound[x.Name]
+	case *Prop:
+		return finallyExprFreeException(x.Obj, bound)
+	case *Index:
+		return finallyExprFreeException(x.Obj, bound) || finallyExprFreeException(x.Idx, bound)
+	case *Call:
+		if finallyExprFreeException(x.Callee, bound) {
+			return true
+		}
+		for _, a := range x.Args {
+			if finallyExprFreeException(a, bound) {
+				return true
+			}
+		}
+	case *New:
+		if finallyExprFreeException(x.Callee, bound) {
+			return true
+		}
+		for _, a := range x.Args {
+			if finallyExprFreeException(a, bound) {
+				return true
+			}
+		}
+	case *Bin:
+		return finallyExprFreeException(x.L, bound) || finallyExprFreeException(x.R, bound)
+	case *Un:
+		return finallyExprFreeException(x.X, bound)
+	case *Ternary:
+		return finallyExprFreeException(x.Cond, bound) ||
+			finallyExprFreeException(x.Then, bound) || finallyExprFreeException(x.Else, bound)
+	case *ObjectLit:
+		for _, f := range x.Fields {
+			if finallyExprFreeException(f.Value, bound) {
+				return true
+			}
+		}
+	case *ArrayLit:
+		for _, el := range x.Elems {
+			if finallyExprFreeException(el, bound) {
+				return true
+			}
+		}
+	case *Await:
+		return finallyExprFreeException(x.X, bound)
+	case *Cast:
+		return finallyExprFreeException(x.X, bound)
+	case *ProtocolExpr:
+		return finallyExprFreeException(x.Target, bound)
+	case *Arrow:
+		inner := bound
+		if len(x.Params) > 0 {
+			inner = make(map[string]bool, len(bound)+len(x.Params))
+			for k, v := range bound {
+				inner[k] = v
+			}
+			for _, p := range x.Params {
+				inner[p] = true
+			}
+		}
+		if finallyExprFreeException(x.Result, inner) {
+			return true
+		}
+		return finallyFreeException(x.Body, inner)
+	}
+	return false
 }
 
 // finallyBodyHasValueReturn rejects a finalizer that returns a value. The
@@ -556,59 +736,91 @@ func stripFinallyDeadLocalsDrop(stmts []Stmt, stale map[string]bool) ([]Stmt, []
 	drop := func(name string) bool {
 		return compilerStagingName(name) || stale[name]
 	}
+	// A finalizer dispatcher can contain live lowering temporaries (for
+	// example the promise argument of an await: let $t2 = call(); await $t2).
+	// Only staging that no surviving statement reads may be removed; otherwise
+	// dropping the declaration would leave an undefined temporary behind.
+	reads := map[string]int{}
+	finallyStagingReadCounts(stmts, drop, reads)
+	return stripFinallyDeadLocalsWith(stmts, stale, reads)
+}
+
+func stripFinallyDeadLocalsWith(stmts []Stmt, stale map[string]bool, reads map[string]int) ([]Stmt, []string) {
 	var dropped []string
 	out := make([]Stmt, 0, len(stmts))
 	for _, s := range stmts {
 		switch x := s.(type) {
 		case *Let:
-			if drop(x.Name) && (x.Value == nil || pureExpr(x.Value)) {
+			if compilerStagingName(x.Name) {
+				if reads[x.Name] == 0 {
+					if x.Value == nil || pureExpr(x.Value) {
+						continue
+					}
+					out = append(out, &ExprStmt{Value: x.Value})
+					continue
+				}
+				out = append(out, x)
+				continue
+			}
+			if stale[x.Name] && (x.Value == nil || pureExpr(x.Value)) {
 				dropped = append(dropped, x.Name)
 				continue
 			}
-			if drop(x.Name) && x.Value != nil {
+			if stale[x.Name] && x.Value != nil {
 				out = append(out, &ExprStmt{Value: x.Value})
 				continue
 			}
 			out = append(out, x)
 		case *Assign:
-			if v, ok := x.Target.(*Var); ok && drop(v.Name) && (x.Value == nil || pureExpr(x.Value)) {
+			if v, ok := x.Target.(*Var); ok && compilerStagingName(v.Name) {
+				if reads[v.Name] == 0 {
+					if x.Value == nil || pureExpr(x.Value) {
+						continue
+					}
+					out = append(out, &ExprStmt{Value: x.Value})
+					continue
+				}
+				out = append(out, x)
 				continue
 			}
-			if v, ok := x.Target.(*Var); ok && drop(v.Name) && x.Value != nil {
+			if v, ok := x.Target.(*Var); ok && stale[v.Name] && (x.Value == nil || pureExpr(x.Value)) {
+				continue
+			}
+			if v, ok := x.Target.(*Var); ok && stale[v.Name] && x.Value != nil {
 				out = append(out, &ExprStmt{Value: x.Value})
 				continue
 			}
 			out = append(out, x)
 		case *If:
-			x.Then, dropped = mergeDroppedDecls(x.Then, stale, dropped)
-			x.Else, dropped = mergeDroppedDecls(x.Else, stale, dropped)
+			x.Then, dropped = mergeDroppedDecls(x.Then, stale, reads, dropped)
+			x.Else, dropped = mergeDroppedDecls(x.Else, stale, reads, dropped)
 			out = append(out, x)
 		case *Try:
-			x.Body, dropped = mergeDroppedDecls(x.Body, stale, dropped)
+			x.Body, dropped = mergeDroppedDecls(x.Body, stale, reads, dropped)
 			x.Catches = append([]Catch(nil), x.Catches...)
 			for i := range x.Catches {
-				x.Catches[i].Body, dropped = mergeDroppedDecls(x.Catches[i].Body, stale, dropped)
+				x.Catches[i].Body, dropped = mergeDroppedDecls(x.Catches[i].Body, stale, reads, dropped)
 			}
-			x.Finally, dropped = mergeDroppedDecls(x.Finally, stale, dropped)
+			x.Finally, dropped = mergeDroppedDecls(x.Finally, stale, reads, dropped)
 			out = append(out, x)
 		case *While:
-			x.Body, dropped = mergeDroppedDecls(x.Body, stale, dropped)
+			x.Body, dropped = mergeDroppedDecls(x.Body, stale, reads, dropped)
 			out = append(out, x)
 		case *DoWhile:
-			x.Body, dropped = mergeDroppedDecls(x.Body, stale, dropped)
+			x.Body, dropped = mergeDroppedDecls(x.Body, stale, reads, dropped)
 			out = append(out, x)
 		case *For:
-			x.Init, dropped = mergeDroppedDecls(x.Init, stale, dropped)
-			x.Post, dropped = mergeDroppedDecls(x.Post, stale, dropped)
-			x.Body, dropped = mergeDroppedDecls(x.Body, stale, dropped)
+			x.Init, dropped = mergeDroppedDecls(x.Init, stale, reads, dropped)
+			x.Post, dropped = mergeDroppedDecls(x.Post, stale, reads, dropped)
+			x.Body, dropped = mergeDroppedDecls(x.Body, stale, reads, dropped)
 			out = append(out, x)
 		case *ForOf:
-			x.Body, dropped = mergeDroppedDecls(x.Body, stale, dropped)
+			x.Body, dropped = mergeDroppedDecls(x.Body, stale, reads, dropped)
 			out = append(out, x)
 		case *Switch:
 			x.Cases = append([]SwitchCase(nil), x.Cases...)
 			for i := range x.Cases {
-				x.Cases[i].Body, dropped = mergeDroppedDecls(x.Cases[i].Body, stale, dropped)
+				x.Cases[i].Body, dropped = mergeDroppedDecls(x.Cases[i].Body, stale, reads, dropped)
 			}
 			out = append(out, x)
 		default:
@@ -618,8 +830,66 @@ func stripFinallyDeadLocalsDrop(stmts []Stmt, stale map[string]bool) ([]Stmt, []
 	return out, dropped
 }
 
-func mergeDroppedDecls(stmts []Stmt, stale map[string]bool, dst []string) ([]Stmt, []string) {
-	out, more := stripFinallyDeadLocalsDrop(stmts, stale)
+// finallyStagingReadCounts counts reads that survive the staging filter. A
+// pure droppable store is ignored, because the subsequent filter removes it.
+func finallyStagingReadCounts(stmts []Stmt, drop func(string) bool, out map[string]int) {
+	for _, s := range stmts {
+		switch x := s.(type) {
+		case *Let:
+			if drop(x.Name) && (x.Value == nil || pureExpr(x.Value)) {
+				continue
+			}
+			catchExprReadCounts(x.Value, out)
+		case *Assign:
+			if v, ok := x.Target.(*Var); ok && drop(v.Name) && (x.Value == nil || pureExpr(x.Value)) {
+				continue
+			}
+			if _, ok := x.Target.(*Var); !ok {
+				catchExprReadCounts(x.Target, out)
+			}
+			catchExprReadCounts(x.Value, out)
+		case *ExprStmt:
+			catchExprReadCounts(x.Value, out)
+		case *Return:
+			catchExprReadCounts(x.Value, out)
+		case *Throw:
+			catchExprReadCounts(x.Value, out)
+		case *If:
+			catchExprReadCounts(x.Cond, out)
+			finallyStagingReadCounts(x.Then, drop, out)
+			finallyStagingReadCounts(x.Else, drop, out)
+		case *While:
+			catchExprReadCounts(x.Cond, out)
+			finallyStagingReadCounts(x.Body, drop, out)
+		case *DoWhile:
+			finallyStagingReadCounts(x.Body, drop, out)
+			catchExprReadCounts(x.Cond, out)
+		case *For:
+			finallyStagingReadCounts(x.Init, drop, out)
+			catchExprReadCounts(x.Cond, out)
+			finallyStagingReadCounts(x.Post, drop, out)
+			finallyStagingReadCounts(x.Body, drop, out)
+		case *ForOf:
+			catchExprReadCounts(x.Iterable, out)
+			finallyStagingReadCounts(x.Body, drop, out)
+		case *Switch:
+			catchExprReadCounts(x.Discriminant, out)
+			for _, c := range x.Cases {
+				catchExprReadCounts(c.Value, out)
+				finallyStagingReadCounts(c.Body, drop, out)
+			}
+		case *Try:
+			finallyStagingReadCounts(x.Body, drop, out)
+			for _, c := range x.Catches {
+				finallyStagingReadCounts(c.Body, drop, out)
+			}
+			finallyStagingReadCounts(x.Finally, drop, out)
+		}
+	}
+}
+
+func mergeDroppedDecls(stmts []Stmt, stale map[string]bool, reads map[string]int, dst []string) ([]Stmt, []string) {
+	out, more := stripFinallyDeadLocalsWith(stmts, stale, reads)
 	return out, append(dst, more...)
 }
 
@@ -644,8 +914,12 @@ func stripFinallyWrappers(stmts []Stmt, tautologyVars map[string]bool) []Stmt {
 	for _, s := range stmts {
 		switch x := s.(type) {
 		case *If:
-			if len(x.Else) == 0 && tautologyCond(x.Cond, tautologyVars) {
-				out = append(out, stripFinallyWrappers(x.Then, tautologyVars)...)
+			if v, ok := finallyConstCond(x.Cond, tautologyVars); ok {
+				branch := x.Then
+				if !v {
+					branch = x.Else
+				}
+				out = append(out, stripFinallyWrappers(branch, tautologyVars)...)
 				continue
 			}
 			if exceptionRethrowGuard(x) {
@@ -655,7 +929,7 @@ func stripFinallyWrappers(stmts []Stmt, tautologyVars map[string]bool) []Stmt {
 			x.Else = stripFinallyWrappers(x.Else, tautologyVars)
 			out = append(out, x)
 		case *Let:
-			if tautologyCond(x.Value, tautologyVars) {
+			if v, ok := finallyConstCond(x.Value, tautologyVars); ok && v {
 				tautologyVars[x.Name] = true
 			}
 			out = append(out, x)
@@ -678,15 +952,29 @@ func stripFinallyWrappers(stmts []Stmt, tautologyVars map[string]bool) []Stmt {
 // expression so cleanup calls survive, and the trailing return of the
 // dispatcher is removed.
 func stripFinallyAssigns(stmts []Stmt) []Stmt {
+	accUses := map[string]int{}
+	finallyStagingReadCounts(stmts, func(string) bool { return false }, accUses)
+	out := stripFinallyAssignsWith(stmts, accUses)
+	for len(out) > 0 {
+		r, ok := out[len(out)-1].(*Return)
+		if !ok || !discardableFinallyReturn(r) {
+			break
+		}
+		out = out[:len(out)-1]
+	}
+	return out
+}
+
+func stripFinallyAssignsWith(stmts []Stmt, accUses map[string]int) []Stmt {
 	out := make([]Stmt, 0, len(stmts))
 	for _, s := range stmts {
 		switch x := s.(type) {
 		case *If:
-			x.Then = stripFinallyAssigns(x.Then)
-			x.Else = stripFinallyAssigns(x.Else)
+			x.Then = stripFinallyAssignsWith(x.Then, accUses)
+			x.Else = stripFinallyAssignsWith(x.Else, accUses)
 			out = append(out, x)
 		case *Let:
-			if isAccumulatorName(x.Name) {
+			if isAccumulatorName(x.Name) && accUses[x.Name] == 0 {
 				if x.Value != nil && !pureExpr(x.Value) {
 					out = append(out, &ExprStmt{Value: x.Value})
 				}
@@ -694,7 +982,7 @@ func stripFinallyAssigns(stmts []Stmt) []Stmt {
 			}
 			out = append(out, x)
 		case *Assign:
-			if _, ok := accumulatorTarget(x.Target); ok {
+			if name, ok := accumulatorTarget(x.Target); ok && accUses[name] == 0 {
 				if x.Value != nil && !pureExpr(x.Value) {
 					out = append(out, &ExprStmt{Value: x.Value})
 				}
@@ -702,22 +990,15 @@ func stripFinallyAssigns(stmts []Stmt) []Stmt {
 			}
 			out = append(out, x)
 		case *Try:
-			x.Body = stripFinallyAssigns(x.Body)
-			x.Finally = stripFinallyAssigns(x.Finally)
+			x.Body = stripFinallyAssignsWith(x.Body, accUses)
+			x.Finally = stripFinallyAssignsWith(x.Finally, accUses)
 			for i := range x.Catches {
-				x.Catches[i].Body = stripFinallyAssigns(x.Catches[i].Body)
+				x.Catches[i].Body = stripFinallyAssignsWith(x.Catches[i].Body, accUses)
 			}
 			out = append(out, x)
 		default:
 			out = append(out, s)
 		}
-	}
-	for len(out) > 0 {
-		r, ok := out[len(out)-1].(*Return)
-		if !ok || !discardableFinallyReturn(r) {
-			break
-		}
-		out = out[:len(out)-1]
 	}
 	return out
 }
@@ -734,23 +1015,39 @@ func accumulatorTarget(e Expr) (string, bool) {
 	return v.Name, true
 }
 
-// tautologyCond matches conditions that the dispatcher's completion check
-// folds into a constant comparison, either directly or through an accumulator
-// temporary.
-func tautologyCond(e Expr, vars map[string]bool) bool {
+// finallyConstCond evaluates the constant conditions that the dispatcher's
+// completion check folds into literal comparisons, either directly or through
+// an accumulator temporary. It recognizes both tautologies
+// (undefined == undefined, !false) and contradictions (undefined != undefined
+// and false), which arise when the pending-exception sentinel collapses to
+// undefined. Runtime-dependent conditions return ok=false.
+func finallyConstCond(e Expr, vars map[string]bool) (bool, bool) {
 	if e == nil {
-		return false
+		return false, false
 	}
-	if c, ok := e.(*Const); ok {
-		return c.Text == "true"
+	if v, ok := boolConstExpr(e); ok {
+		return v, true
 	}
-	if v, ok := e.(*Var); ok {
-		return vars[v.Name]
+	if v, ok := e.(*Var); ok && vars[v.Name] {
+		return true, true
 	}
-	if b, ok := e.(*Bin); ok && (b.Op == "==" || b.Op == "===") {
-		return undefinedConst(b.L) && undefinedConst(b.R)
+	if u, ok := e.(*Un); ok && (u.Op == "!" || u.Op == "!!") {
+		if v, ok := finallyConstCond(u.X, vars); ok {
+			if u.Op == "!" {
+				return !v, true
+			}
+			return v, true
+		}
 	}
-	return false
+	if b, ok := e.(*Bin); ok {
+		switch b.Op {
+		case "==", "===", "!=", "!==":
+			if undefinedConst(b.L) && undefinedConst(b.R) {
+				return b.Op == "==" || b.Op == "===", true
+			}
+		}
+	}
+	return false, false
 }
 
 func undefinedConst(e Expr) bool {
@@ -922,16 +1219,19 @@ func finallyEssential(stmts []Stmt) []Stmt {
 			}
 			out = append(out, x)
 		case *If:
-			x.Then = finallyEssential(x.Then)
-			x.Else = finallyEssential(x.Else)
-			out = append(out, x)
+			cp := *x
+			cp.Then = finallyEssential(x.Then)
+			cp.Else = finallyEssential(x.Else)
+			out = append(out, &cp)
 		case *Try:
-			x.Body = finallyEssential(x.Body)
-			x.Finally = finallyEssential(x.Finally)
-			for i := range x.Catches {
-				x.Catches[i].Body = finallyEssential(x.Catches[i].Body)
+			cp := *x
+			cp.Body = finallyEssential(x.Body)
+			cp.Finally = finallyEssential(x.Finally)
+			cp.Catches = append([]Catch(nil), x.Catches...)
+			for i := range cp.Catches {
+				cp.Catches[i].Body = finallyEssential(cp.Catches[i].Body)
 			}
-			out = append(out, x)
+			out = append(out, &cp)
 		default:
 			out = append(out, s)
 		}

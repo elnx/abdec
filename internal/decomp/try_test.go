@@ -806,3 +806,47 @@ func TestTryGuardJoinStructuresTryArm(t *testing.T) {
 		t.Fatalf("unsafe try guard accepted with join %d", join)
 	}
 }
+
+func TestSimplifyCatchStmtsUnwrapsLiteralGuards(t *testing.T) {
+	d := &dctx{decls: map[string]bool{"v0": true}}
+	stmts := []Stmt{
+		&Assign{Target: varExpr("v0"), Value: intExpr(0)},
+		&If{
+			Cond: &Un{Op: "!", X: boolExpr(false)},
+			Then: []Stmt{
+				&ExprStmt{Value: &Call{Callee: varExpr("close")}},
+				&If{Cond: boolExpr(false), Then: []Stmt{&Throw{Value: varExpr("$exception")}}},
+				&Throw{Value: varExpr("$exception")},
+			},
+		},
+		&If{
+			Cond: varExpr("cond"),
+			Then: []Stmt{&ExprStmt{Value: &Call{Callee: varExpr("thenFn")}}},
+			Else: []Stmt{&ExprStmt{Value: &Call{Callee: varExpr("elseFn")}}},
+		},
+	}
+	got := StmtsToString(d.simplifyCatchStmts(stmts))
+	want := "close();\nthrow $exception;\nif (cond) {\n  thenFn();\n} else {\n  elseFn();\n}\n"
+	if got != want {
+		t.Fatalf("normalized catch:\n%s\nwant:\n%s", got, want)
+	}
+
+	// A pure assignment to a placeholder register that is actually read stays.
+	used := []Stmt{
+		&Assign{Target: varExpr("v0"), Value: intExpr(0)},
+		&ExprStmt{Value: &Call{Callee: varExpr("use"), Args: []Expr{varExpr("v0")}}},
+	}
+	if out := StmtsToString(d.simplifyCatchStmts(used)); out != "v0 = 0;\nuse(v0);\n" {
+		t.Fatalf("used register staging was dropped: %q", out)
+	}
+
+	// A false literal condition keeps only its else branch.
+	drops := []Stmt{&If{
+		Cond: boolExpr(false),
+		Then: []Stmt{&ExprStmt{Value: varExpr("dead")}},
+		Else: []Stmt{&ExprStmt{Value: varExpr("live")}},
+	}}
+	if out := StmtsToString(d.simplifyCatchStmts(drops)); out != "live;\n" {
+		t.Fatalf("false-literal else branch was lost: %q", out)
+	}
+}

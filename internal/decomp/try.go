@@ -142,6 +142,7 @@ func (d *dctx) buildCatches(reg *tryRegion, base *env, skip map[int]bool, lp *lo
 		hb := d.capture(func() {
 			d.emitRange(h.start, end, handlerLoop)
 		})
+		hb = d.simplifyCatchStmts(hb)
 		catches = append(catches, Catch{Type: h.typeName, Param: "$exception", Body: hb})
 	}
 	return catches
@@ -1019,6 +1020,271 @@ func (d *dctx) emitUnstructuredCatch(h tryCatch) {
 	base := d.env.clone()
 	base.acc = varExpr("$exception")
 	d.env = base
-	d.emitRange(h.start, d.cfg.handlerBodyEnd(h), nil)
+	body := d.capture(func() {
+		d.emitRange(h.start, d.cfg.handlerBodyEnd(h), nil)
+	})
 	d.env = saved
+	for _, st := range d.simplifyCatchStmts(body) {
+		d.emit(st)
+	}
+}
+
+// simplifyCatchStmts normalizes compiler scaffolding that can wrap real catch
+// logic: exact literal branch conditions and unused pure register staging.
+func (d *dctx) simplifyCatchStmts(stmts []Stmt) []Stmt {
+	out := simplifyCatchConstants(stmts)
+	reads := map[string]int{}
+	for _, s := range out {
+		catchReadCounts(s, reads)
+	}
+	placeholder := func(name string) bool {
+		if !isRegisterName(name) {
+			return false
+		}
+		if d.debug != nil {
+			if _, ok := d.debug.keyForName(name); ok {
+				return false
+			}
+		}
+		return true
+	}
+	keep := func(s Stmt) bool {
+		switch x := s.(type) {
+		case *Let:
+			if placeholder(x.Name) && reads[x.Name] == 0 && (x.Value == nil || pureExpr(x.Value)) {
+				return false
+			}
+		case *Assign:
+			if v, ok := x.Target.(*Var); ok && placeholder(v.Name) && reads[v.Name] == 0 && (x.Value == nil || pureExpr(x.Value)) {
+				return false
+			}
+		}
+		return true
+	}
+	filtered := out[:0]
+	for _, s := range out {
+		if keep(s) {
+			filtered = append(filtered, s)
+		}
+	}
+	return filtered
+}
+
+func catchReadCounts(s Stmt, out map[string]int) {
+	switch x := s.(type) {
+	case *Let:
+		catchExprReadCounts(x.Value, out)
+	case *Assign:
+		if _, ok := x.Target.(*Var); !ok {
+			catchExprReadCounts(x.Target, out)
+		}
+		catchExprReadCounts(x.Value, out)
+	case *ExprStmt:
+		catchExprReadCounts(x.Value, out)
+	case *Return:
+		catchExprReadCounts(x.Value, out)
+	case *Throw:
+		catchExprReadCounts(x.Value, out)
+	case *If:
+		catchExprReadCounts(x.Cond, out)
+		for _, st := range x.Then {
+			catchReadCounts(st, out)
+		}
+		for _, st := range x.Else {
+			catchReadCounts(st, out)
+		}
+	case *While:
+		catchExprReadCounts(x.Cond, out)
+		for _, st := range x.Body {
+			catchReadCounts(st, out)
+		}
+	case *DoWhile:
+		for _, st := range x.Body {
+			catchReadCounts(st, out)
+		}
+		catchExprReadCounts(x.Cond, out)
+	case *For:
+		for _, st := range x.Init {
+			catchReadCounts(st, out)
+		}
+		catchExprReadCounts(x.Cond, out)
+		for _, st := range x.Post {
+			catchReadCounts(st, out)
+		}
+		for _, st := range x.Body {
+			catchReadCounts(st, out)
+		}
+	case *ForOf:
+		catchExprReadCounts(x.Iterable, out)
+		for _, st := range x.Body {
+			catchReadCounts(st, out)
+		}
+	case *Switch:
+		catchExprReadCounts(x.Discriminant, out)
+		for _, c := range x.Cases {
+			catchExprReadCounts(c.Value, out)
+			for _, st := range c.Body {
+				catchReadCounts(st, out)
+			}
+		}
+	case *Try:
+		for _, st := range x.Body {
+			catchReadCounts(st, out)
+		}
+		for _, c := range x.Catches {
+			for _, st := range c.Body {
+				catchReadCounts(st, out)
+			}
+		}
+		for _, st := range x.Finally {
+			catchReadCounts(st, out)
+		}
+	}
+}
+
+func catchExprReadCounts(e Expr, out map[string]int) {
+	if e == nil {
+		return
+	}
+	switch x := e.(type) {
+	case *Var:
+		out[x.Name]++
+	case *Prop:
+		catchExprReadCounts(x.Obj, out)
+	case *Index:
+		catchExprReadCounts(x.Obj, out)
+		catchExprReadCounts(x.Idx, out)
+	case *Call:
+		catchExprReadCounts(x.Callee, out)
+		for _, a := range x.Args {
+			catchExprReadCounts(a, out)
+		}
+	case *New:
+		catchExprReadCounts(x.Callee, out)
+		for _, a := range x.Args {
+			catchExprReadCounts(a, out)
+		}
+	case *Bin:
+		catchExprReadCounts(x.L, out)
+		catchExprReadCounts(x.R, out)
+	case *Un:
+		catchExprReadCounts(x.X, out)
+	case *Ternary:
+		catchExprReadCounts(x.Cond, out)
+		catchExprReadCounts(x.Then, out)
+		catchExprReadCounts(x.Else, out)
+	case *ObjectLit:
+		for _, f := range x.Fields {
+			catchExprReadCounts(f.Value, out)
+		}
+	case *ArrayLit:
+		for _, el := range x.Elems {
+			catchExprReadCounts(el, out)
+		}
+	case *Await:
+		catchExprReadCounts(x.X, out)
+	case *Cast:
+		catchExprReadCounts(x.X, out)
+	case *ProtocolExpr:
+		catchExprReadCounts(x.Target, out)
+	case *Arrow:
+		catchExprReadCounts(x.Result, out)
+		for _, st := range x.Body {
+			catchReadCounts(st, out)
+		}
+	}
+}
+
+// simplifyCatchConstants removes branch wrappers whose condition is an exact
+// boolean literal constant, such as the compiler's always-true "if (!false)"
+// around an iterator-close path. Only literal boolean algebra is folded; any
+// expression whose value depends on runtime state is left untouched.
+func simplifyCatchConstants(stmts []Stmt) []Stmt {
+	out := make([]Stmt, 0, len(stmts))
+	for _, s := range stmts {
+		switch x := s.(type) {
+		case *If:
+			if v, ok := boolConstExpr(x.Cond); ok {
+				branch := x.Then
+				if !v {
+					branch = x.Else
+				}
+				out = append(out, simplifyCatchConstants(branch)...)
+				continue
+			}
+			x.Then = simplifyCatchConstants(x.Then)
+			x.Else = simplifyCatchConstants(x.Else)
+			out = append(out, x)
+		case *Try:
+			x.Body = simplifyCatchConstants(x.Body)
+			x.Finally = simplifyCatchConstants(x.Finally)
+			for i := range x.Catches {
+				x.Catches[i].Body = simplifyCatchConstants(x.Catches[i].Body)
+			}
+			out = append(out, x)
+		case *While:
+			x.Body = simplifyCatchConstants(x.Body)
+			out = append(out, x)
+		case *DoWhile:
+			x.Body = simplifyCatchConstants(x.Body)
+			out = append(out, x)
+		case *For:
+			x.Init = simplifyCatchConstants(x.Init)
+			x.Post = simplifyCatchConstants(x.Post)
+			x.Body = simplifyCatchConstants(x.Body)
+			out = append(out, x)
+		case *ForOf:
+			x.Body = simplifyCatchConstants(x.Body)
+			out = append(out, x)
+		case *Switch:
+			for i := range x.Cases {
+				x.Cases[i].Body = simplifyCatchConstants(x.Cases[i].Body)
+			}
+			out = append(out, x)
+		default:
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// boolConstExpr evaluates literal boolean expressions. It reports false when
+// the expression depends on any runtime value.
+func boolConstExpr(e Expr) (bool, bool) {
+	switch x := e.(type) {
+	case *Const:
+		switch x.Text {
+		case "true":
+			return true, true
+		case "false":
+			return false, true
+		}
+	case *Un:
+		switch x.Op {
+		case "!", "!!":
+			v, ok := boolConstExpr(x.X)
+			if !ok {
+				return false, false
+			}
+			if x.Op == "!" {
+				return !v, true
+			}
+			return v, true
+		}
+	case *Bin:
+		if x.Op != "==" && x.Op != "===" && x.Op != "!=" && x.Op != "!==" {
+			return false, false
+		}
+		left, lok := boolConstExpr(x.L)
+		right, rok := boolConstExpr(x.R)
+		if !lok || !rok {
+			return false, false
+		}
+		eq := left == right
+		if x.Op == "==" || x.Op == "===" {
+			return eq, true
+		}
+		return !eq, true
+	}
+	return false, false
 }

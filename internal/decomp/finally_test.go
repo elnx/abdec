@@ -435,3 +435,179 @@ func TestFinalizerStaleDebugNamesOnlyClosedLocals(t *testing.T) {
 		t.Fatalf("live debug local marked stale: %v", stale)
 	}
 }
+
+func TestFinalizerSpanIncludesNestedCleanupHandler(t *testing.T) {
+	// A try/catch inside finally is represented by a nested handler root whose
+	// block has no normal predecessor. The outer finalizer span must include
+	// that handler and continue into the cleanup tail and pending check.
+	blocks := []*block{
+		tryLoopFlowBlock(0, []int{1}, isa.Inst{Insn: isa.Table[0x0000]}),
+		tryLoopFlowBlock(1, []int{2}, isa.Inst{Insn: isa.Table[0x0061]}),
+		tryLoopFlowBlock(2, []int{4, 3},
+			isa.Inst{Insn: isa.Table[0x0060]},
+			isa.Inst{Insn: isa.Table[0x0000]},
+			isa.Inst{Insn: isa.Table[0x000f]},
+			tryLoopTargetInst(0x004f, 4)),
+		tryLoopFlowBlock(3, []int{5}, isa.Inst{Insn: isa.Table[0x0002]}),
+		tryLoopFlowBlock(4, []int{5}, isa.Inst{Insn: isa.Table[0x0061]}),
+		tryLoopFlowBlock(5, []int{6}, isa.Inst{Insn: isa.Table[0x0001]}),
+		tryLoopFlowBlock(6, []int{8, 7},
+			isa.Inst{Insn: isa.Table[0x0060]},
+			isa.Inst{Insn: isa.Table[0x0070]},
+			isa.Inst{Insn: isa.Table[0x0061]},
+			isa.Inst{Insn: isa.Table[0x0010]},
+			tryLoopTargetInst(0x004f, 8)),
+		tryLoopFlowBlock(7, nil,
+			isa.Inst{Insn: isa.Table[0x0060]},
+			isa.Inst{Insn: isa.Table[0xfe00]}),
+		tryLoopFlowBlock(8, nil,
+			isa.Inst{Insn: isa.Table[0x0000]},
+			isa.Inst{Insn: isa.Table[0x0064]}),
+	}
+	c := regionTestCFG(blocks)
+	attachTryTestMetadata(c,
+		tryRegion{blockStart: 0, blockEnd: 1, catches: []tryCatch{{start: 1, end: 2, typeName: "any"}}},
+		tryRegion{blockStart: 3, blockEnd: 4, catches: []tryCatch{{start: 4, end: 5, typeName: "any"}}},
+	)
+	h := c.tries[0].catches[0]
+	end, ok := c.finalizerSpan(h)
+	if !ok {
+		t.Fatal("finalizer with nested cleanup handler was not recognized")
+	}
+	if end != 8 {
+		t.Fatalf("finalizer span end = %d, want 8", end)
+	}
+	if !c.hasFinallySentinel(h.start, end) {
+		t.Fatal("finalizer span lost its pending-exception sentinel")
+	}
+}
+
+func TestFinalizerSpanCrossesTerminalSideExit(t *testing.T) {
+	// A conditional in the finalizer can branch to a throw side-exit block
+	// before the continuation blocks. The span must skip past that terminal
+	// block instead of treating it as the end of the dispatcher.
+	blocks := []*block{
+		tryLoopFlowBlock(0, []int{1}, isa.Inst{Insn: isa.Table[0x0000]}),
+		tryLoopFlowBlock(1, []int{2}, isa.Inst{Insn: isa.Table[0x0061]}),
+		tryLoopFlowBlock(2, []int{4, 3},
+			isa.Inst{Insn: isa.Table[0x0060]},
+			isa.Inst{Insn: isa.Table[0x0000]},
+			isa.Inst{Insn: isa.Table[0x000f]},
+			tryLoopTargetInst(0x004f, 4)),
+		tryLoopFlowBlock(3, nil,
+			isa.Inst{Insn: isa.Table[0x0060]},
+			isa.Inst{Insn: isa.Table[0xfe00]}),
+		tryLoopFlowBlock(4, []int{5}, isa.Inst{Insn: isa.Table[0x0002]}),
+		tryLoopFlowBlock(5, []int{6}, isa.Inst{Insn: isa.Table[0x0001]}),
+		tryLoopFlowBlock(6, []int{8, 7},
+			isa.Inst{Insn: isa.Table[0x0060]},
+			isa.Inst{Insn: isa.Table[0x0070]},
+			isa.Inst{Insn: isa.Table[0x0061]},
+			isa.Inst{Insn: isa.Table[0x0010]},
+			tryLoopTargetInst(0x004f, 8)),
+		tryLoopFlowBlock(7, nil,
+			isa.Inst{Insn: isa.Table[0x0060]},
+			isa.Inst{Insn: isa.Table[0xfe00]}),
+		tryLoopFlowBlock(8, nil,
+			isa.Inst{Insn: isa.Table[0x0000]},
+			isa.Inst{Insn: isa.Table[0x0064]}),
+	}
+	c := regionTestCFG(blocks)
+	attachTryTestMetadata(c,
+		tryRegion{blockStart: 0, blockEnd: 1, catches: []tryCatch{{start: 1, end: 2, typeName: "any"}}},
+	)
+	h := c.tries[0].catches[0]
+	end, ok := c.finalizerSpan(h)
+	if !ok {
+		t.Fatal("finalizer with terminal side-exit was not recognized")
+	}
+	if end != 8 {
+		t.Fatalf("finalizer span end = %d, want 8", end)
+	}
+	if !c.hasFinallySentinel(h.start, end) {
+		t.Fatal("finalizer span stopped before the pending-exception sentinel")
+	}
+}
+
+func TestFinallyBodyHasExceptionScopesNestedCatchBinding(t *testing.T) {
+	nested := []Stmt{&Try{
+		Body: []Stmt{&ExprStmt{Value: varExpr("work")}},
+		Catches: []Catch{{
+			Type:  "any",
+			Param: "$exception",
+			Body:  []Stmt{&ExprStmt{Value: &Prop{Obj: varExpr("$exception"), Name: "message"}}},
+		}},
+	}}
+	if finallyBodyHasException(nested) {
+		t.Fatal("nested catch parameter was treated as a free exception reference")
+	}
+	free := []Stmt{
+		nested[0],
+		&ExprStmt{Value: varExpr("$exception")},
+	}
+	if !finallyBodyHasException(free) {
+		t.Fatal("free exception reference outside the nested catch was accepted")
+	}
+}
+
+func TestStripFinallyFoldsLiteralAndSentinelConditions(t *testing.T) {
+	cleanup := &ExprStmt{Value: &Call{Callee: varExpr("cleanup")}}
+	stmts := []Stmt{
+		&If{
+			Cond: &Un{Op: "!", X: boolExpr(false)},
+			Then: []Stmt{
+				cleanup,
+				&If{
+					Cond: &Bin{Op: "!=", L: undefinedExpr(), R: undefinedExpr()},
+					Then: []Stmt{&Throw{Value: undefinedExpr()}},
+				},
+				&If{
+					Cond: &Bin{Op: "!=", L: varExpr("$exception"), R: undefinedExpr()},
+					Then: []Stmt{&Throw{Value: varExpr("$exception")}},
+				},
+			},
+		},
+	}
+	got := StmtsToString(stripFinallyList(stmts))
+	if want := "cleanup();\n"; got != want {
+		t.Fatalf("stripped finally = %q, want %q", got, want)
+	}
+	// A runtime condition must keep its branch intact.
+	runtime := []Stmt{&If{
+		Cond: varExpr("ready"),
+		Then: []Stmt{cleanup},
+		Else: []Stmt{&ExprStmt{Value: varExpr("fallback")}},
+	}}
+	branches, ok := stripFinallyWrappers(runtime, map[string]bool{})[0].(*If)
+	if !ok || !isVar(branches.Cond, "ready") || len(branches.Then) != 1 || len(branches.Else) != 1 {
+		t.Fatalf("runtime branch was altered: %s", StmtsToString(stripFinallyWrappers(runtime, map[string]bool{})))
+	}
+}
+
+func TestStripFinallyDeadLocalsPreservesLiveTemporary(t *testing.T) {
+	call := &Call{Callee: &Prop{Obj: varExpr("obj"), Name: "work"}}
+	stmts := []Stmt{
+		&Let{Name: "$t2", Decl: true, Value: call},
+		&Let{Name: "$await0", Decl: true, Value: &Await{X: varExpr("$t2")}},
+		&Assign{Target: varExpr("f"), Value: undefinedExpr()},
+	}
+	got := StmtsToString(stripFinallyDeadLocals(stmts, map[string]bool{"f": true}))
+	want := "let $t2 = obj.work();\nlet $await0 = await $t2;\n"
+	if got != want {
+		t.Fatalf("live temporary was dropped:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestFinallyEssentialDoesNotMutateNestedStatements(t *testing.T) {
+	stmts := []Stmt{&Try{
+		Body: []Stmt{
+			&Let{Name: "$acc3", Decl: true, Value: boolExpr(true)},
+			&Assign{Target: varExpr("$acc3"), Value: boolExpr(false)},
+		},
+	}}
+	_ = finallyEssential(stmts)
+	got := StmtsToString(stmts)
+	if !strings.Contains(got, "let $acc3 = true;") || !strings.Contains(got, "$acc3 = false;") {
+		t.Fatalf("projection mutated the source finalizer:\n%s", got)
+	}
+}
