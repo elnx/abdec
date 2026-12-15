@@ -181,6 +181,36 @@ func TestModuleLayoutPureFunctionModule(t *testing.T) {
 	}
 }
 
+func TestModuleLayoutEmptySuffixTopLambdasAreAnonymous(t *testing.T) {
+	c := &abc.Class{
+		ID: 0x500, Name: "Index",
+		Descriptor: "L&entry/src/main/ets/pages/Index&;",
+		Methods: []*abc.Method{
+			{ID: 0x501, ClassID: 0x500, Name: "#*#helper"},
+			{ID: 0x502, ClassID: 0x500, Name: "#*#"},
+			{ID: 0x503, ClassID: 0x500, Name: "#*#^1"},
+			{ID: 0x504, ClassID: 0x500, Name: "func_main_0"},
+		},
+	}
+	refs := map[uint32]map[uint32]bool{0x501: {0x502: true}}
+	layout := buildModuleLayout(c, refs)
+	if layout.failSafe {
+		t.Fatal("layout unexpectedly fell back")
+	}
+	if len(layout.tops) != 3 {
+		t.Fatalf("tops = %d, want 3", len(layout.tops))
+	}
+	if layout.tops[0].named != true {
+		t.Fatal("named top function misclassified")
+	}
+	if layout.tops[1].named || !layout.tops[1].reachable {
+		t.Fatalf("empty-suffix lambda = %+v, want anonymous and reachable", layout.tops[1])
+	}
+	if layout.tops[2].named || layout.tops[2].reachable {
+		t.Fatalf("numeric-suffix lambda = %+v, want anonymous and unreachable", layout.tops[2])
+	}
+}
+
 func TestModuleLayoutMalformedNamesFallBack(t *testing.T) {
 	cases := []struct {
 		name    string
