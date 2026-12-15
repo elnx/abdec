@@ -718,3 +718,254 @@ func TestUnnamedCaptureAliasNeverBecomesReceiver(t *testing.T) {
 		t.Fatalf("unnamed capture leaked into receiver or placeholder:\n%s", out)
 	}
 }
+
+// TestDefineClassWithBufferOrdersNestedClosureCaptures covers the definition
+// graph where a method defined by a class/object literal defines another
+// closure. The literal method must be simulated after its definer, otherwise
+// the inner closure records an empty captured environment.
+func TestDefineClassWithBufferOrdersNestedClosureCaptures(t *testing.T) {
+	holder := lexConcat(
+		lexNewEnv(1),
+		lexLda(8),
+		lexStLexVar(0, 0),
+		[]byte{0x07, 0x00, 0x05, 0x00}, // createobjectwithbuffer 0, literal id 5
+		lexRet(),
+	)
+	defined := lexConcat(lexDefineFunc(4), lexRet()) // target method 2
+	inner := lexConcat(lexLdLexVar(0, 0), lexRet())
+	f, c := lexSlotFixtureFile(t,
+		lexSlotFixtureMethod{name: "#~@1>#defined", code: defined, numVRegs: 2},
+		lexSlotFixtureMethod{name: "#~@0#holder", code: holder, numVRegs: 5},
+		lexSlotFixtureMethod{name: "#~@0>#inner", code: inner, numVRegs: 2},
+	)
+	const arrayOff = 0x160
+	pos := arrayOff
+	binary.LittleEndian.PutUint32(f.Data[pos:], 2)
+	pos += 4
+	f.Data[pos] = 0x06                                    // LiteralTag LitMethod
+	binary.LittleEndian.PutUint32(f.Data[pos+1:], 0x1000) // method 0 offset
+	binary.LittleEndian.PutUint32(f.Data[0x34:], arrayOff)
+
+	graph := buildClosureGraph(f, c)
+	if got := lexCaptureSlot(t, graph, c.Methods[2], 0, 0); got != "a3" {
+		t.Fatalf("nested closure capture = %q, want a3", got)
+	}
+	d, stmts := lexSlotRead(f, c.Methods[2], 0, 0)
+	if got, want := exprString(d.acc()), "a3"; got != want {
+		t.Fatalf("nested closure read = %s, want %s", got, want)
+	}
+	if strings.Contains(stmts, "$lex") {
+		t.Fatalf("nested closure capture stayed unresolved:\n%s", stmts)
+	}
+}
+
+// TestHandlerDefinedClosureCapturesHandlerSlot covers a closure defined in a
+// catch handler. The handler is an exception-only root, but its stores still
+// populate the environment captured by the closure it defines.
+func TestHandlerDefinedClosureCapturesHandlerSlot(t *testing.T) {
+	outer := lexConcat(
+		lexNewEnv(2),      // @0
+		lexLda(8),         // @2 try body start
+		lexStLexVar(0, 0), // @4
+		lexRet(),          // @6
+		lexLda(8),         // @7 handler
+		lexStLexVar(0, 1), // @9
+		lexDefineFunc(3),  // @11 target inner method 1
+		lexRet(),          // @16
+	)
+	inner := lexConcat(lexLdLexVar(0, 1), lexRet())
+	f, c := lexSlotFixtureFile(t,
+		lexSlotFixtureMethod{name: "#~@0#outer", code: outer, numVRegs: 5},
+		lexSlotFixtureMethod{name: "#~@0>#inner", code: inner, numVRegs: 2},
+	)
+	c.Methods[0].Code.TryBlocks = []abc.TryBlock{{
+		StartPC: 2,
+		Length:  5,
+		Catches: []abc.CatchBlock{{HandlerPC: 7}},
+	}}
+	graph := buildClosureGraph(f, c)
+	if got := lexCaptureSlot(t, graph, c.Methods[1], 0, 1); got != "a3" {
+		t.Fatalf("handler closure capture = %q, want a3", got)
+	}
+	d, stmts := lexSlotRead(f, c.Methods[1], 0, 1)
+	if got, want := exprString(d.acc()), "a3"; got != want {
+		t.Fatalf("handler closure read = %s, want %s", got, want)
+	}
+	if strings.Contains(stmts, "$lex") {
+		t.Fatalf("handler closure capture stayed unresolved:\n%s", stmts)
+	}
+}
+
+// TestBranchLocalEnvDoesNotShiftClosureCaptureFrames checks that a poplexenv
+// on a returning branch does not pop an environment that remains active on the
+// path reaching a closure definition.
+func TestBranchLocalEnvDoesNotShiftClosureCaptureFrames(t *testing.T) {
+	outer := lexConcat(
+		lexNewEnv(1),       // @0
+		lexLda(0),          // @2
+		[]byte{0x4f, 0x06}, // @4 jeqz +6 -> @10
+		lexLda(8),          // @6 returning branch
+		[]byte{0x69},       // @8 poplexenv
+		lexRet(),           // @9
+		lexLda(8),          // @10 reachable path
+		lexStLexVar(1, 0),  // @12 stores for the enclosing level
+		lexDefineFunc(3),   // @14 target inner method 1
+		lexRet(),           // @19
+	)
+	inner := lexConcat(lexLdLexVar(1, 0), lexRet())
+	f, c := lexSlotFixtureFile(t,
+		lexSlotFixtureMethod{name: "#~@0#outer", code: outer, numVRegs: 5},
+		lexSlotFixtureMethod{name: "#~@0>#inner", code: inner, numVRegs: 2},
+	)
+	graph := buildClosureGraph(f, c)
+	if got := lexCaptureSlot(t, graph, c.Methods[1], 1, 0); got != "a3" {
+		t.Fatalf("closure capture = %q, want a3", got)
+	}
+	d, stmts := lexSlotRead(f, c.Methods[1], 1, 0)
+	if got, want := exprString(d.acc()), "a3"; got != want {
+		t.Fatalf("closure read = %s, want %s", got, want)
+	}
+	if strings.Contains(stmts, "$lex") {
+		t.Fatalf("closure capture stayed unresolved:\n%s", stmts)
+	}
+}
+
+// TestExtendedGuardAcrossTransportInstructions covers async state-machine
+// blocks where saving registers inserts more than eight transport instructions
+// between a lexical read and its hole guard.
+func TestExtendedGuardAcrossTransportInstructions(t *testing.T) {
+	outer := lexConcat(
+		lexNewEnv(1),
+		[]byte{0x04}, // createemptyobject -> unnamed concrete value
+		lexStLexVar(0, 0),
+		lexDefineFunc(3),
+		lexRet(),
+	)
+	inner := lexConcat(lexLdLexVar(0, 0), lexSta(0))
+	for range 9 {
+		inner = append(inner, lexMov(1, 0)...)
+	}
+	inner = lexConcat(inner, lexHoleGuard(0), lexRet())
+	f, c := lexSlotFixtureFile(t,
+		lexSlotFixtureMethod{name: "#~@0#outer", code: outer, numVRegs: 2},
+		lexSlotFixtureMethod{name: "#~@0>#inner", code: inner, numVRegs: 2},
+	)
+	res, err := Method(f, c.Methods[1])
+	if err != nil {
+		t.Fatalf("decompile delayed guard: %v", err)
+	}
+	out := StmtsToString(res.Stmts)
+	if !strings.Contains(out, "captured") {
+		t.Fatalf("delayed guard name was not used:\n%s", out)
+	}
+	if strings.Contains(out, "$lex") || strings.Contains(out, "$capture_value_") {
+		t.Fatalf("delayed guard capture stayed anonymous:\n%s", out)
+	}
+}
+
+// TestLinearEnvDriftRetriesCapturedLevel covers the resolver retry when the
+// decompiler's linear environment stack under-counts own frames after a
+// branch-local poplexenv, mapping a captured read to the wrong chain level.
+func TestLinearEnvDriftRetriesCapturedLevel(t *testing.T) {
+	outer := lexConcat(
+		lexNewEnv(1),
+		lexLda(8),
+		lexStLexVar(0, 0),
+		lexDefineFunc(3),
+		lexRet(),
+	)
+	inner := lexConcat(
+		lexNewEnv(1),       // @0 own frame
+		lexLda(0),          // @2
+		[]byte{0x4f, 0x06}, // @4 jeqz +6 -> @10
+		lexLda(1),          // @6 returning branch
+		[]byte{0x69},       // @8 poplexenv
+		lexRet(),           // @9
+		lexLdLexVar(1, 0),  // @10 reads captured level 0 through own depth 1
+		lexRet(),           // @12
+	)
+	f, c := lexSlotFixtureFile(t,
+		lexSlotFixtureMethod{name: "#~@0#outer", code: outer, numVRegs: 5},
+		lexSlotFixtureMethod{name: "#~@0>@2*#inner", code: inner, numVRegs: 2},
+	)
+	res, err := Method(f, c.Methods[1])
+	if err != nil {
+		t.Fatalf("decompile drifted capture: %v", err)
+	}
+	out := StmtsToString(res.Stmts)
+	if !strings.Contains(out, "a3") {
+		t.Fatalf("drifted capture did not resolve to a3:\n%s", out)
+	}
+	if strings.Contains(out, "$lex") {
+		t.Fatalf("drifted capture stayed unresolved:\n%s", out)
+	}
+}
+
+// TestOwnEnvSlotResolvedAfterLinearDrift covers a read from the target
+// method's own lexical environment after the decompiler lost that frame. The
+// slot provenance comes from the target bytecode simulation.
+func TestOwnEnvSlotResolvedAfterLinearDrift(t *testing.T) {
+	target := lexConcat(
+		lexNewEnv(2),       // @0 frame A
+		lexLda(0),          // @2
+		lexStLexVar(0, 0),  // @4 A[0] = v0 (generic register origin)
+		lexNewEnv(1),       // @6 frame B
+		lexLda(0),          // @8
+		[]byte{0x4f, 0x07}, // @10 jeqz +7 -> @17
+		lexLda(1),          // @12 returning branch
+		[]byte{0x69},       // @14 poplexenv
+		[]byte{0x69},       // @15 poplexenv
+		lexRet(),           // @16
+		lexLdLexVar(1, 0),  // @17 own frame A slot 0
+		lexRet(),           // @19
+	)
+	f, c := lexSlotFixtureFile(t,
+		lexSlotFixtureMethod{name: "#~@0>#target", code: target, numVRegs: 2},
+	)
+	res, err := Method(f, c.Methods[0])
+	if err != nil {
+		t.Fatalf("decompile own env slot: %v", err)
+	}
+	out := StmtsToString(res.Stmts)
+	const alias = "$capture_v0_e0s0"
+	if !strings.Contains(out, alias) {
+		t.Fatalf("own env slot did not use its explicit alias %s:\n%s", alias, out)
+	}
+	if strings.Contains(out, "$lex") {
+		t.Fatalf("own env slot stayed unresolved:\n%s", out)
+	}
+}
+
+// TestOwnEnvUnnamedSlotUsesExplicitAlias checks that an assigned own-env slot
+// with no source name gets an explicit slot-identified alias.
+func TestOwnEnvUnnamedSlotUsesExplicitAlias(t *testing.T) {
+	target := lexConcat(
+		lexNewEnv(2),       // @0 frame A
+		[]byte{0x04},       // @2 createemptyobject -> unnamed
+		lexStLexVar(0, 1),  // @3 A[1] = unnamed object
+		lexNewEnv(1),       // @5 frame B
+		lexLda(0),          // @7
+		[]byte{0x4f, 0x07}, // @9 jeqz +7 -> @16
+		lexLda(1),          // @11 returning branch
+		[]byte{0x69},       // @13 poplexenv
+		[]byte{0x69},       // @14 poplexenv
+		lexRet(),           // @15
+		lexLdLexVar(1, 1),  // @16 own frame A slot 1
+		lexRet(),           // @18
+	)
+	f, c := lexSlotFixtureFile(t,
+		lexSlotFixtureMethod{name: "#~@0>#target", code: target, numVRegs: 2},
+	)
+	res, err := Method(f, c.Methods[0])
+	if err != nil {
+		t.Fatalf("decompile unnamed own env slot: %v", err)
+	}
+	out := StmtsToString(res.Stmts)
+	const alias = "$capture_value_e0s1"
+	if !strings.Contains(out, alias) {
+		t.Fatalf("unnamed own env slot did not use %s:\n%s", alias, out)
+	}
+	if strings.Contains(out, "$lex") {
+		t.Fatalf("unnamed own env slot stayed unresolved:\n%s", out)
+	}
+}

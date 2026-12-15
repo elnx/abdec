@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/elnx/abdec/internal/abc"
 	"github.com/elnx/abdec/internal/isa"
 )
 
@@ -45,6 +46,73 @@ func (r *lexResolver) captureBinding(idx, slot int, in *isa.Inst) (lexBinding, b
 	if r == nil || r.d == nil || r.d.m == nil || r.d.m.Code == nil {
 		return lexBinding{}, false
 	}
+	if binding, ok := r.resolveCaptureBinding(idx, slot, in); ok {
+		return binding, true
+	}
+	// The decompiler tracks its own lexical stack linearly, which can drift
+	// after branch-local newlexenv/poplexenv pairs. When the bytecode level and
+	// the control-flow-aware own depth agree on a different captured level,
+	// retry that deterministic slot instead of leaving an explicit placeholder.
+	if level, ok := r.lexEnvFlowCapturedLevel(idx, in); ok {
+		if binding, ok := r.resolveCaptureBinding(-level, slot, in); ok {
+			return binding, true
+		}
+	}
+	if binding, ok := r.ownEnvBinding(slot, in); ok {
+		return binding, true
+	}
+	return lexBinding{}, false
+}
+
+// ownEnvBinding resolves a read from the target method's own lexical
+// environment when the decompiler's linear environment stack lost the frame
+// around branch-local scopes. The slot provenance comes from a CFG-aware
+// simulation of the target bytecode itself.
+func (r *lexResolver) ownEnvBinding(slot int, in *isa.Inst) (lexBinding, bool) {
+	if r == nil || r.d == nil || r.d.m == nil || r.d.m.Code == nil || in == nil || in.Insn == nil {
+		return lexBinding{}, false
+	}
+	if baseMnemonic(in.Insn.Mnemonic) != "ldlexvar" {
+		return lexBinding{}, false
+	}
+	imm := immsOf(in)
+	if len(imm) < 2 {
+		return lexBinding{}, false
+	}
+	level := int(imm[0].U)
+	depth, ok := lexUniqueOwnDepth(r.d.m, in.Offset)
+	if !ok || level >= depth {
+		return lexBinding{}, false
+	}
+	result, ok := lexOwnSlotResults(r.d.f, r.d.m)[in.Offset]
+	if !ok {
+		return lexBinding{}, false
+	}
+	key := lexAliasKey{env: depth - 1 - level, slot: slot}
+	raw := result.name
+	rawGeneric := result.flags&lexNameGeneric != 0
+	rawWeak := result.flags&lexNameWeak != 0
+	rawUsable := raw != "" && lexSourceName(raw)
+	if raw != "" && !rawGeneric && !rawWeak && !r.d.lexNameCollides(raw) {
+		return lexBinding{name: raw}, true
+	}
+	if raw != "" && !rawGeneric && rawWeak && !r.d.lexNameCollides(raw) {
+		return lexBinding{name: raw}, true
+	}
+	if raw != "" && !r.d.lexNameCollides(raw) {
+		return lexBinding{name: raw}, true
+	}
+	if rawUsable {
+		return lexBinding{name: r.alias(raw, key), alias: true}, true
+	}
+	if result.seen {
+		return lexBinding{name: r.unknownAlias(key), alias: true}, true
+	}
+	return lexBinding{}, false
+}
+
+// resolveCaptureBinding performs one capture lookup for a concrete stack index.
+func (r *lexResolver) resolveCaptureBinding(idx, slot int, in *isa.Inst) (lexBinding, bool) {
 	raw := ""
 	rawGeneric := false
 	rawWeak := false
@@ -66,7 +134,11 @@ func (r *lexResolver) captureBinding(idx, slot int, in *isa.Inst) (lexBinding, b
 	}
 	guard := ""
 	if in != nil {
-		if name := r.d.lexSlotGuardName(in); lexSourceName(name) {
+		name := r.d.lexSlotGuardName(in)
+		if !lexSourceName(name) {
+			name = r.d.lexExtendedGuardName(in)
+		}
+		if lexSourceName(name) {
 			guard = name
 		}
 	}
@@ -107,6 +179,66 @@ func (r *lexResolver) captureBinding(idx, slot int, in *isa.Inst) (lexBinding, b
 		return lexBinding{}, false
 	}
 	return lexBinding{name: r.alias(origin, key), alias: true}, true
+}
+
+// lexExtendedGuardName looks farther than lexGuardNameAfter for a hole guard
+// when the bytecode between a read and its guard is only register transport.
+// Async state machine blocks save and restore several registers after a
+// lexical read, pushing the guard past the short window; crossing only
+// mov/sta/nop keeps the association exact because those instructions neither
+// change the accumulator nor touch another lexical environment.
+func (d *dctx) lexExtendedGuardName(in *isa.Inst) string {
+	if d == nil || d.f == nil || d.m == nil || d.m.Code == nil || d.cfg == nil || in == nil || in.Insn == nil {
+		return ""
+	}
+	return lexGuardNameExtended(d.f, d.m, d.cfg, in.Offset)
+}
+
+func lexGuardNameExtended(f *abc.File, m *abc.Method, c *cfg, off int) string {
+	if f == nil || m == nil || c == nil {
+		return ""
+	}
+	lo, hi := 0, len(c.blocks)
+	for lo < hi {
+		mid := (lo + hi) / 2
+		if c.blocks[mid].start <= off {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	bi := lo - 1
+	if bi < 0 || off >= c.blocks[bi].end {
+		return ""
+	}
+	blk := c.blocks[bi]
+	at := -1
+	for i := range blk.insts {
+		if blk.insts[i].Offset == off {
+			at = i
+			break
+		}
+	}
+	if at < 0 {
+		return ""
+	}
+	const maxTransport = 32
+	for i, n := at+1, 0; i < len(blk.insts) && n < maxTransport; i, n = i+1, n+1 {
+		next := &blk.insts[i]
+		if next.Insn == nil {
+			return ""
+		}
+		mn := baseMnemonic(next.Insn.Mnemonic)
+		if mn == "throw.undefinedifholewithname" {
+			return stringOperand(f, m, next)
+		}
+		switch mn {
+		case "mov", "sta", "nop":
+			continue
+		}
+		return ""
+	}
+	return ""
 }
 
 // alias allocates a deterministic safe identifier for a recovered capture

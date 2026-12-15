@@ -132,6 +132,7 @@ type lexMethodCode struct {
 	targets   []uint32
 	regs      *lexRegNames
 	reachable []bool
+	flow      *lexEnvStates
 }
 
 // lexScan carries the immutable inputs and shared result maps of one class
@@ -172,9 +173,24 @@ func buildClosureGraph(f *abc.File, c *abc.Class) *closureGraph {
 			regs:      buildLexRegNames(m),
 			reachable: lexReachable(insts),
 		}
+		if needsLexEnvFlow(insts, m.Code.TryBlocks) {
+			dm.flow = buildLexEnvStates(insts, m.Code.TryBlocks)
+		}
 		for i := range dm.insts {
-			if target := definedMethod(f, m, &dm.insts[i]); target != nil && members[target.ID] {
+			in := &dm.insts[i]
+			if target := definedMethod(f, m, in); target != nil && members[target.ID] {
 				dm.targets = append(dm.targets, target.ID)
+			}
+			if in.Insn == nil {
+				continue
+			}
+			switch baseMnemonic(in.Insn.Mnemonic) {
+			case "defineclasswithbuffer", "createobjectwithbuffer", "createarraywithbuffer":
+				for _, target := range literalMethods(f, m, in) {
+					if members[target.ID] {
+						dm.targets = append(dm.targets, target.ID)
+					}
+				}
 			}
 		}
 		methods = append(methods, dm)
@@ -341,40 +357,105 @@ func lexReachable(insts []isa.Inst) []bool {
 func (s *lexScan) scanMethod(dm *lexMethodCode) bool {
 	m := dm.m
 	insts := dm.insts
-	stack := captureStack(s.graph.captures[m.ID])
+	base := captureStack(s.graph.captures[m.ID])
+	baseLen := len(base)
+	// frames holds one simulated environment per newlexenv instruction offset.
+	// The CFG flow records which of those frames are active at each
+	// instruction, so branch-local pushes and pops cannot shift outer frames.
+	frames := map[int]*lexFrame{}
+	handlerRoots := map[int]bool{}
+	for _, tb := range m.Code.TryBlocks {
+		for _, cb := range tb.Catches {
+			handlerRoots[int(cb.HandlerPC)] = true
+		}
+	}
+	stacksAt := func(i int) ([][]*lexFrame, bool) {
+		var states []lexEnvState
+		if dm.flow != nil {
+			if i < 0 || i >= len(dm.flow.byIndex) || len(dm.flow.byIndex[i]) == 0 {
+				return nil, false
+			}
+			states = dm.flow.byIndex[i]
+		} else {
+			if dm.reachable != nil && !dm.reachable[i] {
+				return nil, false
+			}
+			states = []lexEnvState{nil}
+		}
+		out := make([][]*lexFrame, 0, len(states))
+		for _, state := range states {
+			stack := make([]*lexFrame, 0, baseLen+len(state))
+			stack = append(stack, base...)
+			ok := true
+			for _, off := range state {
+				fr := frames[off]
+				if fr == nil {
+					ok = false
+					break
+				}
+				stack = append(stack, fr)
+			}
+			if ok {
+				out = append(out, stack)
+			}
+		}
+		return out, len(out) > 0
+	}
 	regs := map[uint32]lexRegSym{}
 	var acc lexRegSym
 	var aliases []uint32
 	changed := false
 	var pending []lexPendingCapture
-	record := func(target *abc.Method) {
+	recordAt := func(target *abc.Method, stacks [][]*lexFrame) {
 		if target == nil || !s.members[target.ID] {
 			return
 		}
-		pending = append(pending, lexPendingCapture{
-			id:    target.ID,
-			stack: append([]*lexFrame(nil), stack...),
-		})
+		for _, stack := range stacks {
+			pending = append(pending, lexPendingCapture{
+				id:    target.ID,
+				stack: append([]*lexFrame(nil), stack...),
+			})
+		}
 	}
 	for i := range insts {
-		if dm.reachable != nil && !dm.reachable[i] {
-			continue
-		}
 		in := &insts[i]
 		if in.Insn == nil {
 			continue
 		}
+		var stacks [][]*lexFrame
+		if dm.flow != nil {
+			var ok bool
+			stacks, ok = stacksAt(i)
+			if !ok {
+				continue
+			}
+		} else {
+			if dm.reachable != nil && !dm.reachable[i] {
+				continue
+			}
+			stacks = [][]*lexFrame{base}
+		}
+		// Catch handlers start with the thrown value in the accumulator and
+		// fresh temporary registers; resetting here avoids naming handler
+		// bindings after values left over from the protected block.
+		if dm.flow != nil && handlerRoots[in.Offset] && (dm.reachable == nil || !dm.reachable[i]) {
+			regs = map[uint32]lexRegSym{}
+			acc = lexRegSym{flags: lexNameUnnamed}
+			aliases = nil
+		}
 		switch baseMnemonic(in.Insn.Mnemonic) {
 		case "newlexenv":
-			stack = append(stack, &lexFrame{})
+			if frames[in.Offset] == nil {
+				frames[in.Offset] = &lexFrame{}
+			}
 			acc, aliases = lexRegSym{}, nil
 		case "newlexenvwithname":
-			stack = append(stack, lexFrameOf(lexEnvNamesFor(s.f, m, in)))
+			if frames[in.Offset] == nil {
+				frames[in.Offset] = lexFrameOf(lexEnvNamesFor(s.f, m, in))
+			}
 			acc, aliases = lexRegSym{}, nil
 		case "poplexenv":
-			if len(stack) > 1 {
-				stack = stack[:len(stack)-1]
-			}
+			// Active environments are derived from the CFG flow.
 		case "lda":
 			acc, aliases = lexRegSym{}, nil
 			if rs := regsOf(in); len(rs) > 0 {
@@ -403,7 +484,18 @@ func (s *lexScan) scanMethod(dm *lexMethodCode) bool {
 		case "ldlexvar":
 			acc, aliases = lexRegSym{}, nil
 			if imm := immsOf(in); len(imm) >= 2 {
-				if name := lexFrameName(stack, int(imm[0].U), int(imm[1].U)); name != "" {
+				level, slot := int(imm[0].U), int(imm[1].U)
+				name := ""
+				agree := true
+				for _, stack := range stacks {
+					n := lexFrameName(stack, level, slot)
+					if n == "" || (name != "" && name != n) {
+						agree = false
+						break
+					}
+					name = n
+				}
+				if agree && name != "" {
 					acc = lexRegSym{name: name}
 				}
 			}
@@ -416,8 +508,11 @@ func (s *lexScan) scanMethod(dm *lexMethodCode) bool {
 			if rs := regsOf(in); len(rs) > 0 {
 				value = lexRegValue(m, dm.regs, regs, rs[0], in.Offset)
 			}
-			if idx := len(stack) - 1 - int(imm[0].U); idx >= 0 && idx < len(stack) {
-				stack[idx].store(int(imm[1].U), value)
+			level, slot := int(imm[0].U), int(imm[1].U)
+			for _, stack := range stacks {
+				if idx := len(stack) - 1 - level; idx >= 0 && idx < len(stack) {
+					stack[idx].store(slot, value)
+				}
 			}
 		case "throw.undefinedifholewithname":
 			name := stringOperand(s.f, m, in)
@@ -431,7 +526,7 @@ func (s *lexScan) scanMethod(dm *lexMethodCode) bool {
 		case "definefunc", "definemethod":
 			acc, aliases = lexRegSym{}, nil
 			if target := definedMethod(s.f, m, in); target != nil {
-				record(target)
+				recordAt(target, stacks)
 				if name := lexMethodName(target.Name); name != "" {
 					acc = lexRegSym{name: name}
 				} else {
@@ -448,7 +543,7 @@ func (s *lexScan) scanMethod(dm *lexMethodCode) bool {
 			// constructor operand may close over it as well.
 			acc, aliases = lexRegSym{}, nil
 			if target := definedMethod(s.f, m, in); target != nil {
-				record(target)
+				recordAt(target, stacks)
 				if name := lexMethodName(target.Name); name != "" {
 					acc = lexRegSym{name: name}
 				} else {
@@ -456,13 +551,13 @@ func (s *lexScan) scanMethod(dm *lexMethodCode) bool {
 				}
 			}
 			for _, target := range literalMethods(s.f, m, in) {
-				record(target)
+				recordAt(target, stacks)
 			}
 		case "createobjectwithbuffer", "createarraywithbuffer":
 			// Literal objects and arrays can embed methods; those methods
 			// close over the environment active at creation time.
 			for _, target := range literalMethods(s.f, m, in) {
-				record(target)
+				recordAt(target, stacks)
 			}
 			acc, aliases = lexRegSym{flags: lexNameUnnamed}, nil
 		case "ldexternalmodulevar", "ldlocalmodulevar", "getmodulenamespace", "ldmodulenamespace":
