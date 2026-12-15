@@ -90,12 +90,7 @@ func inlineLambdasInGroup(f *abc.File, classes []*abc.Class, cache *methodCache)
 		if !arkuiRec[c] {
 			continue
 		}
-		if build := reconstructArkUIBuild(f, c, namesByRec[c], cache); build != nil {
-			arkuiBuilder[build.InitialRender] = true
-			for _m := range build.BuilderLambdas {
-				arkuiBuilder[_m] = true
-			}
-		}
+		markArkUIComponentBuilders(f, c, cache, arkuiBuilder)
 	}
 	var cands []lambdaCandidate
 	for _, c := range records {

@@ -211,6 +211,47 @@ func captureReceiverRenames(stmts []Stmt, recv map[string]bool) map[string]strin
 	return renames
 }
 
+// markArkUIComponentBuilders adds the initialRender and component-builder
+// lambdas of every ArkUI struct class group in c to out. Module records keep
+// top-level helper lambdas in the same method table as class-group methods, so
+// names must be resolved in the class group's own namespace; otherwise a
+// top-level helper can shadow a builder lambda with the same rendered name.
+func markArkUIComponentBuilders(f *abc.File, c *abc.Class, cache *methodCache, out map[*abc.Method]bool) {
+	if f == nil || c == nil || cache == nil || out == nil {
+		return
+	}
+	mark := func(result *arkuiBuildResult) {
+		if result == nil {
+			return
+		}
+		out[result.InitialRender] = true
+		for m := range result.BuilderLambdas {
+			out[m] = true
+		}
+	}
+	layout := buildModuleLayout(c, nil)
+	if layout.failSafe || layout.record == nil {
+		if !arkuiClassInfoFor(f, c).Struct {
+			return
+		}
+		mark(reconstructArkUIBuild(f, c, classMethodNames(c), cache))
+		return
+	}
+	for i := range layout.groups {
+		g := &layout.groups[i]
+		if g == nil || g.name == "" {
+			continue
+		}
+		view := *c
+		view.Name = g.name
+		view.Methods = g.methods
+		if !arkuiClassInfoFor(f, &view).Struct {
+			continue
+		}
+		mark(reconstructArkUIBuild(f, &view, classMethodNames(&view), cache))
+	}
+}
+
 func reconstructArkUIBuild(f *abc.File, c *abc.Class, names methodNames, cache *methodCache) *arkuiBuildResult {
 	if f == nil || c == nil || cache == nil {
 		return nil

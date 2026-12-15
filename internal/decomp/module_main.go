@@ -197,7 +197,8 @@ func moduleMainStmtsPure(f *abc.File, c *abc.Class, m *abc.Method, cache *method
 			}
 			return false
 		case *Let:
-			if moduleTrivialWiringLet(x) || ctx.letRepresented(x) {
+			if moduleTrivialWiringLet(x) || ctx.letRepresented(x) ||
+				arkuiFinalizeTempLet(x) || ctx.classAliasLet(x) {
 				continue
 			}
 			if x.Decl && (x.Value == nil || moduleIsUndefinedExpr(x.Value)) && validIdent(x.Name) && !isReservedWord(x.Name) {
@@ -221,12 +222,15 @@ func moduleMainStmtsPure(f *abc.File, c *abc.Class, m *abc.Method, cache *method
 			if ctx.enumInitCall(x.Value) {
 				continue
 			}
+			if arkuiRouteRegistrationCall(x.Value) || arkuiReflectFinalizeSet(x.Value) {
+				continue
+			}
 			if ctx.exprRepresented(x.Value, exprBudget) {
 				continue
 			}
 			return false
 		case *If:
-			if !ctx.enumInitIf(x) {
+			if !ctx.enumInitIf(x) && !arkuiFinalizeInitIf(x) {
 				return false
 			}
 		case *RawStmt:
@@ -276,46 +280,65 @@ func (ctx *moduleMainContext) defaultExportAlias(x *Assign) bool {
 }
 
 // prototypeMethodAssign recognizes the compiler's slow-path class method
-// wiring (`Class.prototype.method = method`) when the class is rendered via
-// module layout and the target method is one of its rendered declarations.
+// wiring (`Class.prototype.method = method`) and static method wiring
+// (`Class.method = method`) when the class is rendered via module layout and
+// the target method is one of its rendered declarations.
 func (ctx *moduleMainContext) prototypeMethodAssign(x *Assign) bool {
 	if ctx == nil || x == nil || ctx.c == nil || ctx.layout.failSafe {
 		return false
 	}
 	target, ok := x.Target.(*Prop)
-	if !ok || target == nil {
+	if !ok || target == nil || target.Name == "" {
 		return false
 	}
-	proto, ok := target.Obj.(*Prop)
-	if !ok || proto == nil || proto.Name != "prototype" {
+	var clsName string
+	switch obj := target.Obj.(type) {
+	case *Prop:
+		if obj == nil || obj.Name != "prototype" {
+			return false
+		}
+		cls, ok := obj.Obj.(*Var)
+		if !ok {
+			return false
+		}
+		clsName = cls.Name
+	case *Var:
+		// Static method registration: Class.method = method.
+		clsName = obj.Name
+	default:
 		return false
 	}
-	cls, ok := proto.Obj.(*Var)
-	if !ok || cls.Name == "" || !ctx.decls[cls.Name] {
+	if clsName == "" || !ctx.decls[clsName] {
 		return false
 	}
 	val, ok := x.Value.(*Var)
-	if !ok || val.Name != target.Name || target.Name == "" {
+	if !ok || val.Name != target.Name {
 		return false
 	}
-	var groupKey string
-	for i := range ctx.layout.groups {
-		if ctx.layout.groups[i].name == cls.Name {
-			groupKey = ctx.layout.groups[i].key
-			break
-		}
-	}
-	if groupKey == "" {
+	return ctx.classMethodDeclared(clsName, target.Name)
+}
+
+// classMethodDeclared reports whether className is a rendered class group and
+// methodName is one of that group's rendered method definitions.
+func (ctx *moduleMainContext) classMethodDeclared(className, methodName string) bool {
+	if ctx == nil || ctx.c == nil || ctx.layout.failSafe || className == "" || methodName == "" {
 		return false
 	}
 	names := moduleClassMethodNames(ctx.c, ctx.layout)
-	for _, m := range ctx.c.Methods {
-		if m == nil || methodGroupKey(m.Name) != groupKey {
+	for i := range ctx.layout.groups {
+		g := &ctx.layout.groups[i]
+		if g == nil || g.name != className {
 			continue
 		}
-		if name, ok := names.byPtr[m]; ok && name == target.Name {
-			return true
+		for _, m := range g.methods {
+			if m == nil {
+				continue
+			}
+			if name, ok := names.byPtr[m]; ok && name == methodName {
+				return true
+			}
 		}
+		return false
 	}
 	return false
 }
@@ -598,6 +621,109 @@ func moduleTempPureExpr(e Expr) bool {
 		return true
 	}
 	return false
+}
+
+// arkuiFinalizeTempLet recognizes the compiler's cached finalizeConstruction
+// guard temp (`let $acc0 = !("finalizeConstruction" in ViewPU.prototype)`) in
+// an ArkUI page's module initializer.
+func arkuiFinalizeTempLet(l *Let) bool {
+	if l == nil || !l.Decl || l.Name == "" || !strings.HasPrefix(l.Name, "$") || l.Value == nil {
+		return false
+	}
+	return arkuiFinalizeCheckExpr(l.Value) && !exprHasSideEffect(l.Value)
+}
+
+// classAliasLet recognizes the compiler's local alias for an ArkUI base class
+// (`let Index = ViewPU`) used only to assign page prototype/static methods.
+func (ctx *moduleMainContext) classAliasLet(l *Let) bool {
+	if l == nil || !l.Decl || l.Name == "" || !validIdent(l.Name) || isReservedWord(l.Name) {
+		return false
+	}
+	v, ok := l.Value.(*Var)
+	if !ok {
+		return false
+	}
+	switch v.Name {
+	case "ViewPU", "ViewV2", "View":
+		return true
+	}
+	return false
+}
+
+// arkuiFinalizeInitIf recognizes the compiler's guarded
+// `Reflect.set(ViewPU.prototype, "finalizeConstruction", $lambda)` wiring.
+func arkuiFinalizeInitIf(x *If) bool {
+	if x == nil || x.Cond == nil || !arkuiFinalizeCheckExpr(x.Cond) {
+		return false
+	}
+	check := func(stmts []Stmt) bool {
+		for _, s := range stmts {
+			switch y := s.(type) {
+			case *Comment:
+				continue
+			case *ExprStmt:
+				if arkuiReflectFinalizeSet(y.Value) {
+					continue
+				}
+				return false
+			default:
+				return false
+			}
+		}
+		return true
+	}
+	return check(x.Then) && check(x.Else)
+}
+
+func arkuiReflectFinalizeSet(e Expr) bool {
+	call, ok := e.(*Call)
+	if !ok || len(call.Args) != 3 {
+		return false
+	}
+	prop, ok := call.Callee.(*Prop)
+	if !ok || prop.Name != "set" {
+		return false
+	}
+	obj, ok := prop.Obj.(*Var)
+	if !ok || obj.Name != "Reflect" {
+		return false
+	}
+	proto, ok := call.Args[0].(*Prop)
+	if !ok || proto.Name != "prototype" {
+		return false
+	}
+	base, ok := proto.Obj.(*Var)
+	if !ok {
+		return false
+	}
+	switch base.Name {
+	case "ViewPU", "ViewV2", "View":
+	default:
+		return false
+	}
+	c, ok := call.Args[1].(*Const)
+	if !ok {
+		return false
+	}
+	if strings.Trim(strings.TrimSpace(c.Text), "\"'") != "finalizeConstruction" {
+		return false
+	}
+	if call.Args[2] == nil {
+		return false
+	}
+	if _, ok := call.Args[2].(*Arrow); ok {
+		return true
+	}
+	return moduleTempPureExpr(call.Args[2])
+}
+
+func arkuiRouteRegistrationCall(e Expr) bool {
+	call, ok := e.(*Call)
+	if !ok {
+		return false
+	}
+	callee, ok := call.Callee.(*Var)
+	return ok && callee.Name == "registerNamedRoute"
 }
 
 func moduleTrivialWiringLet(l *Let) bool {

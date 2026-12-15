@@ -747,3 +747,179 @@ func TestArkUIBuildUnsupportedRepeatStaysFailSafe(t *testing.T) {
 		}
 	}
 }
+
+func TestArkUIBuildSurvivesCollidingModuleLambdaNames(t *testing.T) {
+	viewPU := &abc.Class{ID: 0x100, Name: "ViewPU"}
+	ctor := &abc.Method{ID: 0x21, Name: "#~@0=#Index", Code: &abc.Code{NumArgs: 3}}
+	groupLambda := &abc.Method{ID: 0x22, Name: "#~@0=@0*#", Code: &abc.Code{NumArgs: 3}}
+	col := &abc.Method{ID: 0x23, Name: "#~@0>@1*#", Code: &abc.Code{NumArgs: 3}}
+	button := &abc.Method{ID: 0x24, Name: "#~@0>@1*#^1", Code: &abc.Code{NumArgs: 3}}
+	click := &abc.Method{ID: 0x25, Name: "#~@0>@1*#^2", Code: &abc.Code{NumArgs: 3}}
+	initial := &abc.Method{ID: 0x26, Name: "#~@0>#initialRender", Code: &abc.Code{NumArgs: 3}}
+	about := &abc.Method{ID: 0x27, Name: "#~@0>#aboutToAppear", Code: &abc.Code{NumArgs: 3}}
+	topStub := &abc.Method{ID: 0x28, Name: "#*#", Code: &abc.Code{}}
+	topRoute := &abc.Method{ID: 0x29, Name: "#*#^1", Code: &abc.Code{}}
+	c := &abc.Class{
+		ID:         0x200,
+		Descriptor: "L&entry/src/main/ets/pages/Index&;",
+		Name:       "Index",
+		SuperID:    viewPU.ID,
+		Methods:    []*abc.Method{ctor, groupLambda, col, button, click, initial, about, topStub, topRoute},
+	}
+	f := &abc.File{
+		Frozen:    true,
+		Classes:   []*abc.Class{viewPU, c},
+		ClassByID: map[uint32]*abc.Class{viewPU.ID: viewPU, c.ID: c},
+	}
+	cache := newMethodCache()
+	for _, m := range c.Methods {
+		m.ClassID = c.ID
+	}
+	entries := map[*abc.Method][]Stmt{
+		ctor:        {&Return{Value: varExpr("this")}},
+		groupLambda: {&Return{}},
+		col: {
+			arkUIStep("Column", "create"),
+			arkUIStep("Column", "width", stringExpr("100%")),
+			&Return{},
+		},
+		button: {
+			arkUIStep("Button", "createWithLabel", stringExpr("go")),
+			arkUIStep("Button", "onClick", varExpr("$lambda_4")),
+			&Return{},
+		},
+		click: {
+			&Let{Name: "$capture_a2", Decl: true},
+			&ExprStmt{Value: &Call{Callee: &Prop{
+				Obj:  &Prop{Obj: varExpr("$capture_a2"), Name: "probe"},
+				Name: "retry",
+			}}},
+			&Return{},
+		},
+		initial: {
+			arkuiCmpObserve("$lambda_2", "Column"),
+			arkuiCmpObserve("$lambda_3", "Button"),
+			arkuiCmpPop("Button"),
+			arkuiCmpPop("Column"),
+			&Return{},
+		},
+		about:   {&Return{}},
+		topStub: {&Return{}},
+		topRoute: {&Return{Value: &New{
+			Callee: varExpr("Index"),
+			Args:   []Expr{undefinedExpr(), &ObjectLit{}},
+		}}},
+	}
+	for _, m := range c.Methods {
+		cache.m[m] = &methodEntry{res: &Result{Stmts: entries[m]}}
+	}
+	// The top-level route lambda renders as $lambda_2, colliding with the
+	// Column builder lambda in the class group's own namespace.
+	builders := map[*abc.Method]bool{}
+	markArkUIComponentBuilders(f, c, cache, builders)
+	for _, want := range []*abc.Method{initial, col, button} {
+		if !builders[want] {
+			t.Fatalf("builder lambda %s was not identified", want.Name)
+		}
+	}
+	if builders[topRoute] || builders[topStub] || builders[click] {
+		t.Fatalf("non-builder lambda was marked as a component builder: %#v", builders)
+	}
+	prepareGroupRendering(f, []*abc.Class{c}, cache)
+	if cache.inlined[col] || cache.inlined[button] {
+		t.Fatalf("component builder lambda was inlined into another method")
+	}
+	var b strings.Builder
+	renderModuleRecord(&b, f, c, map[string]int{}, cache, &groupBuild{}, nil, nil)
+	out := b.String()
+	for _, want := range []string{
+		"build() {",
+		`Column()`,
+		`Button("go")`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing reconstructed build fragment %q:\n%s", want, out)
+		}
+	}
+	for _, bad := range []string{"initialRender(", "$lambda_2(...args"} {
+		if strings.Contains(out, bad) {
+			t.Fatalf("component scaffold %q leaked without build reconstruction:\n%s", bad, out)
+		}
+	}
+}
+
+func TestArkUILegacyModuleMainWiringSuppressed(t *testing.T) {
+	c := &abc.Class{
+		ID:         0x300,
+		Name:       "Index",
+		Descriptor: "L&entry/src/main/ets/pages/Index&;",
+	}
+	ctor := &abc.Method{ID: 0x31, ClassID: c.ID, Name: "#~@0=#Index", Code: &abc.Code{NumArgs: 3}}
+	about := &abc.Method{ID: 0x32, ClassID: c.ID, Name: "#~@0>#aboutToAppear", Code: &abc.Code{NumArgs: 3}}
+	entry := &abc.Method{ID: 0x33, ClassID: c.ID, Name: "#~@0<#getEntryName", Code: &abc.Code{NumArgs: 3}}
+	main := &abc.Method{ID: 0x34, ClassID: c.ID, Name: "func_main_0", Code: &abc.Code{NumArgs: 3}}
+	c.Methods = []*abc.Method{ctor, about, entry, main}
+	f := &abc.File{
+		Frozen:    true,
+		Classes:   []*abc.Class{c},
+		ClassByID: map[uint32]*abc.Class{c.ID: c},
+	}
+	cache := newMethodCache()
+	for _, m := range c.Methods {
+		cache.m[m] = &methodEntry{res: &Result{Stmts: []Stmt{&Return{}}}}
+	}
+	body := []Stmt{
+		&Let{Name: "$acc0", Decl: true, Value: &Un{Op: "!", X: &Bin{
+			Op: "in",
+			L:  stringExpr("finalizeConstruction"),
+			R:  propExpr("ViewPU", "prototype"),
+		}}},
+		&Let{Name: "Index", Decl: true, Value: varExpr("ViewPU")},
+		&If{
+			Cond: varExpr("$acc0"),
+			Then: []Stmt{&ExprStmt{Value: &Call{
+				Callee: &Prop{Obj: varExpr("Reflect"), Name: "set"},
+				Args:   []Expr{propExpr("ViewPU", "prototype"), stringExpr("finalizeConstruction"), varExpr("$lambda")},
+			}}},
+		},
+		&Assign{
+			Target: &Prop{Obj: &Prop{Obj: varExpr("Index"), Name: "prototype"}, Name: "aboutToAppear"},
+			Value:  varExpr("aboutToAppear"),
+		},
+		&Assign{
+			Target: &Prop{Obj: varExpr("Index"), Name: "getEntryName"},
+			Value:  varExpr("getEntryName"),
+		},
+		&ExprStmt{Value: &Call{
+			Callee: varExpr("registerNamedRoute"),
+			Args:   []Expr{varExpr("$lambda_2"), stringExpr(""), &ObjectLit{}},
+		}},
+		&Return{},
+	}
+	cache.m[main] = &methodEntry{res: &Result{Stmts: body}}
+	if !suppressModuleMainExtra(f, c, cache) {
+		t.Fatal("legacy ArkUI moduleMain wiring was not suppressed")
+	}
+	// A real user effect in module setup still keeps $moduleMain.
+	withEffect := append(append([]Stmt(nil), body[:len(body)-1]...),
+		&ExprStmt{Value: &Call{Callee: varExpr("userSetup")}},
+		&Return{},
+	)
+	cache.m[main] = &methodEntry{res: &Result{Stmts: withEffect}}
+	if suppressModuleMainExtra(f, c, cache) {
+		t.Fatal("moduleMain with user effect was suppressed")
+	}
+	// Branch-assigned finalize guards are not the direct Reflect.set wiring.
+	guardBranch := []Stmt{
+		&If{
+			Cond: &Bin{Op: "in", L: stringExpr("finalizeConstruction"), R: propExpr("ViewPU", "prototype")},
+			Then: []Stmt{&Assign{Target: varExpr("$acc0"), Value: boolExpr(false)}},
+			Else: []Stmt{&Assign{Target: varExpr("$acc0"), Value: boolExpr(true)}},
+		},
+		&Return{},
+	}
+	cache.m[main] = &methodEntry{res: &Result{Stmts: guardBranch}}
+	if suppressModuleMainExtra(f, c, cache) {
+		t.Fatal("guarded $acc0 branch moduleMain was suppressed")
+	}
+}
