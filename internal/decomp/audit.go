@@ -1154,8 +1154,8 @@ func (s *auditSession) auditRenderedText(method, text string) {
 			markers = append(markers, marker{line: i + 1, text: trim, unstructured: true})
 			continue
 		}
-		if strings.HasPrefix(trim, "goto ") {
-			name := strings.TrimSuffix(strings.TrimSpace(strings.TrimPrefix(trim, "goto ")), ";")
+		if after, ok := strings.CutPrefix(trim, "goto "); ok {
+			name := strings.TrimSuffix(strings.TrimSpace(after), ";")
 			if name != "" {
 				gotos = append(gotos, name)
 			}
