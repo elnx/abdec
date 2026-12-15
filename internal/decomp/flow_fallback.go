@@ -443,10 +443,12 @@ func (d *dctx) forwardExitStmts(target int) []Stmt {
 
 // emitForwardConditional structures "branch to t, else fall through the body"
 // as if (!cond) { body } when [f,t) is a closed region owned by this branch.
-// The body must not be entered from outside, must not contain try handler
-// entries or protected-range starts, must be fully reachable and unemitted,
-// and may only leave to t, to enclosing loop continue/break targets, or to
-// forward outer targets. Any uncertainty keeps the diagnostic fallback.
+// The body must not be entered from outside, must be fully reachable and
+// unemitted, and may only leave to t, to enclosing loop continue/break
+// targets, or to forward outer targets. Try exception regions are accepted
+// only when [f,t) is exactly one self-contained try/catch statement, so the
+// guard never swallows conditionals or nested constructs the region emitters
+// own. Any uncertainty keeps the diagnostic fallback.
 func (d *dctx) emitForwardConditional(cond Expr, i, t, hi int, lp *loop) (int, bool) {
 	f := i + 1
 	if t <= f || t > hi || t >= len(d.cfg.blocks) {
@@ -496,28 +498,135 @@ func (d *dctx) emitForwardConditional(cond Expr, i, t, hi int, lp *loop) (int, b
 	return t, true
 }
 
+// forwardTryTouches reports whether a try region or one of its handler bodies
+// intersects [lo,hi). The extended handler end is used so a handler walk that
+// leaves its recorded range cannot hide an overlap.
+func (d *dctx) forwardTryTouches(reg *tryRegion, lo, hi int) bool {
+	if reg.blockStart < hi && reg.blockEnd > lo {
+		return true
+	}
+	for _, h := range reg.catches {
+		if h.start < hi && d.handlerEnd(h) > lo {
+			return true
+		}
+	}
+	return false
+}
+
+// forwardTryBodyOnly reports whether [lo,hi) is exactly one self-contained
+// try/catch statement: the body starts at the protected range, the protected
+// range and every handler tile the body without gaps or overlaps, only this
+// try claims the protected start and handler entries, and no conditional block
+// or nested loop sits inside. Such a body is fully owned by the try emitter,
+// so a forward guard can structure it without swallowing a larger region.
+// Every other shape declines and keeps the diagnostic fallback.
+func (d *dctx) forwardTryBodyOnly(lo, hi int) bool {
+	if lo < 0 || hi <= lo || hi > len(d.cfg.blocks) {
+		return false
+	}
+	ti := -1
+	for idx := range d.cfg.tries {
+		if !d.forwardTryTouches(&d.cfg.tries[idx], lo, hi) {
+			continue
+		}
+		// A second try touching the body (partially overlapping protected or
+		// handler ranges) makes ownership ambiguous.
+		if ti >= 0 {
+			return false
+		}
+		ti = idx
+	}
+	if ti < 0 {
+		return false
+	}
+	reg := &d.cfg.tries[ti]
+	// The body must begin at the protected range and hold at least one
+	// handler, otherwise the emitted try would not be self-contained.
+	if reg.blockStart != lo || reg.blockEnd <= reg.blockStart || reg.blockEnd > hi || len(reg.catches) == 0 {
+		return false
+	}
+	if got, ok := d.cfg.tryAt[lo]; !ok || got != ti {
+		return false
+	}
+	spans := make([]emitRangeSpan, 1, len(reg.catches)+1)
+	spans[0] = emitRangeSpan{lo: reg.blockStart, hi: reg.blockEnd}
+	for _, h := range reg.catches {
+		end := d.handlerEnd(h)
+		if h.start < lo || end <= h.start || end > hi {
+			return false
+		}
+		spans = append(spans, emitRangeSpan{lo: h.start, hi: end})
+	}
+	// The spans must tile [lo,hi) exactly: a gap leaves shared continuation
+	// code and an overlap makes two handlers compete for one block.
+	sort.Slice(spans, func(i, j int) bool { return spans[i].lo < spans[j].lo })
+	if spans[0].lo != lo {
+		return false
+	}
+	for i := 1; i < len(spans); i++ {
+		if spans[i].lo != spans[i-1].hi {
+			return false
+		}
+	}
+	if spans[len(spans)-1].hi != hi {
+		return false
+	}
+	for b := lo; b < hi; b++ {
+		if idx, ok := d.cfg.tryAt[b]; ok && (b != lo || idx != ti) {
+			return false
+		}
+		if hidx, ok := d.cfg.handlerAt[b]; ok {
+			if hidx < 0 || hidx >= len(d.cfg.handlers) {
+				return false
+			}
+			// Foreign and shared handler entries are not owned by this try.
+			if h := d.cfg.handlers[hidx]; h.tryIndex != ti || h.start != b {
+				return false
+			}
+		}
+		// A conditional block means the region emitter starts another
+		// construct inside the body; the guard must not claim that range.
+		if d.cfg.blockEndsConditional(b) {
+			return false
+		}
+	}
+	for _, l := range d.cfg.loops {
+		if l == nil || l.end <= lo || l.header >= hi {
+			continue
+		}
+		if l.header < lo && l.end >= hi {
+			continue // the enclosing loop
+		}
+		return false
+	}
+	return true
+}
+
 // ownedForwardRange reports whether [lo,hi) is entered only from the branch at
 // from and the branch at from is its only fallthrough entry, contains no
-// handler entries, protected starts, or already-emitted blocks, and only exits
-// to hi, to the enclosing loop's continue/break targets, or forward to normal
-// unemitted targets outside the region. The returned set holds those outer
-// targets; it is empty when every exit goes to hi or the loop. This keeps the
-// rewrite conservative for nested loops and try/catch while allowing bodies
-// that leave a nested range to an enclosing join.
+// already-emitted blocks, and only exits to hi, to the enclosing loop's
+// continue/break targets, or forward to normal unemitted targets outside the
+// region. Protected starts and handler entries are allowed only when [lo,hi)
+// is exactly one self-contained try statement (see forwardTryBodyOnly). The
+// returned set holds those outer targets; it is empty when every exit goes to
+// hi or the loop. This keeps the rewrite conservative for nested loops and
+// try/catch while allowing bodies that leave a nested range to an enclosing
+// join.
 func (d *dctx) ownedForwardRange(lo, hi, from int, lp *loop) (map[int]bool, bool) {
 	n := len(d.cfg.blocks)
 	if lo < 0 || hi <= lo || hi > n || from < 0 || from >= lo {
 		return nil, false
 	}
+	allowTry := d.forwardTryBodyOnly(lo, hi)
 	var outers map[int]bool
 	for b := lo; b < hi; b++ {
 		if !d.cfg.reachable[b] || d.emitted[b] {
 			return nil, false
 		}
-		if _, ok := d.cfg.handlerAt[b]; ok {
+		if _, ok := d.cfg.handlerAt[b]; ok && !allowTry {
 			return nil, false
 		}
-		if _, ok := d.cfg.tryAt[b]; ok {
+		if _, ok := d.cfg.tryAt[b]; ok && !allowTry {
 			return nil, false
 		}
 		for _, p := range d.cfg.blocks[b].pred {

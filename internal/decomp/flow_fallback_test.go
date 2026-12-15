@@ -375,6 +375,91 @@ func TestForwardConditionalStructuresFallthroughRegion(t *testing.T) {
 	}
 }
 
+// TestForwardConditionalStructuresContainedTry covers a guard body that is
+// exactly one self-contained try/catch: the protected range and its handler
+// tile [f,t), so the body becomes a structured try and the conditional needs
+// no fallback marker.
+func TestForwardConditionalStructuresContainedTry(t *testing.T) {
+	jnez := flowInsn("jnez")
+	ret := flowInsn("return")
+	catches := []tryCatch{{start: 2, end: 3, typeName: "any"}}
+	blocks := []*block{
+		{index: 0, start: 0, insts: []isa.Inst{{Offset: 0, Insn: jnez, Target: 3}}, succ: []int{3, 1}},
+		{index: 1, start: 1, insts: []isa.Inst{{Offset: 1, Insn: ret}}, pred: []int{0}},
+		{index: 2, start: 2, insts: []isa.Inst{{Offset: 2, Insn: ret}}},
+		{index: 3, start: 3, insts: []isa.Inst{{Offset: 3, Insn: ret}}, pred: []int{0}},
+	}
+	d := loopTestCtx(blocks)
+	d.cfg.ipdom = negIPDom(len(blocks))
+	d.cfg.tries = []tryRegion{{blockStart: 1, blockEnd: 2, catches: catches}}
+	d.cfg.tryAt = map[int]int{1: 0}
+	d.cfg.handlers = catches
+	d.cfg.handlerAt = map[int]int{2: 0}
+	d.tryEmitted = make([]bool, len(d.cfg.tries))
+	d.handled = map[int]bool{}
+	d.env.acc = varExpr("c")
+	d.emitRange(0, len(blocks), nil)
+	got := StmtsToString(d.stmts)
+	if strings.Contains(got, "unstructured conditional jump") {
+		t.Fatalf("contained-try guard was not structured:\n%s", got)
+	}
+	for _, want := range []string{
+		"if (!c) {",
+		"try {",
+		"} catch ($exception: any) {",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %q in:\n%s", want, got)
+		}
+	}
+	if n := strings.Count(got, "try {"); n != 1 {
+		t.Fatalf("try emitted %d times, want once:\n%s", n, got)
+	}
+	for i := range blocks {
+		if !d.emitted[i] {
+			t.Fatalf("block %d was dropped:\n%s", i, got)
+		}
+	}
+}
+
+// TestForwardConditionalDeclinesNestedConditionalTry keeps the diagnostic
+// fallback when the guard body contains a conditional block next to a try.
+// That is the regression shape: the region emitter owns the conditional, so
+// folding the range into the guard would swallow statements it cannot
+// structure.
+func TestForwardConditionalDeclinesNestedConditionalTry(t *testing.T) {
+	jnez := flowInsn("jnez")
+	ret := flowInsn("return")
+	catches := []tryCatch{{start: 3, end: 5, typeName: "any"}}
+	blocks := []*block{
+		{index: 0, start: 0, insts: []isa.Inst{{Offset: 0, Insn: jnez, Target: 5}}, succ: []int{5, 1}},
+		{index: 1, start: 1, insts: []isa.Inst{{Offset: 1, Insn: jnez, Target: 3}}, succ: []int{3, 2}, pred: []int{0}},
+		{index: 2, start: 2, insts: []isa.Inst{{Offset: 2, Insn: ret}}, pred: []int{1}},
+		{index: 3, start: 3, insts: []isa.Inst{{Offset: 3, Insn: ret}}, pred: []int{1}},
+		{index: 4, start: 4, insts: []isa.Inst{{Offset: 4, Insn: ret}}, pred: []int{3}},
+		{index: 5, start: 5, insts: []isa.Inst{{Offset: 5, Insn: ret}}, pred: []int{0}},
+	}
+	d := loopTestCtx(blocks)
+	d.cfg.ipdom = negIPDom(len(blocks))
+	d.cfg.tries = []tryRegion{{blockStart: 1, blockEnd: 3, catches: catches}}
+	d.cfg.tryAt = map[int]int{1: 0}
+	d.cfg.handlers = catches
+	d.cfg.handlerAt = map[int]int{3: 0}
+	d.tryEmitted = make([]bool, len(d.cfg.tries))
+	d.handled = map[int]bool{}
+	d.env.acc = varExpr("c")
+	d.emitRange(0, len(blocks), nil)
+	got := StmtsToString(d.stmts)
+	if !strings.Contains(got, "// unstructured conditional jump: if (c) goto block 5") {
+		t.Fatalf("nested-conditional try was structured:\n%s", got)
+	}
+	// The guarded body must stay a sibling try: a structured guard would wrap
+	// it in its own if (!c) before the try.
+	if i, j := strings.Index(got, "if (!c) {"), strings.Index(got, "try {"); i >= 0 && (j < 0 || i < j) {
+		t.Fatalf("declined guard emitted a structured body:\n%s", got)
+	}
+}
+
 // TestForwardConditionalDeclinesExternalEntry makes sure the structuring is
 // conservative: a region entered from outside keeps the diagnostic fallback.
 func TestForwardConditionalDeclinesExternalEntry(t *testing.T) {
