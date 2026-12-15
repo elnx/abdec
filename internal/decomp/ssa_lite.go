@@ -122,20 +122,32 @@ func foldBranchValueLet(l *Let, ifStmt *If) (Stmt, bool) {
 	if !ok || elseName != name {
 		return nil, false
 	}
-	if !foldableBranchValue(l.Value) {
+	if !foldableBranchValue(l.Value) || optExprUses(l.Value, l.Name) > 0 {
+		return nil, false
+	}
+	// When the arms read the variable, merging them into the initializer
+	// would observe the outer/TDZ binding instead of the value just assigned.
+	if optExprUses(thenVal, l.Name) > 0 || optExprUses(elseVal, l.Name) > 0 {
 		return nil, false
 	}
 	ternCond := ifStmt.Cond
 	condFromSeed := false
 	if v, ok := ifStmt.Cond.(*Var); ok && v.Name == l.Name {
+		// The condition only reads the freshly bound variable, so the seed
+		// value itself can supply the condition without re-evaluating it.
 		ternCond = l.Value
 		condFromSeed = true
-	} else if exprEqual(ifStmt.Cond, l.Value) {
+	} else if exprEqual(ifStmt.Cond, l.Value) && tempSafe(l.Value) {
+		// A structurally repeated condition evaluated the value twice in the
+		// original statements. Only drop one evaluation when it is provably
+		// free of effects and cannot throw.
 		ternCond = l.Value
 		condFromSeed = true
 	}
-	if !condFromSeed && !tempSafe(l.Value) {
-		return nil, false
+	if !condFromSeed {
+		if !tempSafe(l.Value) || optExprUses(ifStmt.Cond, l.Name) > 0 {
+			return nil, false
+		}
 	}
 	return &Let{
 		Name:  l.Name,

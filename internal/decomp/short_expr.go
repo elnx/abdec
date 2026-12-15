@@ -98,16 +98,24 @@ func scExprFoldList(stmts []Stmt) []Stmt {
 			i++
 			continue
 		}
-		// A call in the folded value must be evaluated exactly as often as
-		// before. Pure values may be substituted at every use. An effectful
-		// value is only moved into the statement that immediately follows,
-		// where it is evaluated once, and only as that statement's whole
-		// value so a loop or a conditional arm cannot defer or repeat it.
-		if !pureExpr(bin) {
+		// Ordered reads, calls and other effectful values must be evaluated
+		// exactly as often and at the same point as before: only sink them
+		// once into the immediately following statement when that statement
+		// evaluates its value first and has a plain assignment target. A
+		// value that is safe to duplicate still cannot be moved past a write
+		// to any variable it reads.
+		safe := tempSafe(bin)
+		if !safe {
 			if uses != 1 || i+2 >= len(stmts) || !scExprSink(stmts[i+2], l.Name) {
 				i++
 				continue
 			}
+		}
+		reads := map[string]int{}
+		addUses(bin, reads)
+		if scExprClobbersReads(rest, reads) {
+			i++
+			continue
 		}
 		raw := rawText(stmts)
 		if !scExprDeadSafe(dead, cond.Cond, bin, rest, raw) {
@@ -362,6 +370,11 @@ func scExprSink(s Stmt, name string) bool {
 	var value Expr
 	switch x := s.(type) {
 	case *Assign:
+		// Evaluating an assignment target before its value can reorder side
+		// effects or receiver lookups relative to the folded expression.
+		if _, ok := x.Target.(*Var); !ok {
+			return false
+		}
 		value = x.Value
 	case *ExprStmt:
 		value = x.Value
@@ -374,6 +387,146 @@ func scExprSink(s Stmt, name string) bool {
 	}
 	v, ok := value.(*Var)
 	return ok && v.Name == name
+}
+
+// scExprClobbersReads reports whether any variable read by the folded value is
+// assigned somewhere in the remaining statements or mentioned in opaque raw
+// text. Substituting past such a write would observe the new value.
+func scExprClobbersReads(stmts []Stmt, reads map[string]int) bool {
+	if len(reads) == 0 {
+		return false
+	}
+	writes := map[string]bool{}
+	scStmtWrites(stmts, writes)
+	for name := range reads {
+		if writes[name] {
+			return true
+		}
+	}
+	if raw := rawText(stmts); raw != "" {
+		for name := range reads {
+			if mentionsIdent(raw, name) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func scStmtWrites(stmts []Stmt, out map[string]bool) {
+	for _, s := range stmts {
+		switch x := s.(type) {
+		case *Let:
+			if x.Name != "" {
+				out[x.Name] = true
+			}
+			scExprWrites(x.Value, out)
+		case *Assign:
+			if v, ok := x.Target.(*Var); ok && v.Name != "" {
+				out[v.Name] = true
+			} else {
+				scExprWrites(x.Target, out)
+			}
+			scExprWrites(x.Value, out)
+		case *ExprStmt:
+			scExprWrites(x.Value, out)
+		case *Return:
+			scExprWrites(x.Value, out)
+		case *Throw:
+			scExprWrites(x.Value, out)
+		case *If:
+			scExprWrites(x.Cond, out)
+			scStmtWrites(x.Then, out)
+			scStmtWrites(x.Else, out)
+		case *While:
+			scExprWrites(x.Cond, out)
+			scStmtWrites(x.Body, out)
+		case *DoWhile:
+			scExprWrites(x.Cond, out)
+			scStmtWrites(x.Body, out)
+		case *For:
+			scStmtWrites(x.Init, out)
+			scExprWrites(x.Cond, out)
+			scStmtWrites(x.Post, out)
+			scStmtWrites(x.Body, out)
+		case *ForOf:
+			if x.Decl != "" {
+				out[x.Decl] = true
+			}
+			scExprWrites(x.Iterable, out)
+			scStmtWrites(x.Body, out)
+		case *Switch:
+			scExprWrites(x.Discriminant, out)
+			for _, c := range x.Cases {
+				scExprWrites(c.Value, out)
+				scStmtWrites(c.Body, out)
+			}
+		case *Try:
+			scStmtWrites(x.Body, out)
+			for _, c := range x.Catches {
+				if c.Param != "" {
+					out[c.Param] = true
+				}
+				scStmtWrites(c.Body, out)
+			}
+			scStmtWrites(x.Finally, out)
+		}
+	}
+}
+
+func scExprWrites(e Expr, out map[string]bool) {
+	switch x := e.(type) {
+	case nil, *Const, *Var, *Raw:
+	case *Prop:
+		scExprWrites(x.Obj, out)
+	case *Index:
+		scExprWrites(x.Obj, out)
+		scExprWrites(x.Idx, out)
+	case *Call:
+		scExprWrites(x.Callee, out)
+		for _, a := range x.Args {
+			scExprWrites(a, out)
+		}
+	case *New:
+		scExprWrites(x.Callee, out)
+		for _, a := range x.Args {
+			scExprWrites(a, out)
+		}
+	case *Bin:
+		scExprWrites(x.L, out)
+		scExprWrites(x.R, out)
+	case *Un:
+		if x.Op == "++" || x.Op == "--" {
+			if v, ok := x.X.(*Var); ok && v.Name != "" {
+				out[v.Name] = true
+			}
+		}
+		scExprWrites(x.X, out)
+	case *Ternary:
+		scExprWrites(x.Cond, out)
+		scExprWrites(x.Then, out)
+		scExprWrites(x.Else, out)
+	case *ObjectLit:
+		for _, f := range x.Fields {
+			scExprWrites(f.Value, out)
+		}
+	case *ArrayLit:
+		for _, el := range x.Elems {
+			scExprWrites(el, out)
+		}
+	case *Await:
+		scExprWrites(x.X, out)
+	case *Cast:
+		scExprWrites(x.X, out)
+	case *Arrow:
+		if x.Result != nil {
+			scExprWrites(x.Result, out)
+		} else {
+			scStmtWrites(x.Body, out)
+		}
+	case *ProtocolExpr:
+		scExprWrites(x.Target, out)
+	}
 }
 
 // scExprDeadSafe verifies that the materialization targets removed from

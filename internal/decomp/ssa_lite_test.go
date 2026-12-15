@@ -181,6 +181,61 @@ func TestFoldBranchValuesSynthetic(t *testing.T) {
 			want: "let x = c;\nL:\nx = c ? 1 : 2;\n",
 		},
 		{
+			name: "repeated effectful condition keeps both calls",
+			in: []Stmt{
+				&Let{Name: "x", Type: "number", Value: optCall("f"), Decl: true},
+				branchIf(optCall("f"), intExpr(1), intExpr(2)),
+			},
+			want: "let x: number = f();\nx = f() ? 1 : 2;\n",
+		},
+		{
+			name: "repeated property condition keeps both reads",
+			in: []Stmt{
+				&Let{Name: "x", Type: "number", Value: &Prop{Obj: varExpr("o"), Name: "p"}, Decl: true},
+				branchIf(&Prop{Obj: varExpr("o"), Name: "p"}, intExpr(1), intExpr(2)),
+			},
+			want: "let x: number = o.p;\nx = o.p ? 1 : 2;\n",
+		},
+		{
+			name: "condition reads freshly bound target",
+			in: []Stmt{
+				&Let{Name: "x", Type: "number", Value: optCall("f"), Decl: true},
+				branchIf(varExpr("x"), intExpr(1), intExpr(2)),
+			},
+			want: "let x: number = f() ? 1 : 2;\n",
+		},
+		{
+			name: "condition references target in compound test",
+			in: []Stmt{
+				&Let{Name: "x", Type: "number", Value: intExpr(5), Decl: true},
+				branchIf(&Bin{Op: ">", L: varExpr("x"), R: intExpr(0)}, intExpr(1), intExpr(2)),
+			},
+			want: "let x: number = 5;\nx = x > 0 ? 1 : 2;\n",
+		},
+		{
+			name: "arm reading freshly bound target is not merged into initializer",
+			in: []Stmt{
+				&Let{Name: "x", Type: "number", Value: optCall("f"), Decl: true},
+				&If{
+					Cond: varExpr("x"),
+					Then: []Stmt{branchAssign("x", &Bin{Op: "+", L: varExpr("x"), R: intExpr(1)})},
+					Else: []Stmt{branchAssign("x", &Bin{Op: "-", L: varExpr("x"), R: intExpr(1)})},
+				},
+			},
+			want: "let x: number = f();\nx = x ? x + 1 : x - 1;\n",
+		},
+		{
+			name: "both arms write same value keeps condition",
+			in: []Stmt{
+				&If{
+					Cond: optCall("check"),
+					Then: []Stmt{branchAssign("x", intExpr(1))},
+					Else: []Stmt{branchAssign("x", intExpr(1))},
+				},
+			},
+			want: "x = check() ? 1 : 1;\n",
+		},
+		{
 			name: "goto between binding and if",
 			in: []Stmt{
 				&Let{Name: "x", Value: varExpr("c"), Decl: true},

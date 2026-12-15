@@ -182,3 +182,80 @@ func TestRecoverShortCircuitDoesNotMoveCallIntoLoop(t *testing.T) {
 		t.Fatalf("call was moved into the loop:\n%s", got)
 	}
 }
+
+func TestRecoverShortCircuitDoesNotCrossWrite(t *testing.T) {
+	stmts := []Stmt{
+		&Let{Name: "$acc0", Value: varExpr("a"), Decl: true},
+		&If{
+			Cond: varExpr("a"),
+			Then: []Stmt{&Assign{Target: varExpr("$acc0"), Value: varExpr("a")}},
+			Else: []Stmt{&Assign{Target: varExpr("$acc0"), Value: varExpr("b")}},
+		},
+		&Assign{Target: varExpr("a"), Value: intExpr(5)},
+		&Return{Value: varExpr("$acc0")},
+	}
+	d := &dctx{}
+	got := StmtsToString(d.recoverShortCircuit(stmts))
+	if !strings.Contains(got, "if (a)") || !strings.Contains(got, "a = 5;") {
+		t.Fatalf("short-circuit was moved across a write:\n%s", got)
+	}
+}
+
+func TestRecoverShortCircuitDoesNotDuplicatePropertyRead(t *testing.T) {
+	prop := &Prop{Obj: varExpr("o"), Name: "p"}
+	stmts := []Stmt{
+		&Let{Name: "$acc0", Value: &Un{Op: "!", X: prop}, Decl: true},
+		&If{
+			Cond: &Un{Op: "!", X: prop},
+			Then: []Stmt{&Assign{Target: varExpr("$acc0"), Value: prop}},
+			Else: []Stmt{&Assign{Target: varExpr("$acc0"), Value: varExpr("b")}},
+		},
+		&Return{Value: &Bin{Op: "+", L: varExpr("$acc0"), R: varExpr("$acc0")}},
+	}
+	d := &dctx{}
+	got := StmtsToString(d.recoverShortCircuit(stmts))
+	if !strings.Contains(got, "if (!o.p)") || strings.Contains(got, "o.p || b") {
+		t.Fatalf("multi-use property read was folded:\n%s", got)
+	}
+}
+
+func TestRecoverShortCircuitRefusesEffectfulSinkTarget(t *testing.T) {
+	cond := &Un{Op: "!", X: varExpr("a")}
+	stmts := []Stmt{
+		&Let{Name: "$acc0", Value: cond, Decl: true},
+		&If{
+			Cond: cond,
+			Then: []Stmt{&Assign{Target: varExpr("$acc0"), Value: varExpr("a")}},
+			Else: []Stmt{&Assign{Target: varExpr("$acc0"), Value: optCall("f")}},
+		},
+		&Assign{
+			Target: &Index{Obj: varExpr("o"), Idx: optCall("k")},
+			Value:  varExpr("$acc0"),
+		},
+		&Return{},
+	}
+	d := &dctx{}
+	got := StmtsToString(d.recoverShortCircuit(stmts))
+	if !strings.Contains(got, "if (!a)") || !strings.Contains(got, "o[k()] = $acc0;") {
+		t.Fatalf("effectful value was moved past an assignment target:\n%s", got)
+	}
+}
+
+func TestRecoverShortCircuitSinksEffectfulValueIntoPlainAssign(t *testing.T) {
+	cond := &Un{Op: "!", X: varExpr("a")}
+	stmts := []Stmt{
+		&Let{Name: "$acc0", Value: cond, Decl: true},
+		&If{
+			Cond: cond,
+			Then: []Stmt{&Assign{Target: varExpr("$acc0"), Value: varExpr("a")}},
+			Else: []Stmt{&Assign{Target: varExpr("$acc0"), Value: optCall("f")}},
+		},
+		&Assign{Target: varExpr("x"), Value: varExpr("$acc0")},
+		&Return{},
+	}
+	d := &dctx{}
+	got := StmtsToString(d.recoverShortCircuit(stmts))
+	if want := "x = a && f();\nreturn;\n"; got != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+	}
+}

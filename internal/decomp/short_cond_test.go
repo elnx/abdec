@@ -299,6 +299,26 @@ func TestSimplifyBoolConditions(t *testing.T) {
 			},
 			want: "try {\n  while (x) {\n    break;\n  }\n} finally {\n  if (!x) {\n  }\n}\n",
 		},
+		{
+			name: "double negation condition evaluates call once",
+			in:   &If{Cond: &Un{Op: "!!", X: optCall("f")}},
+			want: "if (f()) {\n}\n",
+		},
+		{
+			name: "double negation value call stays boolean",
+			in:   &Let{Name: "b", Type: "boolean", Value: &Un{Op: "!!", X: optCall("f")}, Decl: true},
+			want: "let b: boolean = !!f();\n",
+		},
+		{
+			name: "boolean ternary call negates exactly once",
+			in:   &Let{Name: "b", Value: &Ternary{Cond: &Un{Op: "!!", X: optCall("f")}, Then: boolExpr(false), Else: boolExpr(true)}, Decl: true},
+			want: "let b = !f();\n",
+		},
+		{
+			name: "boolean ternary call coerces once",
+			in:   &Let{Name: "b", Value: &Ternary{Cond: &Un{Op: "!!", X: optCall("f")}, Then: boolExpr(true), Else: boolExpr(false)}, Decl: true},
+			want: "let b = !!f();\n",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

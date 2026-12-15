@@ -59,7 +59,10 @@ func (e *irEmitter) emitSeed(r *region, head *irBlock) {
 		return
 	}
 	value := e.expr(head.Cond)
-	if !pureExpr(value) {
+	if !tempSafe(value) {
+		// Duplicating an ordered property/index read or an effectful call in
+		// the seed would evaluate it twice when the branch shape is not
+		// folded back; only seed provably safe expressions.
 		return
 	}
 	e.seedDone[phi] = true

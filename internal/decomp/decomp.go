@@ -1459,34 +1459,6 @@ func (d *dctx) exec(in *isa.Inst) {
 		if len(d.env.lex) > 1 {
 			d.env.lex = d.env.lex[:len(d.env.lex)-1]
 		}
-	case "stlexvar":
-		if len(imms) >= 2 {
-			// imm1 is the environment level (0 = innermost), imm2 the slot.
-			level, slot := int(imms[0].U), int(imms[1].U)
-			value := d.acc()
-			if len(regs) > 0 {
-				// deprecated.stlexvar carries the value in a register.
-				value = d.reg(regs[0])
-			}
-			if idx := len(d.env.lex) - 1 - level; idx >= 0 && idx < len(d.env.lex) {
-				for len(d.env.lex[idx]) <= slot {
-					d.env.lex[idx] = append(d.env.lex[idx], nil)
-				}
-				d.env.lex[idx][slot] = value
-			}
-		}
-	case "ldlexvar":
-		if len(imms) >= 2 {
-			level, slot := int(imms[0].U), int(imms[1].U)
-			idx := len(d.env.lex) - 1 - level
-			if idx >= 0 && idx < len(d.env.lex) && slot < len(d.env.lex[idx]) && d.env.lex[idx][slot] != nil {
-				d.setAcc(d.env.lex[idx][slot])
-			} else {
-				name := fmt.Sprintf("$lex%d_%d", level, slot)
-				d.need[name] = true
-				d.setAcc(varExpr(name))
-			}
-		}
 	case "stmodulevar":
 		idx := firstImm(in)
 		if name, ok := d.exportNames[uint8(idx)]; ok && name != "" {

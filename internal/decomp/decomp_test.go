@@ -163,11 +163,67 @@ func TestStLexVarLevelThenSlot(t *testing.T) {
 	if len(d.env.lex[1]) <= 2 {
 		t.Fatalf("slot not stored: %v", d.env.lex)
 	}
-	if got, want := exprString(d.env.lex[1][2]), "value"; got != want {
-		t.Fatalf("stored = %s, want %s", got, want)
+	cell, ok := d.env.lex[1][2].(*Var)
+	if !ok || cell == nil || cell.Name == "" {
+		t.Fatalf("slot does not name a cell: %v", d.env.lex[1][2])
+	}
+	if got, want := StmtsToString(d.stmts), "let "+cell.Name+" = value;\n"; got != want {
+		t.Fatalf("store output = %q, want %q", got, want)
+	}
+	// A later read observes the cell variable, not the initializer expression.
+	d.setAcc(nil)
+	d.exec(testInst(0x008a, immOperand(1), immOperand(2)))
+	if got := exprString(d.acc()); got != cell.Name {
+		t.Fatalf("load = %s, want cell %s", got, cell.Name)
 	}
 	if len(d.env.lex[2]) != 0 {
 		t.Fatalf("store used the wrong environment level: %v", d.env.lex)
+	}
+}
+
+// TestLegacyLexCellLoopConditionPreserved covers a captured/async local stored
+// as a constant initializer and then read by the loop condition and updated on
+// the backedge. The cell must keep its variable instead of folding to 0.
+func TestLegacyLexCellLoopConditionPreserved(t *testing.T) {
+	d := newTestDctx()
+	d.cfg = &cfg{blocks: []*block{{
+		insts: []isa.Inst{*testInst(0x008a, immOperand(0), immOperand(0))},
+	}}}
+	d.env.lex = [][]Expr{{}, {varExpr("i")}}
+	d.env.acc = intExpr(0)
+	d.exec(testInst(0x008b, immOperand(0), immOperand(0)))
+	d.env.acc = &Bin{Op: "+", L: varExpr("i"), R: intExpr(1)}
+	d.exec(testInst(0x008b, immOperand(0), immOperand(0)))
+	if got, want := StmtsToString(d.stmts), "let i = 0;\ni = i + 1;\n"; got != want {
+		t.Fatalf("lex cell output:\n%s\nwant:\n%s", got, want)
+	}
+	d.setAcc(nil)
+	d.exec(testInst(0x008a, immOperand(0), immOperand(0)))
+	if got, want := exprString(d.acc()), "i"; got != want {
+		t.Fatalf("loop condition operand = %s, want %s", got, want)
+	}
+}
+
+// TestLegacyLexCapturedFalseNotFolded covers a closure/async captured boolean
+// initialized false and later assigned true: reads must keep the cell name.
+func TestLegacyLexCapturedFalseNotFolded(t *testing.T) {
+	d := newTestDctx()
+	d.env.lex = [][]Expr{{varExpr("crashed")}}
+	d.env.acc = boolExpr(false)
+	d.exec(testInst(0x008b, immOperand(0), immOperand(0)))
+	// The base frame is owned by the defining method: update the free cell.
+	if got, want := StmtsToString(d.stmts), "crashed = false;\n"; got != want {
+		t.Fatalf("captured store output:\n%s\nwant:\n%s", got, want)
+	}
+	d.env.acc = boolExpr(true)
+	d.exec(testInst(0x008b, immOperand(0), immOperand(0)))
+	d.setAcc(nil)
+	d.exec(testInst(0x008a, immOperand(0), immOperand(0)))
+	if got, want := exprString(d.acc()), "crashed"; got != want {
+		t.Fatalf("captured load = %s, want %s", got, want)
+	}
+	if got, want := StmtsToString(d.stmts), "crashed = false;\ncrashed = true;\n"; got != want {
+		t.Fatalf("captured updates:\n%s\nwant:\n%s", got, want)
 	}
 }
 
@@ -714,6 +770,52 @@ func TestBinaryEqualityOrder(t *testing.T) {
 			}
 			if got := binaryBackendOutput(t, &abc.File{}, m, "1"); got != tc.want {
 				t.Fatalf("IR output:\n%s\nwant:\n%s", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestConditionBackendEquivalence checks that the legacy and IR backends agree
+// on source-like loop and short-circuit fixtures, including conditions and
+// loop-carried values.
+func TestConditionBackendEquivalence(t *testing.T) {
+	cases := []struct {
+		path   string
+		method string
+		want   string
+	}{
+		{
+			path:   "../../testdata/repeatA.abc",
+			method: "#*#repeatA",
+			want:   "let v0: number = 0;\n",
+		},
+		{
+			path:   "../../testdata/short_circuit.abc",
+			method: "#*#andRet",
+			want:   "return a3 && a4;\n",
+		},
+		{
+			path:   "../../testdata/short_circuit.abc",
+			method: "#*#andCall",
+			want:   "return a3 && a4();\n",
+		},
+		{
+			path:   "../../testdata/short_circuit.abc",
+			method: "#*#orAssign",
+			want:   "return a3 || a4;\n",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.method, func(t *testing.T) {
+			f := irOpenFixture(t, tc.path)
+			m := irFixtureMethod(t, f, tc.method)
+			legacy := binaryBackendOutput(t, f, m, "0")
+			irOut := binaryBackendOutput(t, f, m, "1")
+			if legacy != irOut {
+				t.Fatalf("backends disagree:\nlegacy:\n%s\nIR:\n%s", legacy, irOut)
+			}
+			if !strings.Contains(legacy, tc.want) {
+				t.Fatalf("output missing %q:\n%s", tc.want, legacy)
 			}
 		})
 	}

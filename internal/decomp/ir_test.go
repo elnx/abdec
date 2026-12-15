@@ -440,6 +440,36 @@ func TestIRDiamondBranch(t *testing.T) {
 	}
 }
 
+// TestIRSeedDoesNotDuplicateOrderedCondition verifies a conditional Phi seed
+// is not emitted when the condition is an ordered field read: duplicating the
+// read in a seed would evaluate a getter twice unless a later fold removes it.
+func TestIRSeedDoesNotDuplicateOrderedCondition(t *testing.T) {
+	d := newTestDctx()
+	meth := newIRMethod(d.f, d.m)
+	condInsn := &irInsn{index: meth.nextInsn, op: irOpConst, expr: &Prop{Obj: varExpr("this"), Name: "ready"}}
+	meth.nextInsn++
+	cond := meth.newValue()
+	condInsn.setResult(cond)
+	head := &irBlock{Index: 0, Cond: cond, Target: 2}
+
+	phi := &irPhi{Acc: true}
+	phi.Result = meth.newValue()
+	phi.Result.name = "$acc0"
+	phi.Result.hasName = true
+	r := &region{kind: regionIf}
+	d.need["$acc0"] = true
+	e := &irEmitter{
+		d: d, meth: meth,
+		seedFor:  map[*region]*irPhi{r: phi},
+		seedDone: map[*irPhi]bool{},
+	}
+	e.emitSeed(r, head)
+	if len(d.stmts) != 0 || e.seedDone[phi] || !d.need["$acc0"] {
+		t.Fatalf("ordered condition was duplicated into a seed: stmts=%s done=%v need=%v",
+			StmtsToString(d.stmts), e.seedDone[phi], d.need)
+	}
+}
+
 // TestIRPhiMergeAccumulator covers an accumulator Phi. The merged value is a
 // compiler accumulator temporary declared by the pre-branch seed binding, and
 // the short-circuit post pass still recognizes the shape.
@@ -1609,6 +1639,135 @@ func TestIRLoopInsideIf(t *testing.T) {
 		"  while (a0 !== n) {\n    a0 = a0 + 1;\n  }\n" +
 		"} else {\n  a0 = 5;\n}\n" +
 		"return a0;\n"
+	if got := StmtsToString(d.stmts); got != want {
+		t.Fatalf("output:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// TestIRLoopFieldConditionKept checks that a loop condition reading an ordered
+// field is rendered in the loop header and not hoisted, folded or dropped.
+func TestIRLoopFieldConditionKept(t *testing.T) {
+	d := irTestRegionCtx(4, nil)
+	meth := newIRMethod(d.f, d.m)
+	meth.Blocks = nil
+	b0 := irTestBlock(meth, 0)
+	b1 := irTestBlock(meth, 1)
+	b2 := irTestBlock(meth, 2)
+	b3 := irTestBlock(meth, 3)
+
+	obj := irTestBlockConst(meth, b0, varExpr("this"))
+	prop := &irInsn{index: meth.nextInsn, op: irOpProp, name: "done"}
+	meth.nextInsn++
+	prop.use(obj)
+	pv := meth.newValue()
+	pv.ordered = true
+	prop.setResult(pv)
+	b1.Insns = append(b1.Insns, prop)
+	b1.Cond = irTestBlockUn(meth, b1, "!", pv)
+	b1.Target = 3
+
+	one := irTestBlockConst(meth, b2, intExpr(1))
+	store := &irInsn{index: meth.nextInsn, op: irOpStoreProp, name: "x", effect: true}
+	meth.nextInsn++
+	store.use(obj)
+	store.use(one)
+	b2.Insns = append(b2.Insns, store)
+	irTestReturn(meth, b3, nil)
+
+	irTestEdge(b0, b1)
+	irTestEdge(b1, b3)
+	irTestEdge(b1, b2)
+	irTestEdge(b2, b1)
+
+	meth.Loops = map[int]*irLoopInfo{
+		1: {Header: 1, End: 3, Body: []bool{false, true, true, false}, Backedges: map[int]bool{2: true}},
+	}
+	loopIf := &region{
+		kind: regionIf, lo: 1, hi: 3, cond: 1, join: 3,
+		head: &region{kind: regionBlock, lo: 1, hi: 2},
+		els:  &region{kind: regionBlock, lo: 2, hi: 3},
+	}
+	loopNode := &region{kind: regionLoop, lo: 1, hi: 3, loop: &loop{header: 1, latch: 2, end: 3}, body: loopIf}
+	root := &region{
+		kind: regionSeq, lo: 0, hi: 4,
+		children: []*region{
+			{kind: regionBlock, lo: 0, hi: 1},
+			loopNode,
+			{kind: regionBlock, lo: 3, hi: 4},
+		},
+	}
+	d.regions = root
+
+	irOptimize(meth)
+	if !emitIR(d, meth) {
+		t.Fatal("emitIR failed")
+	}
+	want := "while (this.done) {\n  this.x = 1;\n}\nreturn;\n"
+	if got := StmtsToString(d.stmts); got != want {
+		t.Fatalf("output:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// TestIRBranchPhiConditionPreserved checks that a branch join Phi feeding a
+// second condition stays a variable with both incoming arm assignments instead
+// of being folded to one arm or a constant.
+func TestIRBranchPhiConditionPreserved(t *testing.T) {
+	d := irTestRegionCtx(6, nil)
+	meth := newIRMethod(d.f, d.m)
+	meth.Blocks = nil
+	b0 := irTestBlock(meth, 0)
+	b1 := irTestBlock(meth, 1)
+	b2 := irTestBlock(meth, 2)
+	b3 := irTestBlock(meth, 3)
+	b4 := irTestBlock(meth, 4)
+	b5 := irTestBlock(meth, 5)
+
+	c := irTestBlockConst(meth, b0, varExpr("c"))
+	b0.Cond = c
+	b0.Target = 2
+	v1 := irTestBlockConst(meth, b1, intExpr(1))
+	v2 := irTestBlockConst(meth, b2, intExpr(2))
+
+	phi := meth.newValue()
+	b3.Phis = append(b3.Phis, &irPhi{Result: phi, Incoming: []*irValue{v1, v2}, Reg: 4})
+	meth.phiUse([]*irValue{v1, v2})
+	one := irTestBlockConst(meth, b3, intExpr(1))
+	b3.Cond = irTestBlockBin(meth, b3, "===", phi, one)
+	b3.Target = 5
+	irTestReturn(meth, b4, irTestBlockConst(meth, b4, intExpr(10)))
+	irTestReturn(meth, b5, irTestBlockConst(meth, b5, intExpr(20)))
+
+	irTestEdge(b0, b2)
+	irTestEdge(b0, b1)
+	irTestEdge(b1, b3)
+	irTestEdge(b2, b3)
+	irTestEdge(b3, b5)
+	irTestEdge(b3, b4)
+
+	firstIf := &region{
+		kind: regionIf, lo: 0, hi: 3, cond: 0, join: 3,
+		head: &region{kind: regionBlock, lo: 0, hi: 1},
+		then: &region{kind: regionBlock, lo: 2, hi: 3},
+		els:  &region{kind: regionBlock, lo: 1, hi: 2},
+	}
+	secondIf := &region{
+		kind: regionIf, lo: 3, hi: 6, cond: 3, join: 6,
+		head: &region{kind: regionBlock, lo: 3, hi: 4},
+		then: &region{kind: regionBlock, lo: 5, hi: 6},
+		els:  &region{kind: regionBlock, lo: 4, hi: 5},
+	}
+	root := &region{
+		kind: regionSeq, lo: 0, hi: 6,
+		children: []*region{firstIf, secondIf},
+	}
+	d.regions = root
+
+	irOptimize(meth)
+	if !emitIR(d, meth) {
+		t.Fatal("emitIR failed")
+	}
+	want := "if (c) {\n  a0 = 2;\n} else {\n  a0 = 1;\n}\n" +
+		"if (a0 === 1) {\n  return 20;\n} else {\n  return 10;\n}\n"
 	if got := StmtsToString(d.stmts); got != want {
 		t.Fatalf("output:\n%s\nwant:\n%s", got, want)
 	}
