@@ -459,6 +459,9 @@ func renderModuleLayout(b *strings.Builder, f *abc.File, c *abc.Class, layout mo
 		if !t.named && !t.reachable {
 			continue
 		}
+		if skipScaffoldMethod(f, c, t.method, cache) || skipInlinedMethod(t.method, cache) {
+			continue
+		}
 		name, ok := names.byPtr[t.method]
 		if !ok {
 			continue

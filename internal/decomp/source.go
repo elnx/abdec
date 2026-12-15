@@ -58,8 +58,9 @@ type methodEntry struct {
 }
 
 type methodCache struct {
-	mu sync.Mutex
-	m  map[*abc.Method]*methodEntry
+	mu      sync.Mutex
+	m       map[*abc.Method]*methodEntry
+	inlined map[*abc.Method]bool
 }
 
 func newMethodCache() *methodCache {
@@ -245,6 +246,7 @@ func buildGroup(f *abc.File, g *sourceGroup, abcName string, sem chan struct{}, 
 	sort.Slice(g.classes, func(i, j int) bool { return g.classes[i].ID < g.classes[j].ID })
 	cache := newMethodCache()
 	prewarmMethods(f, g.classes, cache, sem, workers)
+	prepareGroupRendering(f, g.classes, cache)
 	nativeImports := collectNativeImports(f, g.classes)
 	imports, exports := collectModuleData(f, g.classes)
 	var body strings.Builder
@@ -265,7 +267,7 @@ func buildGroup(f *abc.File, g *sourceGroup, abcName string, sem chan struct{}, 
 			if m.Name != "func_main_0" || m.Code == nil {
 				continue
 			}
-			if arkuiSuppressModuleMain(f, c, cache) {
+			if arkuiSuppressModuleMain(f, c, cache) || suppressModuleMainExtra(f, c, cache) {
 				continue
 			}
 			mainCount++
@@ -719,13 +721,7 @@ func renderClass(b *strings.Builder, f *abc.File, c *abc.Class, seen map[string]
 	}
 	b.WriteString(" {\n")
 
-	fields := inferFields(f, c, cache)
-	for _, fl := range fields {
-		fmt.Fprintf(b, "  %s%s: %s;\n", fieldModifiers(fl.flags), fl.name, fl.typ)
-	}
-	if len(fields) > 0 {
-		b.WriteByte('\n')
-	}
+	renderClassFields(b, f, c, cache, names)
 
 	for _, m := range c.Methods {
 		mn, ok := names.byPtr[m]
@@ -737,6 +733,9 @@ func renderClass(b *strings.Builder, f *abc.File, c *abc.Class, seen map[string]
 				stats.methods++
 				writeArkUIBuildMethod(b, plan.build.Roots)
 			}
+			continue
+		}
+		if skipScaffoldMethod(f, c, m, cache) || skipInlinedMethod(m, cache) {
 			continue
 		}
 		stats.methods++
