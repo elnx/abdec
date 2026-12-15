@@ -340,6 +340,41 @@ func TestAuditRenderedTextFallback(t *testing.T) {
 	}
 }
 
+func TestAuditWarningLineNumbers(t *testing.T) {
+	s := newAuditSession("entry/src/main/ets/Test.ets", nil)
+	text := "  build() {\n" +
+		"    let $capture_x: any;\n" +
+		"    $capture_x.run();\n" +
+		"    goto $Lbad;\n" +
+		"    // unstructured jump to block 2\n" +
+		"  }\n"
+	s.auditRenderedTextAt("build", text, 10)
+	warnings, _ := s.result()
+	if len(warnings) != 3 {
+		t.Fatalf("warnings=%+v", warnings)
+	}
+	wantLines := map[string]int{
+		AuditUninitializedCapture:    12,
+		AuditUnresolvedLabel:         13,
+		AuditUnstructuredControlFlow: 14,
+	}
+	for _, w := range warnings {
+		if want := wantLines[w.Kind]; w.Line != want {
+			t.Fatalf("%s line=%d want %d (warning=%+v)", w.Kind, w.Line, want, w)
+		}
+	}
+
+	s2 := newAuditSession("entry/src/main/ets/Test.ets", nil)
+	s2.auditMethod(&abc.Method{Name: "#*#probe"}, auditMethodInput{
+		stmts: []Stmt{&ExprStmt{Value: varExpr("missingName")}},
+		line:  7,
+	})
+	warnings2, _ := s2.result()
+	if len(warnings2) != 1 || warnings2[0].Kind != AuditFreeIdentifier || warnings2[0].Line != 7 {
+		t.Fatalf("method warning line mismatch: %+v", warnings2)
+	}
+}
+
 func TestAuditWarningsDeterministicAcrossWorkers(t *testing.T) {
 	open := func() *abc.File {
 		data, err := os.ReadFile("../../testdata/closure.abc")

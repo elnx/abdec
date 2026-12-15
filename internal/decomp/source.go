@@ -767,9 +767,10 @@ func renderClass(b *strings.Builder, f *abc.File, c *abc.Class, seen map[string]
 				stats.methods++
 				var buildBody strings.Builder
 				writeArkUIBuildMethod(&buildBody, plan.build.Roots)
+				baseLine := strings.Count(b.String(), "\n") + 1
 				b.WriteString(buildBody.String())
 				if cache.audit != nil {
-					cache.audit.auditRenderedText("build", buildBody.String())
+					cache.audit.auditRenderedTextAt("build", buildBody.String(), baseLine)
 				}
 			}
 			continue
@@ -1130,6 +1131,7 @@ func renderMethodBodyWithRewrite(b *strings.Builder, f *abc.File, m *abc.Method,
 	if r == nil {
 		return
 	}
+	methodLine := strings.Count(b.String(), "\n") + 1
 	mt := methodTypesForEntry(f, m, e)
 	// Source-level adjustments (hidden receiver, debug parameter names) are
 	// applied to a copy-on-write tree so the cached Result stays pristine and
@@ -1230,6 +1232,7 @@ func renderMethodBodyWithRewrite(b *strings.Builder, f *abc.File, m *abc.Method,
 			argBinds:     argBindNames,
 			params:       params,
 			variadicArgs: !rewrite.realParams,
+			line:         methodLine,
 		})
 	}
 }

@@ -220,6 +220,10 @@ func (s *auditSession) methodName(m *abc.Method) string {
 }
 
 func (s *auditSession) add(method, kind, detail string) {
+	s.addAt(method, 0, kind, detail)
+}
+
+func (s *auditSession) addAt(method string, line int, kind, detail string) {
 	if s == nil || kind == "" {
 		return
 	}
@@ -232,6 +236,7 @@ func (s *auditSession) add(method, kind, detail string) {
 		Method: method,
 		Kind:   kind,
 		Detail: detail,
+		Line:   line,
 	})
 }
 
@@ -248,6 +253,7 @@ type auditMethodInput struct {
 	argBinds     []string
 	params       []string
 	variadicArgs bool
+	line         int
 }
 
 func isCaptureName(name string) bool {
@@ -410,6 +416,7 @@ type auditAnalyzer struct {
 	session *auditSession
 	method  string
 	scope   *auditScope
+	line    int
 
 	bound    map[string]bool
 	declared map[string]bool
@@ -434,6 +441,7 @@ func (s *auditSession) auditMethod(m *abc.Method, in auditMethodInput) {
 		session:      s,
 		method:       s.methodName(m),
 		scope:        s.scope,
+		line:         in.line,
 		bound:        map[string]bool{"this": true, "arguments": true, "$exception": true, "$item": true},
 		declared:     map[string]bool{},
 		assigned:     map[string]bool{},
@@ -655,26 +663,33 @@ func (a *auditAnalyzer) reportMarkers() {
 			continue
 		}
 		missing[target] = true
-		a.session.add(a.method, AuditUnresolvedLabel, fmt.Sprintf("goto %s has no matching label", target))
+		a.add(AuditUnresolvedLabel, fmt.Sprintf("goto %s has no matching label", target))
 	}
 	for _, note := range a.notes {
 		detail := fmt.Sprintf("label %s: // %s", note.Name, note.Note)
 		if note.Name == "" {
 			detail = "// " + note.Note
 		}
-		a.session.add(a.method, AuditUnstructuredControlFlow, detail)
+		a.add(AuditUnstructuredControlFlow, detail)
 	}
 	for _, c := range a.comments {
 		text := strings.TrimSpace(c.Text)
 		switch {
 		case strings.HasPrefix(text, "unsupported "):
-			a.session.add(a.method, AuditUnsupportedOpcode, "// "+text)
+			a.add(AuditUnsupportedOpcode, "// "+text)
 		case strings.HasPrefix(text, "unknown opcode "):
-			a.session.add(a.method, AuditUnknownOpcode, "// "+text)
+			a.add(AuditUnknownOpcode, "// "+text)
 		case strings.HasPrefix(strings.ToLower(text), "unstructured"):
-			a.session.add(a.method, AuditUnstructuredControlFlow, "// "+text)
+			a.add(AuditUnstructuredControlFlow, "// "+text)
 		}
 	}
+}
+
+func (a *auditAnalyzer) add(kind, detail string) {
+	if a == nil {
+		return
+	}
+	a.session.addAt(a.method, a.line, kind, detail)
 }
 
 func cloneInit(state map[string]bool) map[string]bool {
@@ -838,7 +853,7 @@ func (a *auditAnalyzer) checkCondition(cond Expr, context string) {
 		// while (true) / do ... while (true) are idiomatic loops, not a
 		// decompiler conditional collapse.
 		if !(context == "while" || context == "do") || text != "true" {
-			a.session.add(a.method, AuditSuspiciousCondition, "literal condition: "+text)
+			a.add(AuditSuspiciousCondition, "literal condition: "+text)
 		}
 	}
 	a.scanConditionExpr(cond)
@@ -850,7 +865,7 @@ func (a *auditAnalyzer) scanConditionExpr(e Expr) {
 		switch x.Op {
 		case "<", "<=", ">", ">=", "==", "!=", "===", "!==":
 			if isLiteralExpr(x.L) && isLiteralExpr(x.R) {
-				a.session.add(a.method, AuditSuspiciousCondition, "constant comparison: "+exprString(x))
+				a.add(AuditSuspiciousCondition, "constant comparison: "+exprString(x))
 			}
 		case "&&", "||":
 			a.scanConditionExpr(x.L)
@@ -970,7 +985,7 @@ func (a *auditAnalyzer) readIdentifier(name string, state map[string]bool) {
 			return
 		}
 		a.warned[key] = true
-		a.session.add(a.method, kind, detail)
+		a.add(kind, detail)
 		return
 	}
 	if a.bound[name] || a.scope.has(name) || knownGlobalNames[name] || isReservedWord(name) {
@@ -984,7 +999,7 @@ func (a *auditAnalyzer) readIdentifier(name string, state map[string]bool) {
 		return
 	}
 	a.warned[key] = true
-	a.session.add(a.method, AuditFreeIdentifier, fmt.Sprintf("unresolved identifier %q", name))
+	a.add(AuditFreeIdentifier, fmt.Sprintf("unresolved identifier %q", name))
 }
 
 // scanRaw inspects opaque raw expression/statement text. It skips strings and
@@ -1123,11 +1138,24 @@ func isIdentByte(c byte) bool {
 // ArkUI build method is emitted directly from the page plan). It only checks
 // explicit decompiler markers and capture/lex initialization in line order.
 func (s *auditSession) auditRenderedText(method, text string) {
+	s.auditRenderedTextAt(method, text, 1)
+}
+
+// auditRenderedTextAt is auditRenderedText with the 1-based output line where
+// text starts, so rendered-only diagnostics carry real file line numbers.
+func (s *auditSession) auditRenderedTextAt(method, text string, baseLine int) {
 	if s == nil || text == "" {
 		return
 	}
+	if baseLine <= 0 {
+		baseLine = 1
+	}
 	labels := map[string]bool{}
-	var gotos []string
+	type gotoRef struct {
+		name string
+		line int
+	}
+	var gotos []gotoRef
 	type marker struct {
 		line         int
 		text         string
@@ -1141,23 +1169,24 @@ func (s *auditSession) auditRenderedText(method, text string) {
 	warned := map[string]bool{}
 	lines := strings.Split(text, "\n")
 	for i, line := range lines {
+		lineNo := baseLine + i
 		trim := strings.TrimSpace(line)
 		if strings.HasPrefix(trim, "// unsupported ") {
-			markers = append(markers, marker{line: i + 1, text: trim, unsupported: true})
+			markers = append(markers, marker{line: lineNo, text: trim, unsupported: true})
 			continue
 		}
 		if strings.HasPrefix(trim, "// unknown opcode ") {
-			markers = append(markers, marker{line: i + 1, text: trim, unknown: true})
+			markers = append(markers, marker{line: lineNo, text: trim, unknown: true})
 			continue
 		}
 		if strings.HasPrefix(strings.ToLower(trim), "// unstructured") {
-			markers = append(markers, marker{line: i + 1, text: trim, unstructured: true})
+			markers = append(markers, marker{line: lineNo, text: trim, unstructured: true})
 			continue
 		}
 		if after, ok := strings.CutPrefix(trim, "goto "); ok {
 			name := strings.TrimSuffix(strings.TrimSpace(after), ";")
 			if name != "" {
-				gotos = append(gotos, name)
+				gotos = append(gotos, gotoRef{name: name, line: lineNo})
 			}
 		}
 		if idx := strings.Index(trim, ":"); idx > 0 {
@@ -1187,28 +1216,28 @@ func (s *auditSession) auditRenderedText(method, text string) {
 			}
 			warned[tok] = true
 			if declared[tok] {
-				s.add(method, AuditUninitializedCapture, fmt.Sprintf("%s is read without an initializer (rendered text)", tok))
+				s.addAt(method, lineNo, AuditUninitializedCapture, fmt.Sprintf("%s is read without an initializer (rendered text)", tok))
 			} else {
-				s.add(method, AuditUnboundCapture, fmt.Sprintf("%s is read without a declaration or assignment (rendered text)", tok))
+				s.addAt(method, lineNo, AuditUnboundCapture, fmt.Sprintf("%s is read without a declaration or assignment (rendered text)", tok))
 			}
 		})
 	}
 	for _, m := range markers {
 		switch {
 		case m.unsupported:
-			s.add(method, AuditUnsupportedOpcode, m.text)
+			s.addAt(method, m.line, AuditUnsupportedOpcode, m.text)
 		case m.unknown:
-			s.add(method, AuditUnknownOpcode, m.text)
+			s.addAt(method, m.line, AuditUnknownOpcode, m.text)
 		case m.unstructured:
-			s.add(method, AuditUnstructuredControlFlow, m.text)
+			s.addAt(method, m.line, AuditUnstructuredControlFlow, m.text)
 		}
 	}
 	missing := map[string]bool{}
 	for _, target := range gotos {
-		if labels[target] || missing[target] {
+		if labels[target.name] || missing[target.name] {
 			continue
 		}
-		missing[target] = true
-		s.add(method, AuditUnresolvedLabel, fmt.Sprintf("goto %s has no matching label", target))
+		missing[target.name] = true
+		s.addAt(method, target.line, AuditUnresolvedLabel, fmt.Sprintf("goto %s has no matching label", target.name))
 	}
 }
