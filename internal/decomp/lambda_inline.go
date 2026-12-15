@@ -1,0 +1,1664 @@
+package decomp
+
+import (
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/elnx/abdec/internal/abc"
+	"github.com/elnx/abdec/internal/isa"
+)
+
+// This file reconstructs simple anonymous arrow callbacks inline at their call
+// sites. The compiler emits every arrow as a separate method referenced by a
+// synthetic name ($lambda, $, $_2, ...); the prepass runs after all methods in
+// a source group are decompiled and before rendering. It only inlines a
+// conservative slice: a structurally anonymous lambda defined and referenced
+// exactly once by the same method, used directly as a call/new argument, with
+// only provably in-scope captures and no opaque/raw constructs.
+
+type lambdaCandidate struct {
+	m    *abc.Method
+	rec  *abc.Class
+	name string
+}
+
+type lambdaMethodInfo struct {
+	rec  *abc.Class
+	name string
+}
+
+type lambdaCodeGraph struct {
+	refs     map[*abc.Method]map[uint32]int
+	refCount map[uint32]int
+	definers map[uint32][]*abc.Method
+	defCount map[uint32]int
+	hasCode  bool
+}
+
+type lambdaScanOcc struct {
+	directArg bool
+	unsafe    bool
+	env       map[string]string // rendered caller name -> raw cached name
+}
+
+type lambdaScanState struct {
+	target string
+	w      bodyRewrite
+	occ    []lambdaScanOcc
+}
+
+func inlineLambdasInGroup(f *abc.File, classes []*abc.Class, cache *methodCache) {
+	if f == nil || cache == nil || len(classes) == 0 {
+		return
+	}
+	var records []*abc.Class
+	methodInfo := map[*abc.Method]lambdaMethodInfo{}
+	var allMethods []*abc.Method
+	namesByRec := map[*abc.Class]methodNames{}
+	arkuiRec := map[*abc.Class]bool{}
+	for _, c := range classes {
+		if c == nil {
+			continue
+		}
+		records = append(records, c)
+		names := classMethodNames(c)
+		namesByRec[c] = names
+		arkuiRec[c] = arkuiClassInfoFor(f, c).Struct
+		for _, m := range c.Methods {
+			if m == nil {
+				continue
+			}
+			n, _ := names.lookup(m)
+			methodInfo[m] = lambdaMethodInfo{rec: c, name: n}
+			allMethods = append(allMethods, m)
+		}
+	}
+	globals := collectGroupGlobals(f, records, cache)
+	graph := buildLambdaCodeGraph(f, allMethods)
+
+	var cands []lambdaCandidate
+	for _, c := range records {
+		if arkuiRec[c] {
+			continue
+		}
+		names := namesByRec[c]
+		for _, m := range c.Methods {
+			if m == nil || !anonymousLambdaMethod(m) {
+				continue
+			}
+			name, ok := names.lookup(m)
+			if !ok || name == "" {
+				continue
+			}
+			cands = append(cands, lambdaCandidate{m: m, rec: c, name: name})
+		}
+	}
+	sort.SliceStable(cands, func(i, j int) bool {
+		if cands[i].rec.ID != cands[j].rec.ID {
+			return cands[i].rec.ID < cands[j].rec.ID
+		}
+		if cands[i].m.ID != cands[j].m.ID {
+			return cands[i].m.ID > cands[j].m.ID
+		}
+		return cands[i].name < cands[j].name
+	})
+	if len(cands) == 0 {
+		return
+	}
+	// Count how many methods in the group render each name. A name that
+	// collides across class-group namespaces cannot be attributed by AST text
+	// alone when multiple callers mention it.
+	nameCount := map[string]int{}
+	for _, m := range allMethods {
+		if info, ok := methodInfo[m]; ok && info.name != "" {
+			nameCount[info.name]++
+		}
+	}
+	for _, cand := range cands {
+		tryInlineLambda(f, cand, records, methodInfo, allMethods, cache, globals, graph, nameCount, arkuiRec)
+	}
+}
+
+// anonymousLambdaMethod recognizes compiler-emitted anonymous arrow methods by
+// their encoded name structure, not merely by a rendered "$lambda" string.
+func anonymousLambdaMethod(m *abc.Method) bool {
+	if m == nil || m.Code == nil {
+		return false
+	}
+	raw := strings.TrimSpace(m.Name)
+	if raw == "" || m.IsConstructor() || strings.Contains(raw, "=#") || raw == "<ctor>" {
+		return false
+	}
+	// Legacy/synthetic fixtures sometimes use a plain synthetic name.
+	if raw == "$lambda" || strings.HasPrefix(raw, "$lambda_") {
+		return true
+	}
+	last := strings.LastIndexByte(raw, '#')
+	if last < 0 {
+		return false
+	}
+	suffix := strings.TrimLeft(raw[last+1:], "^")
+	if hasIdentRune(suffix) {
+		// Named nested function/lambda: keep standalone.
+		return false
+	}
+	if i := strings.Index(raw, "~@"); i >= 0 && (i == 0 || raw[i-1] == '#' || raw[i-1] == '*') {
+		rest := raw[i+2:]
+		j := 0
+		for j < len(rest) && !strings.ContainsRune("=><#*", rune(rest[j])) {
+			j++
+		}
+		if j == 0 {
+			return false
+		}
+		tail := rest[j:]
+		if strings.HasPrefix(tail, "=#") || strings.HasPrefix(tail, "=") {
+			return false
+		}
+		if !(strings.HasPrefix(tail, ">@") || strings.HasPrefix(tail, "<@")) {
+			return false
+		}
+		// A nested class group marker inside the tail belongs to that group,
+		// not to a method lambda of the current group.
+		return !strings.Contains(tail, "~@")
+	}
+	return strings.HasPrefix(raw, "#*@") || strings.HasPrefix(raw, "#*#")
+}
+
+// buildLambdaCodeGraph collects method-id operands and definefunc/definemethod
+// definers from raw bytecode. It is the definition/reference ground truth for
+// deciding single-use and the lexical definition site of a lambda.
+func buildLambdaCodeGraph(f *abc.File, methods []*abc.Method) *lambdaCodeGraph {
+	g := &lambdaCodeGraph{
+		refs:     map[*abc.Method]map[uint32]int{},
+		refCount: map[uint32]int{},
+		definers: map[uint32][]*abc.Method{},
+		defCount: map[uint32]int{},
+	}
+	for _, m := range methods {
+		if m == nil || m.Code == nil || len(m.Code.Bytes) == 0 {
+			continue
+		}
+		g.hasCode = true
+		insts := isa.Decode(m.Code.Bytes)
+		for i := range insts {
+			in := &insts[i]
+			if in.Insn == nil {
+				continue
+			}
+			mn := baseMnemonic(in.Insn.Mnemonic)
+			isDef := mn == "definefunc" || mn == "definemethod"
+			for _, v := range in.Values {
+				if v.Kind != isa.ID || v.IDKind != "method" {
+					continue
+				}
+				off, ok := f.ResolveOffsetByIndex(m.ID, uint32(v.U))
+				if !ok {
+					continue
+				}
+				tm := f.MethodAt(off)
+				if tm == nil {
+					continue
+				}
+				id := tm.ID
+				if id == 0 {
+					id = off
+				}
+				if g.refs[m] == nil {
+					g.refs[m] = map[uint32]int{}
+				}
+				g.refs[m][id]++
+				g.refCount[id]++
+				if isDef {
+					g.definers[id] = append(g.definers[id], m)
+					g.defCount[id]++
+				}
+			}
+		}
+	}
+	return g
+}
+
+func collectGroupGlobals(f *abc.File, records []*abc.Class, cache *methodCache) map[string]bool {
+	globals := map[string]bool{}
+	for name := range builtinGlobalNames {
+		globals[name] = true
+	}
+	for _, c := range records {
+		if c == nil {
+			continue
+		}
+		if c.Name != "" && c.Name != "Anonymous" && validIdent(c.Name) && !isReservedWord(c.Name) {
+			globals[c.Name] = true
+		}
+		if md := f.ModuleDataForClass(c); md != nil {
+			for _, imp := range md.Imports {
+				if imp.LocalName != "" {
+					globals[imp.LocalName] = true
+				}
+			}
+			for _, slotName := range md.LocalExportNames() {
+				if slotName != "" {
+					globals[slotName] = true
+				}
+			}
+		}
+		layout := moduleLayoutForFile(f, c, false)
+		names := moduleClassMethodNames(c, layout)
+		for _, t := range layout.tops {
+			if t.named && t.method != nil {
+				if n, ok := names.lookup(t.method); ok && n != "" {
+					globals[n] = true
+				}
+			}
+		}
+		for i := range layout.groups {
+			if g := layout.groups[i]; g.name != "" && validIdent(g.name) {
+				globals[g.name] = true
+			}
+		}
+	}
+	for _, v := range collectModuleVars(f, records) {
+		if v != nil && v.name != "" {
+			globals[v.name] = true
+		}
+	}
+	return globals
+}
+
+var builtinGlobalNames = map[string]bool{
+	"Array": true, "ArrayBuffer": true, "BigInt": true, "Boolean": true,
+	"DataView": true, "Date": true, "Error": true, "EvalError": true,
+	"Float32Array": true, "Float64Array": true, "Function": true,
+	"Infinity": true, "Int16Array": true, "Int32Array": true, "Int8Array": true,
+	"JSON": true, "Map": true, "Math": true, "NaN": true, "Number": true,
+	"Object": true, "Promise": true, "Proxy": true, "RangeError": true,
+	"ReferenceError": true, "Reflect": true, "RegExp": true, "Set": true,
+	"String": true, "Symbol": true, "SyntaxError": true, "TypeError": true,
+	"URIError": true, "Uint16Array": true, "Uint32Array": true, "Uint8Array": true,
+	"Uint8ClampedArray": true, "WeakMap": true, "WeakSet": true,
+	"clearInterval": true, "clearTimeout": true, "console": true,
+	"decodeURI": true, "decodeURIComponent": true, "encodeURI": true,
+	"encodeURIComponent": true, "eval": true, "exports": true,
+	"globalThis": true, "isFinite": true, "isNaN": true, "module": true,
+	"parseFloat": true, "parseInt": true, "queueMicrotask": true,
+	"require": true, "setInterval": true, "setTimeout": true,
+	"structuredClone": true, "undefined": true,
+}
+
+func tryInlineLambda(f *abc.File, cand lambdaCandidate, records []*abc.Class,
+	methodInfo map[*abc.Method]lambdaMethodInfo,
+	allMethods []*abc.Method, cache *methodCache, globals map[string]bool,
+	graph *lambdaCodeGraph, nameCount map[string]int, arkuiRec map[*abc.Class]bool) {
+	lm := cand.m
+	le := cache.get(f, lm)
+	if le == nil || le.err != nil || le.res == nil {
+		return
+	}
+	// Determine the caller/definer and enforce single use.
+	var caller *abc.Method
+	if graph.hasCode {
+		if lm.ID == 0 {
+			return
+		}
+		if graph.defCount[lm.ID] != 1 || graph.refCount[lm.ID] != 1 {
+			return
+		}
+		defs := graph.definers[lm.ID]
+		if len(defs) != 1 || defs[0] == nil {
+			return
+		}
+		caller = defs[0]
+		if graph.refs[caller] == nil || graph.refs[caller][lm.ID] != 1 {
+			return
+		}
+		if graph.refs[lm] != nil && graph.refs[lm][lm.ID] > 0 {
+			return // recursive
+		}
+	} else {
+		// Synthetic test fixtures have no bytecode bytes. Fall back to a
+		// unique AST reference across the source group.
+		var refMethod *abc.Method
+		refs := 0
+		for _, m := range allMethods {
+			e := cache.get(f, m)
+			if e == nil || e.err != nil || e.res == nil {
+				continue
+			}
+			n := countNamedVarRefs(e.res.Stmts, cand.name)
+			if rawMentionsTarget(e.res.Stmts, cand.name) {
+				return
+			}
+			if n > 0 {
+				refs += n
+				refMethod = m
+			}
+		}
+		if refs != 1 || refMethod == nil {
+			return
+		}
+		caller = refMethod
+	}
+	if caller == nil || caller == lm {
+		return
+	}
+	if info, ok := methodInfo[caller]; ok {
+		if info.name == "initialRender" || info.name == "build" || arkuiRec[info.rec] {
+			return
+		}
+	}
+	ce := cache.get(f, caller)
+	if ce == nil || ce.err != nil || ce.res == nil {
+		return
+	}
+	w := cachedBodyRewrite(caller, ce)
+	// Verify the caller's rendering context.
+	callerHasThis := callerUsesThis(caller, ce, w)
+	rootEnv, rootOK := callerRootBindings(f, caller, ce, w)
+	if !rootOK {
+		return
+	}
+	state := &lambdaScanState{target: cand.name, w: w}
+	scanCallerStmts(caller, ce.res.Stmts, rootEnv, state)
+	if len(state.occ) != 1 {
+		return
+	}
+	occ := state.occ[0]
+	if occ.unsafe || !occ.directArg {
+		return
+	}
+	// In bytecode mode, ensure no other method mentions a unique synthetic
+	// name without a matching reference (which would leave a dangling name).
+	if graph.hasCode && nameCount[cand.name] == 1 {
+		for _, m := range allMethods {
+			if m == caller || m == lm {
+				continue
+			}
+			e := cache.get(f, m)
+			if e == nil || e.err != nil || e.res == nil {
+				continue
+			}
+			if countNamedVarRefs(e.res.Stmts, cand.name) > 0 || rawMentionsTarget(e.res.Stmts, cand.name) {
+				return
+			}
+		}
+	}
+	arrow, ok := buildInlinedArrow(f, caller, ce, w, callerHasThis, occ.env, lm, le, globals)
+	if !ok {
+		return
+	}
+	newStmts, replaced := replaceLambdaArg(ce.res.Stmts, cand.name, arrow)
+	if !replaced {
+		return
+	}
+	ce.res.Stmts = newStmts
+	// The caller's cached rewrite/types were derived from the old tree.
+	ce.rewrite = nil
+	ce.types = nil
+	if cache.inlined == nil {
+		cache.inlined = map[*abc.Method]bool{}
+	}
+	cache.inlined[lm] = true
+}
+
+func countNamedVarRefs(stmts []Stmt, name string) int {
+	n := 0
+	walkBody(stmts, func(e Expr) {
+		if v, ok := e.(*Var); ok && v.Name == name {
+			n++
+		}
+	}, nil)
+	return n
+}
+
+func rawMentionsTarget(stmts []Stmt, name string) bool {
+	found := false
+	walkBody(stmts, func(e Expr) {
+		switch x := e.(type) {
+		case *Raw:
+			if mentionsIdent(x.Text, name) {
+				found = true
+			}
+		case *ProtocolExpr:
+			if mentionsIdent(exprString(x), name) {
+				found = true
+			}
+		}
+	}, func(text string) {
+		if mentionsIdent(text, name) {
+			found = true
+		}
+	})
+	return found
+}
+
+func callerUsesThis(m *abc.Method, e *methodEntry, w bodyRewrite) bool {
+	if m == nil || e == nil || e.res == nil || isTopLevelModuleMethod(m) {
+		return false
+	}
+	for _, to := range w.renames {
+		if to == "this" {
+			if m.IsConstructor() {
+				return stmtsUseThis(e.res.Stmts)
+			}
+			return true
+		}
+	}
+	if len(w.aliases) > 0 {
+		if m.IsConstructor() {
+			return stmtsUseThis(e.res.Stmts)
+		}
+		return true
+	}
+	return stmtsUseThis(e.res.Stmts)
+}
+
+// callerRootBindings builds the caller's root lexical bindings translated to
+// the raw names present in the cached AST: rendered name -> raw name.
+func callerRootBindings(f *abc.File, m *abc.Method, e *methodEntry, w bodyRewrite) (map[string]string, bool) {
+	env := map[string]string{}
+	if argNames := methodArgNames(m); len(argNames) > 0 {
+		hidden := hiddenArgCount(m, len(argNames))
+		for i := range argNames {
+			if i < hidden {
+				continue
+			}
+			orig := argVarName(i)
+			rendered := orig
+			if r, ok := w.renames[orig]; ok {
+				rendered = r
+			}
+			if rendered == "this" || i == w.skipArg {
+				continue
+			}
+			env[rendered] = orig
+		}
+	}
+	for _, d := range e.res.Decls {
+		if d == "" || isArgVarName(d) || w.aliases[d] {
+			continue
+		}
+		if rendered := renameBinding(d, w.renames); rendered != "" && rendered != "this" {
+			env[rendered] = d
+		}
+	}
+	for raw, rendered := range w.renames {
+		if rendered == "this" || rendered == "" {
+			continue
+		}
+		if _, exists := env[rendered]; !exists {
+			env[rendered] = raw
+		}
+	}
+	return env, true
+}
+
+func methodArgNames(m *abc.Method) []string {
+	if m == nil || m.Code == nil || m.Code.NumArgs == 0 {
+		return nil
+	}
+	out := make([]string, int(m.Code.NumArgs))
+	for i := range out {
+		out[i] = argVarName(i)
+	}
+	return out
+}
+
+func cloneEnv(in map[string]string) map[string]string {
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+// scanCallerStmts records every reference to target in the caller AST with its
+// lexical environment. Only a bare Var in direct Call/New argument position can
+// be inlined; raw/opaque mentions and other positions fail closed.
+func scanCallerStmts(m *abc.Method, stmts []Stmt, rootEnv map[string]string, st *lambdaScanState) {
+	var scanExpr func(e Expr, direct bool, env map[string]string)
+	var scanStmts func(list []Stmt, env map[string]string)
+	use := func(name string, direct bool, env map[string]string) {
+		if name == st.target {
+			st.occ = append(st.occ, lambdaScanOcc{directArg: direct, env: cloneEnv(env)})
+		}
+	}
+	scanExpr = func(e Expr, direct bool, env map[string]string) {
+		if e == nil {
+			return
+		}
+		switch x := e.(type) {
+		case *Var:
+			use(x.Name, direct, env)
+		case *Raw:
+			if mentionsIdent(x.Text, st.target) {
+				st.occ = append(st.occ, lambdaScanOcc{unsafe: true})
+			}
+		case *ProtocolExpr:
+			if mentionsIdent(exprString(x), st.target) {
+				st.occ = append(st.occ, lambdaScanOcc{unsafe: true})
+			}
+			scanExpr(x.Target, false, env)
+		case *Prop:
+			scanExpr(x.Obj, false, env)
+		case *Index:
+			scanExpr(x.Obj, false, env)
+			scanExpr(x.Idx, false, env)
+		case *Call:
+			scanExpr(x.Callee, false, env)
+			for _, a := range x.Args {
+				scanExpr(a, true, env)
+			}
+		case *New:
+			scanExpr(x.Callee, false, env)
+			for _, a := range x.Args {
+				scanExpr(a, true, env)
+			}
+		case *Bin:
+			scanExpr(x.L, false, env)
+			scanExpr(x.R, false, env)
+		case *Un:
+			scanExpr(x.X, false, env)
+		case *Ternary:
+			scanExpr(x.Cond, false, env)
+			scanExpr(x.Then, false, env)
+			scanExpr(x.Else, false, env)
+		case *ObjectLit:
+			for _, f := range x.Fields {
+				scanExpr(f.Value, false, env)
+			}
+		case *ArrayLit:
+			for _, el := range x.Elems {
+				scanExpr(el, false, env)
+			}
+		case *Await:
+			scanExpr(x.X, false, env)
+		case *Cast:
+			scanExpr(x.X, false, env)
+		case *Arrow:
+			inner := cloneEnv(env)
+			for _, p := range x.Params {
+				if p != "" {
+					inner[p] = p
+				}
+			}
+			if x.Result != nil {
+				scanExpr(x.Result, false, inner)
+			}
+			scanStmts(x.Body, cloneEnv(inner))
+		}
+	}
+	scanStmts = func(list []Stmt, env map[string]string) {
+		for _, s := range list {
+			switch x := s.(type) {
+			case *Let:
+				scanExpr(x.Value, false, env)
+				if x.Decl && x.Name != "" {
+					if !st.w.aliases[x.Name] {
+						rendered := renameBinding(x.Name, st.w.renames)
+						if rendered != "" && rendered != "this" {
+							env[rendered] = x.Name
+						}
+					}
+				} else if !x.Decl {
+					use(x.Name, false, env)
+				}
+			case *Assign:
+				switch t := x.Target.(type) {
+				case *Var:
+					use(t.Name, false, env)
+				default:
+					scanExpr(x.Target, false, env)
+				}
+				scanExpr(x.Value, false, env)
+			case *ExprStmt:
+				scanExpr(x.Value, false, env)
+			case *Return:
+				scanExpr(x.Value, false, env)
+			case *Throw:
+				scanExpr(x.Value, false, env)
+			case *If:
+				scanExpr(x.Cond, false, env)
+				scanStmts(x.Then, cloneEnv(env))
+				scanStmts(x.Else, cloneEnv(env))
+			case *While:
+				scanExpr(x.Cond, false, env)
+				scanStmts(x.Body, cloneEnv(env))
+			case *DoWhile:
+				scanStmts(x.Body, cloneEnv(env))
+				scanExpr(x.Cond, false, env)
+			case *For:
+				inner := cloneEnv(env)
+				scanStmts(x.Init, inner)
+				scanExpr(x.Cond, false, inner)
+				scanStmts(x.Post, inner)
+				scanStmts(x.Body, cloneEnv(inner))
+			case *ForOf:
+				scanExpr(x.Iterable, false, env)
+				inner := cloneEnv(env)
+				if x.Decl != "" {
+					inner[x.Decl] = x.Decl
+				}
+				scanStmts(x.Body, inner)
+			case *Switch:
+				scanExpr(x.Discriminant, false, env)
+				for _, c := range x.Cases {
+					scanExpr(c.Value, false, env)
+					scanStmts(c.Body, cloneEnv(env))
+				}
+			case *Try:
+				scanStmts(x.Body, cloneEnv(env))
+				for _, c := range x.Catches {
+					inner := cloneEnv(env)
+					if c.Param != "" {
+						inner[c.Param] = c.Param
+					}
+					scanStmts(c.Body, inner)
+				}
+				scanStmts(x.Finally, cloneEnv(env))
+			case *RawStmt:
+				if mentionsIdent(x.Text, st.target) {
+					st.occ = append(st.occ, lambdaScanOcc{unsafe: true})
+				}
+			}
+		}
+	}
+	scanStmts(stmts, rootEnv)
+}
+
+// replaceLambdaArg replaces the unique direct call/new argument Var named
+// target with arrow. It returns a copy-on-write statement list.
+func replaceLambdaArg(stmts []Stmt, target string, arrow Expr) ([]Stmt, bool) {
+	var replExprCtx func(e Expr, direct bool) (Expr, bool)
+	var replStmtsCtx func([]Stmt) ([]Stmt, bool)
+	replExprCtx = func(e Expr, direct bool) (Expr, bool) {
+		if e == nil {
+			return e, false
+		}
+		if v, ok := e.(*Var); ok {
+			if v.Name == target {
+				if direct {
+					return arrow, true
+				}
+				return e, false
+			}
+			return e, false
+		}
+		switch x := e.(type) {
+		case *Prop:
+			o, changed := replExprCtx(x.Obj, false)
+			if !changed {
+				return e, false
+			}
+			return &Prop{Obj: o, Name: x.Name}, true
+		case *Index:
+			o, c1 := replExprCtx(x.Obj, false)
+			i, c2 := replExprCtx(x.Idx, false)
+			if !c1 && !c2 {
+				return e, false
+			}
+			return &Index{Obj: o, Idx: i}, true
+		case *Call:
+			callee, c := replExprCtx(x.Callee, false)
+			args := make([]Expr, len(x.Args))
+			changed := c
+			for i, a := range x.Args {
+				na, nc := replExprCtx(a, true)
+				args[i] = na
+				changed = changed || nc
+			}
+			if !changed {
+				return e, false
+			}
+			return &Call{Callee: callee, Args: args}, true
+		case *New:
+			callee, c := replExprCtx(x.Callee, false)
+			args := make([]Expr, len(x.Args))
+			changed := c
+			for i, a := range x.Args {
+				na, nc := replExprCtx(a, true)
+				args[i] = na
+				changed = changed || nc
+			}
+			if !changed {
+				return e, false
+			}
+			return &New{Callee: callee, Args: args}, true
+		case *Bin:
+			l, c1 := replExprCtx(x.L, false)
+			r, c2 := replExprCtx(x.R, false)
+			if !c1 && !c2 {
+				return e, false
+			}
+			return &Bin{Op: x.Op, L: l, R: r}, true
+		case *Un:
+			inner, c := replExprCtx(x.X, false)
+			if !c {
+				return e, false
+			}
+			return &Un{Op: x.Op, X: inner}, true
+		case *Ternary:
+			cond, c1 := replExprCtx(x.Cond, false)
+			then, c2 := replExprCtx(x.Then, false)
+			els, c3 := replExprCtx(x.Else, false)
+			if !c1 && !c2 && !c3 {
+				return e, false
+			}
+			return &Ternary{Cond: cond, Then: then, Else: els}, true
+		case *ObjectLit:
+			fields := make([]ObjectField, len(x.Fields))
+			changed := false
+			for i, f := range x.Fields {
+				nv, c := replExprCtx(f.Value, false)
+				fields[i] = ObjectField{Key: f.Key, Value: nv}
+				changed = changed || c
+			}
+			if !changed {
+				return e, false
+			}
+			return &ObjectLit{Fields: fields}, true
+		case *ArrayLit:
+			elems := make([]Expr, len(x.Elems))
+			changed := false
+			for i, el := range x.Elems {
+				ne, c := replExprCtx(el, false)
+				elems[i] = ne
+				changed = changed || c
+			}
+			if !changed {
+				return e, false
+			}
+			return &ArrayLit{Elems: elems, Spread: x.Spread}, true
+		case *Await:
+			inner, c := replExprCtx(x.X, false)
+			if !c {
+				return e, false
+			}
+			return &Await{X: inner}, true
+		case *Cast:
+			inner, c := replExprCtx(x.X, false)
+			if !c {
+				return e, false
+			}
+			return &Cast{X: inner, Type: x.Type}, true
+		case *Arrow:
+			if x.Result != nil {
+				nr, c := replExprCtx(x.Result, false)
+				if !c {
+					return e, false
+				}
+				cp := *x
+				cp.Result = nr
+				return &cp, true
+			}
+			nb, c := replStmtsCtx(x.Body)
+			if !c {
+				return e, false
+			}
+			cp := *x
+			cp.Body = nb
+			return &cp, true
+		}
+		return e, false
+	}
+	replStmtsCtx = func(list []Stmt) ([]Stmt, bool) {
+		var out []Stmt
+		changed := false
+		for i, s := range list {
+			var ns Stmt
+			sc := false
+			switch x := s.(type) {
+			case *Let:
+				nv, c := replExprCtx(x.Value, false)
+				if c {
+					sc = true
+					cp := *x
+					cp.Value = nv
+					ns = &cp
+				}
+			case *Assign:
+				nt, c1 := replExprCtx(x.Target, false)
+				nv, c2 := replExprCtx(x.Value, false)
+				if c1 || c2 {
+					sc = true
+					ns = &Assign{Target: nt, Value: nv}
+				}
+			case *ExprStmt:
+				nv, c := replExprCtx(x.Value, false)
+				if c {
+					sc = true
+					ns = &ExprStmt{Value: nv}
+				}
+			case *Return:
+				nv, c := replExprCtx(x.Value, false)
+				if c {
+					sc = true
+					ns = &Return{Value: nv}
+				}
+			case *Throw:
+				nv, c := replExprCtx(x.Value, false)
+				if c {
+					sc = true
+					ns = &Throw{Value: nv}
+				}
+			case *If:
+				nc, c1 := replExprCtx(x.Cond, false)
+				nt, c2 := replStmtsCtx(x.Then)
+				ne, c3 := replStmtsCtx(x.Else)
+				if c1 || c2 || c3 {
+					sc = true
+					ns = &If{Cond: nc, Then: nt, Else: ne}
+				}
+			case *While:
+				nc, c1 := replExprCtx(x.Cond, false)
+				nb, c2 := replStmtsCtx(x.Body)
+				if c1 || c2 {
+					sc = true
+					ns = &While{Cond: nc, Body: nb}
+				}
+			case *DoWhile:
+				nc, c1 := replExprCtx(x.Cond, false)
+				nb, c2 := replStmtsCtx(x.Body)
+				if c1 || c2 {
+					sc = true
+					ns = &DoWhile{Cond: nc, Body: nb}
+				}
+			case *For:
+				ni, c1 := replStmtsCtx(x.Init)
+				nc, c2 := replExprCtx(x.Cond, false)
+				np, c3 := replStmtsCtx(x.Post)
+				nb, c4 := replStmtsCtx(x.Body)
+				if c1 || c2 || c3 || c4 {
+					sc = true
+					ns = &For{Init: ni, Cond: nc, Post: np, Body: nb}
+				}
+			case *ForOf:
+				ni, c1 := replExprCtx(x.Iterable, false)
+				nb, c2 := replStmtsCtx(x.Body)
+				if c1 || c2 {
+					sc = true
+					ns = &ForOf{Decl: x.Decl, Key: x.Key, Iterable: ni, Body: nb}
+				}
+			case *Switch:
+				nd, c1 := replExprCtx(x.Discriminant, false)
+				cases := make([]SwitchCase, len(x.Cases))
+				cc := false
+				for i, scase := range x.Cases {
+					nv, c2 := replExprCtx(scase.Value, false)
+					nb, c3 := replStmtsCtx(scase.Body)
+					cases[i] = SwitchCase{Value: nv, Body: nb}
+					cc = cc || c2 || c3
+				}
+				if c1 || cc {
+					sc = true
+					ns = &Switch{Discriminant: nd, Cases: cases}
+				}
+			case *Try:
+				nb, c1 := replStmtsCtx(x.Body)
+				catches := make([]Catch, len(x.Catches))
+				cc := false
+				for i, c := range x.Catches {
+					ncb, c2 := replStmtsCtx(c.Body)
+					catches[i] = Catch{Type: c.Type, Param: c.Param, Body: ncb}
+					cc = cc || c2
+				}
+				nf, c3 := replStmtsCtx(x.Finally)
+				if c1 || cc || c3 {
+					sc = true
+					ns = &Try{Body: nb, Catches: catches, Finally: nf}
+				}
+			case *Comment, *Label, *Goto, *Break, *Continue, *RawStmt:
+			}
+			if sc {
+				if out == nil {
+					out = make([]Stmt, len(list))
+					copy(out, list[:i])
+				}
+				out[i] = ns
+				changed = true
+			} else if out != nil {
+				out[i] = s
+			}
+		}
+		if !changed {
+			return list, false
+		}
+		return out, true
+	}
+	res, changed := replStmtsCtx(stmts)
+	return res, changed
+}
+
+func lambdaHasUnsupported(stmts []Stmt) bool {
+	bad := false
+	forEachStmt(stmts, func(s Stmt) {
+		switch s.(type) {
+		case *RawStmt, *Label, *Goto:
+			bad = true
+		}
+	})
+	if bad {
+		return true
+	}
+	walkBody(stmts, func(e Expr) {
+		switch e.(type) {
+		case *Raw, *ProtocolExpr:
+			bad = true
+		}
+	}, nil)
+	return bad
+}
+
+func collectCaptureAliases(stmts []Stmt, decls []string) map[string]bool {
+	out := map[string]bool{}
+	walkBody(stmts, func(e Expr) {
+		if v, ok := e.(*Var); ok && strings.HasPrefix(v.Name, "$capture_") {
+			out[v.Name] = true
+		}
+	}, nil)
+	forEachStmt(stmts, func(s Stmt) {
+		if l, ok := s.(*Let); ok && strings.HasPrefix(l.Name, "$capture_") {
+			out[l.Name] = true
+		}
+	})
+	for _, d := range decls {
+		if strings.HasPrefix(d, "$capture_") {
+			out[d] = true
+		}
+	}
+	return out
+}
+
+func captureAliasesSafe(stmts []Stmt, aliases map[string]bool) bool {
+	if len(aliases) == 0 {
+		return true
+	}
+	safe := true
+	forEachStmt(stmts, func(s Stmt) {
+		switch x := s.(type) {
+		case *Let:
+			if aliases[x.Name] && !(x.Decl && x.Value == nil) {
+				safe = false
+			}
+		case *Assign:
+			if v, ok := x.Target.(*Var); ok && aliases[v.Name] {
+				safe = false
+			}
+		case *ForOf:
+			if aliases[x.Decl] {
+				safe = false
+			}
+		case *Try:
+			for _, c := range x.Catches {
+				if aliases[c.Param] {
+					safe = false
+				}
+			}
+		}
+	})
+	return safe
+}
+
+func dropCaptureDecls(stmts []Stmt, aliases map[string]bool) []Stmt {
+	if len(aliases) == 0 || len(stmts) == 0 {
+		return stmts
+	}
+	out := make([]Stmt, 0, len(stmts))
+	for _, s := range stmts {
+		switch x := s.(type) {
+		case *Let:
+			if aliases[x.Name] && x.Decl && x.Value == nil {
+				continue
+			}
+		case *If:
+			x.Then = dropCaptureDecls(x.Then, aliases)
+			x.Else = dropCaptureDecls(x.Else, aliases)
+		case *While:
+			x.Body = dropCaptureDecls(x.Body, aliases)
+		case *DoWhile:
+			x.Body = dropCaptureDecls(x.Body, aliases)
+		case *For:
+			x.Init = dropCaptureDecls(x.Init, aliases)
+			x.Post = dropCaptureDecls(x.Post, aliases)
+			x.Body = dropCaptureDecls(x.Body, aliases)
+		case *ForOf:
+			x.Body = dropCaptureDecls(x.Body, aliases)
+		case *Switch:
+			for i := range x.Cases {
+				x.Cases[i].Body = dropCaptureDecls(x.Cases[i].Body, aliases)
+			}
+		case *Try:
+			x.Body = dropCaptureDecls(x.Body, aliases)
+			for i := range x.Catches {
+				x.Catches[i].Body = dropCaptureDecls(x.Catches[i].Body, aliases)
+			}
+			x.Finally = dropCaptureDecls(x.Finally, aliases)
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+func decodeCaptureAlias(name string) (string, bool) {
+	const prefix = "$capture_"
+	if !strings.HasPrefix(name, prefix) {
+		return "", false
+	}
+	rest := name[len(prefix):]
+	if rest == "" {
+		return "", false
+	}
+	if i := strings.IndexByte(rest, '_'); i >= 0 {
+		suf := rest[i:]
+		if !validCaptureSlotSuffix(suf) {
+			return "", false
+		}
+		if rest[:i] == "value" {
+			// $capture_value_lXsY is lexResolver's explicit unknown slot alias.
+			return "", false
+		}
+		rest = rest[:i]
+	}
+	if rest == "" {
+		return "", false
+	}
+	var b strings.Builder
+	for i := 0; i < len(rest); {
+		c := rest[i]
+		if c == '$' {
+			if i+1 >= len(rest) {
+				return "", false
+			}
+			switch rest[i+1] {
+			case 'd':
+				b.WriteByte('_')
+				i += 2
+			case 's':
+				b.WriteByte('$')
+				i += 2
+			default:
+				return "", false
+			}
+			continue
+		}
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') {
+			return "", false
+		}
+		b.WriteByte(c)
+		i++
+	}
+	out := b.String()
+	if !validIdent(out) || isReservedWord(out) || out == "this" ||
+		strings.HasPrefix(out, "$") || out == "args" || out == "arguments" {
+		return "", false
+	}
+	return out, true
+}
+
+func validCaptureSlotSuffix(s string) bool {
+	if !(strings.HasPrefix(s, "_l") || strings.HasPrefix(s, "_e")) {
+		return false
+	}
+	rest := s[2:]
+	k := strings.IndexByte(rest, 's')
+	if k <= 0 || k == len(rest)-1 {
+		return false
+	}
+	for _, part := range []string{rest[:k], rest[k+1:]} {
+		for i := range part {
+			if part[i] < '0' || part[i] > '9' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func resolveCaptureAliasTarget(name string, caller *abc.Method, callerEnv map[string]string, callerHasThis bool) (string, bool) {
+	if raw, ok := callerEnv[name]; ok {
+		if raw == "this" {
+			if !callerHasThis {
+				return "", false
+			}
+		}
+		return raw, true
+	}
+	if name == "$capture_this" || strings.HasPrefix(name, "$capture_this_") || captureArgToken(name) == "a2" {
+		if !callerHasThis {
+			return "", false
+		}
+		return "this", true
+	}
+	src, ok := decodeCaptureAlias(name)
+	if !ok {
+		return "", false
+	}
+	if raw, ok := callerEnv[src]; ok {
+		if raw == "this" {
+			if !callerHasThis {
+				return "", false
+			}
+			return "this", true
+		}
+		return raw, true
+	}
+	if isArgVarName(src) && caller != nil && caller.Code != nil {
+		if _, ok := argIndex(src, int(caller.Code.NumArgs)); ok {
+			return src, true
+		}
+	}
+	return "", false
+}
+
+func isLambdaArgName(name string, n int) bool {
+	for i := 0; i < n; i++ {
+		if name == argVarName(i) {
+			return true
+		}
+	}
+	return false
+}
+
+func uniqueGenericParam(i int, used map[string]bool) string {
+	base := "p" + strconv.Itoa(i)
+	name := base
+	for suffix := 2; used[name] || isReservedWord(name) || name == "this" || isArgVarName(name); suffix++ {
+		name = fmt.Sprintf("%s_%d", base, suffix)
+	}
+	return name
+}
+
+func containsString(list []string, want string) bool {
+	for _, s := range list {
+		if s == want {
+			return true
+		}
+	}
+	return false
+}
+
+func trimArrowTrailingReturn(stmts []Stmt) []Stmt {
+	for len(stmts) > 0 {
+		r, ok := stmts[len(stmts)-1].(*Return)
+		if !ok || !isUndefinedReturn(r.Value) {
+			break
+		}
+		stmts = stmts[:len(stmts)-1]
+	}
+	return stmts
+}
+
+func isUndefinedReturn(e Expr) bool {
+	if e == nil {
+		return true
+	}
+	switch x := e.(type) {
+	case *Const:
+		return x.Text == "undefined"
+	case *Var:
+		return x.Name == "undefined"
+	}
+	return false
+}
+
+func analyzeLambdaFreeNames(stmts []Stmt, params, declNames []string) (map[string]bool, map[string]bool, bool) {
+	free := map[string]bool{}
+	boundFlat := map[string]bool{}
+	type scope map[string]bool
+	var scopes []scope
+	push := func() { scopes = append(scopes, scope{}) }
+	pop := func() { scopes = scopes[:len(scopes)-1] }
+	declare := func(name string) {
+		if name == "" {
+			return
+		}
+		boundFlat[name] = true
+		if len(scopes) > 0 {
+			scopes[len(scopes)-1][name] = true
+		}
+	}
+	isBound := func(name string) bool {
+		for i := len(scopes) - 1; i >= 0; i-- {
+			if scopes[i][name] {
+				return true
+			}
+		}
+		return false
+	}
+	record := func(name string) {
+		if name == "" {
+			return
+		}
+		if !isBound(name) {
+			free[name] = true
+		}
+	}
+	push()
+	seenParam := map[string]bool{}
+	for _, p := range params {
+		if p == "" {
+			continue
+		}
+		if seenParam[p] {
+			return nil, nil, false
+		}
+		seenParam[p] = true
+		declare(p)
+	}
+	for _, d := range declNames {
+		if d == "" {
+			continue
+		}
+		if seenParam[d] {
+			return nil, nil, false
+		}
+		declare(d)
+	}
+	var visitExpr func(e Expr)
+	var visitStmts func(list []Stmt)
+	visitExpr = func(e Expr) {
+		if e == nil {
+			return
+		}
+		switch x := e.(type) {
+		case *Var:
+			record(x.Name)
+		case *Prop:
+			visitExpr(x.Obj)
+		case *Index:
+			visitExpr(x.Obj)
+			visitExpr(x.Idx)
+		case *Call:
+			visitExpr(x.Callee)
+			for _, a := range x.Args {
+				visitExpr(a)
+			}
+		case *New:
+			visitExpr(x.Callee)
+			for _, a := range x.Args {
+				visitExpr(a)
+			}
+		case *Bin:
+			visitExpr(x.L)
+			visitExpr(x.R)
+		case *Un:
+			visitExpr(x.X)
+		case *Ternary:
+			visitExpr(x.Cond)
+			visitExpr(x.Then)
+			visitExpr(x.Else)
+		case *ObjectLit:
+			for _, f := range x.Fields {
+				visitExpr(f.Value)
+			}
+		case *ArrayLit:
+			for _, el := range x.Elems {
+				visitExpr(el)
+			}
+		case *Await:
+			visitExpr(x.X)
+		case *Cast:
+			visitExpr(x.X)
+		case *ProtocolExpr:
+			visitExpr(x.Target)
+		case *Arrow:
+			push()
+			for _, p := range x.Params {
+				declare(p)
+			}
+			if x.Result != nil {
+				visitExpr(x.Result)
+			}
+			visitStmts(x.Body)
+			pop()
+		}
+	}
+	visitStmts = func(list []Stmt) {
+		for _, s := range list {
+			switch x := s.(type) {
+			case *Let:
+				visitExpr(x.Value)
+				if x.Decl {
+					declare(x.Name)
+				} else {
+					record(x.Name)
+				}
+			case *Assign:
+				if v, ok2 := x.Target.(*Var); ok2 {
+					record(v.Name)
+				} else {
+					visitExpr(x.Target)
+				}
+				visitExpr(x.Value)
+			case *ExprStmt:
+				visitExpr(x.Value)
+			case *Return:
+				visitExpr(x.Value)
+			case *Throw:
+				visitExpr(x.Value)
+			case *If:
+				visitExpr(x.Cond)
+				push()
+				visitStmts(x.Then)
+				pop()
+				push()
+				visitStmts(x.Else)
+				pop()
+			case *While:
+				visitExpr(x.Cond)
+				push()
+				visitStmts(x.Body)
+				pop()
+			case *DoWhile:
+				push()
+				visitStmts(x.Body)
+				pop()
+				visitExpr(x.Cond)
+			case *For:
+				push()
+				visitStmts(x.Init)
+				visitExpr(x.Cond)
+				visitStmts(x.Post)
+				push()
+				visitStmts(x.Body)
+				pop()
+				pop()
+			case *ForOf:
+				visitExpr(x.Iterable)
+				push()
+				if x.Decl != "" {
+					declare(x.Decl)
+				}
+				visitStmts(x.Body)
+				pop()
+			case *Switch:
+				visitExpr(x.Discriminant)
+				push()
+				for _, c := range x.Cases {
+					visitExpr(c.Value)
+					visitStmts(c.Body)
+				}
+				pop()
+			case *Try:
+				push()
+				visitStmts(x.Body)
+				pop()
+				for _, c := range x.Catches {
+					push()
+					if c.Param != "" {
+						declare(c.Param)
+					}
+					visitStmts(c.Body)
+					pop()
+				}
+				push()
+				visitStmts(x.Finally)
+				pop()
+			}
+		}
+	}
+	visitStmts(stmts)
+	return free, boundFlat, true
+}
+
+func buildInlinedArrow(f *abc.File, caller *abc.Method, ce *methodEntry, w bodyRewrite,
+	callerHasThis bool, callerEnv map[string]string, lm *abc.Method, le *methodEntry,
+	globals map[string]bool) (*Arrow, bool) {
+	if lm == nil || lm.Code == nil || le == nil || le.res == nil {
+		return nil, false
+	}
+	if lambdaHasUnsupported(le.res.Stmts) {
+		return nil, false
+	}
+	lw := cachedBodyRewrite(lm, le)
+	if lw.skipArg >= 0 {
+		return nil, false
+	}
+	for _, to := range lw.renames {
+		if to == "this" {
+			return nil, false
+		}
+	}
+	stmts := le.res.Stmts
+	if len(lw.aliases) > 0 {
+		stmts = dropReceiverAliasStmts(stmts, lw.aliases)
+	}
+	stmts = renameStmts(stmts, lw.renames)
+
+	n := int(lm.Code.NumArgs)
+	hidden := hiddenArgCount(lm, n)
+	sourceCount := n - hidden
+	if sourceCount < 0 || sourceCount > 12 {
+		return nil, false
+	}
+	rawRefs := referencedNames(le.res.Stmts)
+	afterRefs := referencedNames(stmts)
+	usedNames := bodyIdentNames(le.res.Stmts)
+	usedNames["this"] = true
+	var params []string
+	if lw.realParams {
+		if len(lw.params) != sourceCount {
+			return nil, false
+		}
+		for _, p := range lw.params {
+			if p.name == "" || !validIdent(p.name) || isReservedWord(p.name) || strings.HasPrefix(p.name, "$") || isArgVarName(p.name) {
+				return nil, false
+			}
+			if containsString(params, p.name) {
+				return nil, false
+			}
+			params = append(params, p.name)
+		}
+	} else {
+		mapped := make([]string, sourceCount)
+		allMapped := sourceCount > 0
+		for i := range sourceCount {
+			raw := argVarName(hidden + i)
+			name := lw.renames[raw]
+			if name == "" || name == "this" || !validIdent(name) || isReservedWord(name) || strings.HasPrefix(name, "$") || isArgVarName(name) {
+				allMapped = false
+				continue
+			}
+			mapped[i] = name
+		}
+		if allMapped {
+			params = append(params, mapped...)
+		} else {
+			maxNeeded := -1
+			for i := range sourceCount {
+				raw := argVarName(hidden + i)
+				if rawRefs[raw] || (mapped[i] != "" && afterRefs[mapped[i]]) {
+					maxNeeded = i
+				}
+			}
+			if maxNeeded >= 0 {
+				for i := 0; i <= maxNeeded; i++ {
+					name := mapped[i]
+					if name == "" || usedNames[name] {
+						name = uniqueGenericParam(i, usedNames)
+					}
+					params = append(params, name)
+					usedNames[name] = true
+				}
+			}
+		}
+	}
+	// Ensure no duplicate or colliding parameter names.
+	for i, p := range params {
+		for j := 0; j < i; j++ {
+			if params[j] == p {
+				return nil, false
+			}
+		}
+	}
+	extraRenames := map[string]string{}
+	for i := 0; i < len(params) && i < sourceCount; i++ {
+		raw := argVarName(hidden + i)
+		if lw.renames[raw] == params[i] {
+			continue
+		}
+		extraRenames[raw] = params[i]
+	}
+	if len(extraRenames) > 0 {
+		stmts = renameStmts(stmts, extraRenames)
+	}
+	combinedRenames := map[string]string{}
+	for k, v := range lw.renames {
+		combinedRenames[k] = v
+	}
+	for k, v := range extraRenames {
+		combinedRenames[k] = v
+	}
+
+	aliasSet := collectCaptureAliases(stmts, le.res.Decls)
+	if !captureAliasesSafe(stmts, aliasSet) {
+		return nil, false
+	}
+	stmts = dropCaptureDecls(stmts, aliasSet)
+	var declNames []string
+	for _, d := range le.res.Decls {
+		if d == "" || aliasSet[d] || isLambdaArgName(d, n) {
+			continue
+		}
+		declNames = append(declNames, d)
+	}
+
+	// Apply the lambda's own metadata-proven casts before substituting its
+	// names into the caller's raw argument namespace.
+	mt := methodTypesForEntry(f, lm, le)
+	stmts = applyRewrittenCasts(f, lm, stmts, mt, combinedRenames)
+
+	free, boundFlat, ok := analyzeLambdaFreeNames(stmts, params, declNames)
+	if !ok {
+		return nil, false
+	}
+	for name := range free {
+		if boundFlat[name] {
+			return nil, false
+		}
+	}
+	// Parameter/local bindings must not collide with the caller's recoverable
+	// parameter names, otherwise invalidating and recomputing the caller's
+	// rewrite could lose source parameter recovery.
+	for name := range boundFlat {
+		if callerEnvReserved(name, caller, w, ce) {
+			return nil, false
+		}
+	}
+	names := make([]string, 0, len(free))
+	for name := range free {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	sub := map[string]string{}
+	targetOwner := map[string]string{}
+	for _, name := range names {
+		if name == "this" {
+			if !callerHasThis {
+				return nil, false
+			}
+			continue
+		}
+		if name == "arguments" || name == "args" {
+			return nil, false
+		}
+		if isLambdaArgName(name, n) {
+			return nil, false
+		}
+		if strings.HasPrefix(name, "$capture_") {
+			raw, pok := resolveCaptureAliasTarget(name, caller, callerEnv, callerHasThis)
+			if !pok {
+				return nil, false
+			}
+			if raw != "this" {
+				if boundFlat[raw] || containsString(params, raw) {
+					return nil, false
+				}
+				if prev, exists := targetOwner[raw]; exists && prev != name {
+					return nil, false
+				}
+				targetOwner[raw] = name
+			}
+			if raw != name {
+				sub[name] = raw
+			}
+			continue
+		}
+		if strings.HasPrefix(name, "$") {
+			return nil, false
+		}
+		if raw, exists := callerEnv[name]; exists {
+			if raw == "this" && !callerHasThis {
+				return nil, false
+			}
+			if raw != "this" {
+				if boundFlat[raw] || containsString(params, raw) {
+					return nil, false
+				}
+				if prev, exists := targetOwner[raw]; exists && prev != name {
+					return nil, false
+				}
+				targetOwner[raw] = name
+			}
+			if raw != name {
+				sub[name] = raw
+			}
+			continue
+		}
+		if globals[name] {
+			continue
+		}
+		return nil, false
+	}
+	if len(sub) > 0 {
+		stmts = renameStmts(stmts, sub)
+	}
+	if len(declNames) > 0 {
+		prefix := make([]Stmt, 0, len(declNames))
+		for _, d := range declNames {
+			prefix = append(prefix, &Let{Name: d, Type: le.res.DeclTypes[d], Decl: true})
+		}
+		combined := make([]Stmt, 0, len(prefix)+len(stmts))
+		combined = append(combined, prefix...)
+		combined = append(combined, stmts...)
+		stmts = combined
+	} else {
+		stmts = append([]Stmt(nil), stmts...)
+	}
+	async := stmtsHaveAwait(stmts)
+	stmts = trimArrowTrailingReturn(stmts)
+	arrow := &Arrow{Async: async, Params: params}
+	if len(stmts) == 1 {
+		if r, ok := stmts[0].(*Return); ok && r.Value != nil {
+			arrow.Result = r.Value
+			return arrow, true
+		}
+	}
+	arrow.Body = stmts
+	return arrow, true
+}
+
+// callerEnvReserved reports whether name is one of the caller's recovered
+// rendered parameter/alias names. Lambda bindings must stay disjoint from these
+// so recomputing the caller rewrite after mutation preserves parameter names.
+func callerEnvReserved(name string, caller *abc.Method, w bodyRewrite, ce *methodEntry) bool {
+	if name == "" || name == "$" {
+		return false
+	}
+	for raw, rendered := range w.renames {
+		if rendered == name {
+			return true
+		}
+		if raw == name {
+			return true
+		}
+	}
+	for _, p := range w.params {
+		if p.name == name {
+			return true
+		}
+	}
+	return false
+}

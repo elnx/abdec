@@ -346,6 +346,15 @@ func (c *scopeCheck) addExprReads(e Expr, out map[string]bool) {
 			c.addRawReads(v.Text, out)
 		}
 	})
+	// walkBody also reaches arrow bodies (forOfWalkExpr treats them as opaque).
+	walkBody([]Stmt{&ExprStmt{Value: e}}, func(x Expr) {
+		switch v := x.(type) {
+		case *Var:
+			out[v.Name] = true
+		case *Raw:
+			c.addRawReads(v.Text, out)
+		}
+	}, nil)
 }
 
 // addRawReads treats raw text as a mention of every declared name it contains

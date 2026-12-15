@@ -228,6 +228,12 @@ func conditionalUse(e Expr, name string) bool {
 		}
 	case *Await:
 		return conditionalUse(x.X, name)
+	case *Arrow:
+		// The arrow body runs later, so moving an effectful value into any
+		// reference there would delay evaluation.
+		if arrowCountUses(x, name) > 0 {
+			return true
+		}
 	}
 	return false
 }
@@ -340,6 +346,12 @@ func addUses(e Expr, out map[string]int) {
 		}
 	case *Await:
 		addUses(x.X, out)
+	case *Arrow:
+		arrowWalkExprs(x, func(inner Expr) {
+			if v, ok := inner.(*Var); ok {
+				out[v.Name]++
+			}
+		})
 	}
 }
 
@@ -467,6 +479,8 @@ func countUsesInExpr(e Expr, name string) int {
 		return n
 	case *Await:
 		return countUsesInExpr(x.X, name)
+	case *Arrow:
+		return arrowCountUses(x, name)
 	}
 	return 0
 }
@@ -586,6 +600,20 @@ func substExpr(e Expr, name string, repl Expr) Expr {
 		}
 	case *Await:
 		x.X = substExpr(x.X, name, repl)
+	case *Arrow:
+		if arrowBoundNames(x)[name] {
+			return e
+		}
+		cp := *x
+		if x.Result != nil {
+			cp.Result = substExpr(x.Result, name, repl)
+		} else {
+			cp.Body = make([]Stmt, len(x.Body))
+			for i, s := range x.Body {
+				cp.Body[i] = substStmt(s, name, repl)
+			}
+		}
+		return &cp
 	}
 	return e
 }

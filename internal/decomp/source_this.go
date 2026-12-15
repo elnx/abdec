@@ -616,6 +616,7 @@ func debugSourceComment(di *abc.DebugInfo) string {
 // (raw expressions and RawStmt) when rawFn is non-nil.
 func walkBody(stmts []Stmt, exprFn func(Expr), rawFn func(string)) {
 	var walkExpr func(Expr)
+	var walkStmts func([]Stmt)
 	walkExpr = func(e Expr) {
 		if e == nil {
 			return
@@ -656,9 +657,15 @@ func walkBody(stmts []Stmt, exprFn func(Expr), rawFn func(string)) {
 			}
 		case *Await:
 			walkExpr(x.X)
+		case *Cast:
+			walkExpr(x.X)
+		case *Arrow:
+			if x.Result != nil {
+				walkExpr(x.Result)
+			}
+			walkStmts(x.Body)
 		}
 	}
-	var walkStmts func([]Stmt)
 	walkStmts = func(list []Stmt) {
 		for _, s := range list {
 			switch x := s.(type) {
@@ -952,6 +959,32 @@ func renameExpr(e Expr, renames map[string]string) Expr {
 			return x
 		}
 		return &Await{X: inner}
+	case *Cast:
+		inner := renameExpr(x.X, renames)
+		if inner == x.X {
+			return x
+		}
+		return &Cast{X: inner, Type: x.Type}
+	case *Arrow:
+		if arrowHasBoundName(x, renames) {
+			return x
+		}
+		if x.Result != nil {
+			res := renameExpr(x.Result, renames)
+			if res == x.Result {
+				return x
+			}
+			cp := *x
+			cp.Result = res
+			return &cp
+		}
+		body := renameStmtList(x.Body, renames)
+		if sameStmtSlice(body, x.Body) {
+			return x
+		}
+		cp := *x
+		cp.Body = body
+		return &cp
 	}
 	return e
 }

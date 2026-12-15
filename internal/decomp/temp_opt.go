@@ -181,6 +181,8 @@ func optExprUses(e Expr, name string) int {
 		return n
 	case *Await:
 		return optExprUses(x.X, name)
+	case *Arrow:
+		return arrowCountUses(x, name)
 	}
 	return 0
 }
@@ -632,6 +634,20 @@ func substExprOpt(e Expr, name string, repl Expr) Expr {
 		}
 	case *Await:
 		x.X = substExprOpt(x.X, name, repl)
+	case *Arrow:
+		if arrowBoundNames(x)[name] {
+			return e
+		}
+		cp := *x
+		if x.Result != nil {
+			cp.Result = substExprOpt(x.Result, name, repl)
+		} else {
+			cp.Body = make([]Stmt, len(x.Body))
+			for i, s := range x.Body {
+				cp.Body[i] = substStmtOpt(s, name, repl)
+			}
+		}
+		return &cp
 	}
 	return e
 }

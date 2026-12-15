@@ -234,6 +234,12 @@ func tempCollectExpr(e Expr, stats map[string]*tempInfo, opaque *strings.Builder
 		}
 	case *Await:
 		tempCollectExpr(x.X, stats, opaque)
+	case *Arrow:
+		if x.Result != nil {
+			tempCollectExpr(x.Result, stats, opaque)
+		} else {
+			tempCollect(x.Body, stats, opaque)
+		}
 	}
 }
 
@@ -322,6 +328,12 @@ func tempWalkVars(e Expr, fn func(string)) {
 		}
 	case *Await:
 		tempWalkVars(x.X, fn)
+	case *Arrow:
+		arrowWalkExprs(x, func(inner Expr) {
+			if v, ok := inner.(*Var); ok {
+				fn(v.Name)
+			}
+		})
 	}
 }
 
@@ -758,6 +770,25 @@ func exprEqual(a, b Expr) bool {
 	case *Await:
 		y, ok := b.(*Await)
 		return ok && exprEqual(x.X, y.X)
+	case *Arrow:
+		y, ok := b.(*Arrow)
+		if !ok || x.Async != y.Async || len(x.Params) != len(y.Params) {
+			return false
+		}
+		for i := range x.Params {
+			if x.Params[i] != y.Params[i] {
+				return false
+			}
+		}
+		if !exprEqual(x.Result, y.Result) || len(x.Body) != len(y.Body) {
+			return false
+		}
+		for i := range x.Body {
+			if x.Body[i] != y.Body[i] {
+				return false
+			}
+		}
+		return true
 	}
 	return false
 }

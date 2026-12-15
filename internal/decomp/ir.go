@@ -23,7 +23,8 @@ func exprString(e Expr) string {
 type precedence int
 
 const (
-	precTernary precedence = iota + 1
+	precArrow precedence = iota + 1
+	precTernary
 	precOr
 	precAnd
 	precBitOr
