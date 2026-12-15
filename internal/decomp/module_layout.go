@@ -30,12 +30,18 @@ const (
 	moduleMethodTopAnon
 	moduleMethodGroupMethod
 	moduleMethodGroupCtor
+	moduleMethodEnum
 )
 
 type moduleMethodInfo struct {
 	kind     moduleMethodKind
 	groupKey string
 	ctorName string
+}
+
+type moduleEnumEntry struct {
+	method *abc.Method
+	name   string
 }
 
 type moduleClassGroup struct {
@@ -56,6 +62,7 @@ type moduleLayout struct {
 	record   *abc.Class
 	failSafe bool
 	tops     []moduleTopEntry
+	enums    []moduleEnumEntry
 	groups   []moduleClassGroup
 }
 
@@ -74,6 +81,50 @@ func moduleConstructorClassName(raw string) string {
 	return name
 }
 
+// validModuleGroupPrefix reports whether the text before a class-group "~@"
+// marker is a compiler-generated group prefix: a direct "#~@" group, the
+// older "#*~@" form, or a group nested in a top-level lambda ("#*@<n>...~@")
+// or generator helper ("#&@<n>...~@").
+func validModuleGroupPrefix(prefix string) bool {
+	if prefix == "#" || prefix == "#*" || prefix == "#&" {
+		return true
+	}
+	if len(prefix) < 4 || prefix[0] != '#' || (prefix[1] != '*' && prefix[1] != '&') || prefix[2] != '@' {
+		return false
+	}
+	for _, r := range prefix[3:] {
+		if r >= '0' && r <= '9' || r == '*' || r == '^' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// moduleGroupMarker parses a class-group marker "~@" out of a method name. key
+// is a stable group identity including its enclosing marker prefix so nested
+// groups in different lambdas never merge; tail is the text after the numeric
+// group index.
+func moduleGroupMarker(n string) (key, tail string, ok bool) {
+	i := strings.Index(n, "~@")
+	if i < 0 {
+		return "", "", false
+	}
+	prefix := n[:i]
+	if !validModuleGroupPrefix(prefix) {
+		return "", "", false
+	}
+	rest := n[i+2:]
+	j := 0
+	for j < len(rest) && !strings.ContainsRune("=><#*", rune(rest[j])) {
+		j++
+	}
+	if j == 0 {
+		return "", "", false
+	}
+	return prefix + "~@" + rest[:j], rest[j:], true
+}
+
 func parseModuleMethod(m *abc.Method) moduleMethodInfo {
 	if m == nil {
 		return moduleMethodInfo{kind: moduleMethodOrdinary}
@@ -82,32 +133,28 @@ func parseModuleMethod(m *abc.Method) moduleMethodInfo {
 	if methodNameSkipped(m) {
 		return moduleMethodInfo{kind: moduleMethodSkipped}
 	}
-	if i := strings.Index(n, "~@"); i >= 0 {
-		// The class-group marker is emitted after a leading '#' (direct class
-		// group) or '*' (class group nested in a top-level lambda).
-		if i == 0 || (n[i-1] != '#' && n[i-1] != '*') {
-			return moduleMethodInfo{kind: moduleMethodOrdinary}
+	if key, tail, ok := moduleGroupMarker(n); ok {
+		if strings.HasPrefix(tail, "=#") {
+			return moduleMethodInfo{kind: moduleMethodGroupCtor, groupKey: key, ctorName: moduleConstructorClassName(n)}
 		}
-		rest := n[i+2:]
-		j := 0
-		for j < len(rest) && !strings.ContainsRune("=><#*", rune(rest[j])) {
-			j++
+		if strings.HasPrefix(tail, "=@") {
+			// An anonymous "=@..." entry alongside a named constructor is a
+			// group lambda/field initializer, not the class constructor. A
+			// group with only anonymous entries still fails validation below.
+			return moduleMethodInfo{kind: moduleMethodGroupMethod, groupKey: key}
 		}
-		key := rest[:j]
-		if key == "" {
-			return moduleMethodInfo{kind: moduleMethodOrdinary}
-		}
-		tail := rest[j:]
-		if strings.HasPrefix(tail, "=#") || strings.HasPrefix(tail, "=") {
-			info := moduleMethodInfo{kind: moduleMethodGroupCtor, groupKey: key}
-			if strings.HasPrefix(tail, "=#") {
-				info.ctorName = moduleConstructorClassName(n)
-			}
-			return info
+		if strings.HasPrefix(tail, "=") {
+			return moduleMethodInfo{kind: moduleMethodGroupCtor, groupKey: key}
 		}
 		return moduleMethodInfo{kind: moduleMethodGroupMethod, groupKey: key}
 	}
 	switch {
+	case strings.HasPrefix(n, "#%#"):
+		raw := strings.TrimPrefix(n, "#%#")
+		if raw == "" || !validIdent(raw) || isReservedWord(raw) {
+			return moduleMethodInfo{kind: moduleMethodOrdinary}
+		}
+		return moduleMethodInfo{kind: moduleMethodEnum, ctorName: raw}
 	case strings.HasPrefix(n, "#*@"):
 		return moduleMethodInfo{kind: moduleMethodTopAnon}
 	case strings.HasPrefix(n, "#*#"):
@@ -162,6 +209,7 @@ func buildModuleLayout(c *abc.Class, refs map[uint32]map[uint32]bool) moduleLayo
 	}
 	layout := moduleLayout{record: c}
 	var tops []moduleTopEntry
+	var enums []moduleEnumEntry
 	groupsByKey := map[string]*moduleClassGroup{}
 	var groupOrder []string
 	failSafe := false
@@ -176,6 +224,8 @@ func buildModuleLayout(c *abc.Class, refs map[uint32]map[uint32]bool) moduleLayo
 			continue
 		case moduleMethodOrdinary:
 			failSafe = true
+		case moduleMethodEnum:
+			enums = append(enums, moduleEnumEntry{method: m, name: info.ctorName})
 		case moduleMethodTopNamed:
 			tops = append(tops, moduleTopEntry{method: m, named: true, reachable: true})
 		case moduleMethodTopAnon:
@@ -213,7 +263,7 @@ func buildModuleLayout(c *abc.Class, refs map[uint32]map[uint32]bool) moduleLayo
 	if failSafe {
 		return moduleLayout{record: c, failSafe: true}
 	}
-	if len(groups) == 0 && len(tops) == 0 && recordHasUserFields(c) {
+	if len(groups) == 0 && len(tops) == 0 && len(enums) == 0 && recordHasUserFields(c) {
 		return moduleLayout{record: c, failSafe: true}
 	}
 	for i := range groups {
@@ -224,6 +274,7 @@ func buildModuleLayout(c *abc.Class, refs map[uint32]map[uint32]bool) moduleLayo
 	}
 	markReachableTopLambdas(c, tops, groups, refs, false)
 	layout.tops = tops
+	layout.enums = enums
 	layout.groups = groups
 	return layout
 }
@@ -378,6 +429,9 @@ func moduleClassMethodNames(c *abc.Class, layout moduleLayout) methodNames {
 	for _, t := range layout.tops {
 		add(t.method, usedTop)
 	}
+	for _, e := range layout.enums {
+		add(e.method, usedTop)
+	}
 	for i := range layout.groups {
 		used := map[string]int{}
 		for _, m := range layout.groups[i].methods {
@@ -440,6 +494,333 @@ func stripInlineModuleExports(exports []abc.ModuleExport, inline map[string]bool
 	return out
 }
 
+// moduleEnumMember is one source-level enum member recovered from a compiler
+// "#%#Name" initializer method. value is the rendered constant expression.
+type moduleEnumMember struct {
+	name  string
+	value string
+}
+
+type moduleEnumDecl struct {
+	name    string
+	members []moduleEnumMember
+}
+
+type moduleEnumSymKind uint8
+
+const (
+	moduleEnumSymNone moduleEnumSymKind = iota
+	moduleEnumSymConst
+	moduleEnumSymArg
+)
+
+type moduleEnumValKind uint8
+
+const (
+	moduleEnumValOther moduleEnumValKind = iota
+	moduleEnumValNumber
+	moduleEnumValString
+	moduleEnumValBool
+)
+
+type moduleEnumSym struct {
+	kind    moduleEnumSymKind
+	valKind moduleEnumValKind
+	expr    Expr
+	str     string
+	arg     int
+}
+
+func moduleEnumConst(vk moduleEnumValKind, e Expr, str string) moduleEnumSym {
+	return moduleEnumSym{kind: moduleEnumSymConst, valKind: vk, expr: e, str: str}
+}
+
+// extractModuleEnum recovers a top-level enum declaration from a "#%#Name"
+// module method. The compiler lowers "enum Name { A = 1, ... }" to a static
+// initializer taking the enum object as its argument and assigning constant
+// properties (plus numeric reverse mappings). Only that exact side-effect-free
+// shape is accepted; ambiguous methods fail closed and are rendered as ordinary
+// functions instead.
+func extractModuleEnum(f *abc.File, m *abc.Method) (moduleEnumDecl, bool) {
+	var out moduleEnumDecl
+	if f == nil || m == nil || m.Code == nil || len(m.Code.Bytes) == 0 {
+		return out, false
+	}
+	info := parseModuleMethod(m)
+	if info.kind != moduleMethodEnum || info.ctorName == "" {
+		return out, false
+	}
+	insts := isa.Decode(m.Code.Bytes)
+	if len(insts) == 0 {
+		return out, false
+	}
+	for i := range insts {
+		if insts[i].Insn == nil || insts[i].Unknown {
+			return out, false
+		}
+	}
+	regs := map[uint32]moduleEnumSym{}
+	nv, na := uint32(0), uint32(0)
+	if m.Code != nil {
+		nv, na = m.Code.NumVRegs, m.Code.NumArgs
+	}
+	for i := uint32(0); i < na; i++ {
+		regs[nv+i] = moduleEnumSym{kind: moduleEnumSymArg, arg: int(i)}
+	}
+	var acc moduleEnumSym
+	members := []moduleEnumMember{}
+	seen := map[string]bool{}
+	objArg := -1
+	finished := false
+
+	recordStore := func(key, value moduleEnumSym) bool {
+		if key.kind != moduleEnumSymConst {
+			return false
+		}
+		if key.valKind != moduleEnumValString {
+			// Numeric enums receive a reverse mapping obj[value] = "NAME".
+			// It carries no new declaration and must name an existing member.
+			if value.kind == moduleEnumSymConst && value.valKind == moduleEnumValString && seen[value.str] {
+				return true
+			}
+			return false
+		}
+		name := key.str
+		if !validIdent(name) || isReservedWord(name) || seen[name] {
+			return false
+		}
+		if value.kind != moduleEnumSymConst {
+			return false
+		}
+		switch value.valKind {
+		case moduleEnumValNumber, moduleEnumValString, moduleEnumValBool:
+		default:
+			return false
+		}
+		seen[name] = true
+		members = append(members, moduleEnumMember{name: name, value: exprString(value.expr)})
+		return true
+	}
+
+	for i := range insts {
+		in := &insts[i]
+		mn := baseMnemonic(in.Insn.Mnemonic)
+		if finished {
+			if mn == "nop" {
+				continue
+			}
+			return moduleEnumDecl{}, false
+		}
+		if in.Insn.Jump || in.Insn.Return || isReturn(mn) {
+			if mn == "return" || mn == "returnundefined" {
+				finished = true
+				continue
+			}
+			return moduleEnumDecl{}, false
+		}
+		regList := regsOf(in)
+		imms := immsOf(in)
+		switch mn {
+		case "nop":
+		case "lda":
+			if len(regList) < 1 {
+				return moduleEnumDecl{}, false
+			}
+			acc = regs[regList[0]]
+		case "sta":
+			if len(regList) < 1 {
+				return moduleEnumDecl{}, false
+			}
+			if acc.kind == moduleEnumSymNone {
+				delete(regs, regList[0])
+			} else {
+				regs[regList[0]] = acc
+			}
+		case "mov":
+			if len(regList) < 2 {
+				return moduleEnumDecl{}, false
+			}
+			sym, ok := regs[regList[1]]
+			if !ok {
+				delete(regs, regList[0])
+			} else {
+				regs[regList[0]] = sym
+			}
+		case "ldai":
+			if len(imms) < 1 {
+				return moduleEnumDecl{}, false
+			}
+			acc = moduleEnumConst(moduleEnumValNumber, intExpr(imms[0].I), "")
+		case "fldai":
+			if len(imms) < 1 {
+				return moduleEnumDecl{}, false
+			}
+			acc = moduleEnumConst(moduleEnumValNumber, floatExpr(imms[0].F), "")
+		case "lda.str":
+			str, ok := moduleStringOperand(f, m, in)
+			if !ok {
+				return moduleEnumDecl{}, false
+			}
+			acc = moduleEnumConst(moduleEnumValString, stringExpr(str), str)
+		case "ldtrue":
+			acc = moduleEnumConst(moduleEnumValBool, boolExpr(true), "")
+		case "ldfalse":
+			acc = moduleEnumConst(moduleEnumValBool, boolExpr(false), "")
+		case "ldnull", "lda.null":
+			acc = moduleEnumConst(moduleEnumValOther, nullExpr(), "")
+		case "ldundefined", "lda.undefined":
+			acc = moduleEnumConst(moduleEnumValOther, undefinedExpr(), "")
+		case "ldnan":
+			acc = moduleEnumConst(moduleEnumValNumber, &Raw{Text: "NaN"}, "")
+		case "ldinfinity":
+			acc = moduleEnumConst(moduleEnumValNumber, &Raw{Text: "Infinity"}, "")
+		case "neg":
+			if acc.kind != moduleEnumSymConst || acc.valKind != moduleEnumValNumber {
+				return moduleEnumDecl{}, false
+			}
+			acc = moduleEnumConst(moduleEnumValNumber, &Un{Op: "-", X: acc.expr}, "")
+		case "stobjbyvalue", "definepropertybyvalue":
+			if len(regList) < 2 {
+				return moduleEnumDecl{}, false
+			}
+			obj := regs[regList[0]]
+			if obj.kind != moduleEnumSymArg {
+				return moduleEnumDecl{}, false
+			}
+			if objArg < 0 {
+				objArg = obj.arg
+			} else if objArg != obj.arg {
+				return moduleEnumDecl{}, false
+			}
+			if !recordStore(regs[regList[1]], acc) {
+				return moduleEnumDecl{}, false
+			}
+		case "stobjbyname", "definepropertybyname", "definefieldbyname":
+			if len(regList) < 1 {
+				return moduleEnumDecl{}, false
+			}
+			obj := regs[regList[0]]
+			if obj.kind != moduleEnumSymArg {
+				return moduleEnumDecl{}, false
+			}
+			if objArg < 0 {
+				objArg = obj.arg
+			} else if objArg != obj.arg {
+				return moduleEnumDecl{}, false
+			}
+			keyStr, ok := moduleStringOperand(f, m, in)
+			if !ok {
+				return moduleEnumDecl{}, false
+			}
+			key := moduleEnumConst(moduleEnumValString, stringExpr(keyStr), keyStr)
+			if !recordStore(key, acc) {
+				return moduleEnumDecl{}, false
+			}
+		case "returnundefined", "return":
+			finished = true
+		default:
+			return moduleEnumDecl{}, false
+		}
+	}
+	if !finished || objArg < 0 || len(members) == 0 {
+		return moduleEnumDecl{}, false
+	}
+	out.name = info.ctorName
+	out.members = members
+	return out, true
+}
+
+func renderModuleEnum(b *strings.Builder, name string, exported bool, decl moduleEnumDecl) {
+	if exported {
+		b.WriteString("export ")
+	}
+	fmt.Fprintf(b, "enum %s {\n", name)
+	for _, mem := range decl.members {
+		fmt.Fprintf(b, "  %s = %s,\n", mem.name, mem.value)
+	}
+	b.WriteString("}\n\n")
+}
+
+// moduleRecordClass returns the module record that owns a class-group view.
+func moduleRecordClass(f *abc.File, c *abc.Class) *abc.Class {
+	if c == nil {
+		return nil
+	}
+	if f != nil && c.ID != 0 {
+		if rec := f.ClassAt(c.ID); rec != nil {
+			return rec
+		}
+	}
+	return c
+}
+
+// moduleEnumMembersForClass recovers the member sets of all top-level enums
+// declared by the module record that owns c. Unrecognized "#%#" methods are
+// skipped so callers never treat an ambiguous initializer as an enum.
+func moduleEnumMembersForClass(f *abc.File, c *abc.Class) map[string]map[string]bool {
+	rec := moduleRecordClass(f, c)
+	if rec == nil {
+		return nil
+	}
+	var out map[string]map[string]bool
+	for _, m := range rec.Methods {
+		if m == nil || parseModuleMethod(m).kind != moduleMethodEnum {
+			continue
+		}
+		decl, ok := extractModuleEnum(f, m)
+		if !ok {
+			continue
+		}
+		members := make(map[string]bool, len(decl.members))
+		for _, mem := range decl.members {
+			members[mem.name] = true
+		}
+		if out == nil {
+			out = map[string]map[string]bool{}
+		}
+		out[decl.name] = members
+	}
+	return out
+}
+
+func moduleEnumMembersForMethod(f *abc.File, m *abc.Method) map[string]map[string]bool {
+	if f == nil || m == nil {
+		return nil
+	}
+	if rec := f.ClassAt(m.ClassID); rec != nil {
+		return moduleEnumMembersForClass(f, rec)
+	}
+	for _, c := range f.Classes {
+		if c == nil {
+			continue
+		}
+		for _, cm := range c.Methods {
+			if cm == m {
+				return moduleEnumMembersForClass(f, c)
+			}
+		}
+	}
+	return nil
+}
+
+// moduleEnumMemberType reports whether e references a member of a recovered
+// top-level enum and returns the enum name as the expression's source type.
+func moduleEnumMemberType(enums map[string]map[string]bool, e Expr) (string, bool) {
+	prop, ok := e.(*Prop)
+	if !ok || prop == nil {
+		return "", false
+	}
+	obj, ok := prop.Obj.(*Var)
+	if !ok || obj.Name == "" {
+		return "", false
+	}
+	members, ok := enums[obj.Name]
+	if !ok || !members[prop.Name] {
+		return "", false
+	}
+	return obj.Name, true
+}
+
 // renderModuleRecord renders one ABC record using its module layout.
 func renderModuleRecord(b *strings.Builder, f *abc.File, c *abc.Class, seen map[string]int, cache *methodCache, stats *groupBuild, exportedLocals map[string]bool, inlineExports map[string]bool) {
 	suppressMain := arkuiSuppressModuleMain(f, c, cache) || suppressModuleMainExtra(f, c, cache)
@@ -473,6 +854,28 @@ func renderModuleLayout(b *strings.Builder, f *abc.File, c *abc.Class, layout mo
 			inlineExports[name] = true
 		}
 	}
+	for _, e := range layout.enums {
+		name, ok := names.byPtr[e.method]
+		if !ok {
+			continue
+		}
+		exported := exportedLocals != nil && exportedLocals[name]
+		decl, isEnum := extractModuleEnum(f, e.method)
+		if !isEnum {
+			if skipScaffoldMethod(f, c, e.method, cache) || skipInlinedMethod(e.method, cache) {
+				continue
+			}
+			renderModuleFunction(b, f, e.method, name, exported, cache, stats)
+			if exported && inlineExports != nil {
+				inlineExports[name] = true
+			}
+			continue
+		}
+		renderModuleEnum(b, name, exported, decl)
+		if exported && inlineExports != nil {
+			inlineExports[name] = true
+		}
+	}
 	for i := range layout.groups {
 		g := &layout.groups[i]
 		view := *c
@@ -493,6 +896,9 @@ func renderModuleLayout(b *strings.Builder, f *abc.File, c *abc.Class, layout mo
 			stats.classes++
 		}
 		renderClass(b, f, &view, seen, cache, stats)
+		if g.name != "" && exportedLocals != nil && exportedLocals[g.name] && inlineExports != nil {
+			inlineExports[g.name] = true
+		}
 	}
 }
 

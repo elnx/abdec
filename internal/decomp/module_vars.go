@@ -33,11 +33,12 @@ func renderModuleVars(f *abc.File, classes []*abc.Class, cache *methodCache) str
 
 // modVarDecl is one recovered top-level module binding.
 type modVarDecl struct {
-	slot    int
-	name    string
-	typ     string
-	value   Expr
-	mutable bool
+	slot       int
+	name       string
+	typ        string
+	value      Expr
+	mutable    bool
+	moduleSlot bool
 }
 
 // modVarValue is the concrete scalar/literal value of a module slot. A nil
@@ -102,12 +103,20 @@ func collectModuleVars(f *abc.File, classes []*abc.Class) []*modVarDecl {
 // moduleVarsForFuncMain extracts slot names and concrete initializer values
 // from one func_main_0, then marks bindings written by class methods as let.
 func moduleVarsForFuncMain(f *abc.File, c *abc.Class, m *abc.Method) []*modVarDecl {
-	decls, names := moduleInitialDecls(f, m)
+	decls, names := moduleInitialDecls(f, c, m)
 	if len(decls) == 0 {
 		return nil
 	}
 	mutable := moduleMutableSlots(f, c, names, m)
+	moduleNames := moduleVarSlotNames(f, c)
+	mutableModule := moduleMutableModuleSlots(f, c, moduleNames, m)
 	for _, d := range decls {
+		if d.moduleSlot {
+			if mutableModule[d.slot] {
+				d.mutable = true
+			}
+			continue
+		}
 		if mutable[d.slot] {
 			d.mutable = true
 		}
@@ -119,8 +128,8 @@ func moduleVarsForFuncMain(f *abc.File, c *abc.Class, m *abc.Method) []*modVarDe
 // It only accepts the initial newlexenvwithname scope-names array and
 // concrete values created by literal instructions; assignments after control
 // flow or opaque values are skipped rather than guessed.
-func moduleInitialDecls(f *abc.File, m *abc.Method) ([]*modVarDecl, map[int]string) {
-	if f == nil || m == nil || m.Code == nil || len(m.Code.Bytes) == 0 {
+func moduleInitialDecls(f *abc.File, c *abc.Class, m *abc.Method) ([]*modVarDecl, map[int]string) {
+	if f == nil || c == nil || m == nil || m.Code == nil || len(m.Code.Bytes) == 0 {
 		return nil, nil
 	}
 	insts := isa.Decode(m.Code.Bytes)
@@ -139,23 +148,43 @@ func moduleInitialDecls(f *abc.File, m *abc.Method) ([]*modVarDecl, map[int]stri
 			break
 		}
 	}
-	if firstEnv < 0 || baseMnemonic(insts[firstEnv].Insn.Mnemonic) != "newlexenvwithname" {
+	if firstEnv < 0 {
 		return nil, nil
 	}
+	firstMnemonic := baseMnemonic(insts[firstEnv].Insn.Mnemonic)
 	for i := range firstEnv {
 		mn := baseMnemonic(insts[i].Insn.Mnemonic)
 		if insts[i].Insn.Jump || insts[i].Insn.Return || isReturn(mn) || mn == "throw" || mn == "rethrow" {
 			return nil, nil
 		}
 	}
-	names := lexEnvNamesFor(f, m, &insts[firstEnv])
-	if len(names) == 0 {
+	var names map[int]string
+	if firstMnemonic == "newlexenvwithname" {
+		names = lexEnvNamesFor(f, m, &insts[firstEnv])
+	}
+	guardNames := moduleLexSlotNames(f, c, m)
+	if firstMnemonic == "newlexenv" || len(names) == 0 {
+		names = guardNames
+	} else if len(guardNames) > 0 {
+		for slot, name := range guardNames {
+			if names[slot] == "" {
+				names[slot] = name
+			}
+		}
+	}
+	moduleNames := moduleVarSlotNames(f, c)
+	if len(names) == 0 && len(moduleNames) == 0 {
 		return nil, nil
 	}
+	declared := moduleDeclaredNames(c)
 
+	type moduleSlotKey struct {
+		module bool
+		slot   int
+	}
 	var (
 		order   []*modVarDecl
-		states  = map[int]*modVarSlotState{}
+		states  = map[moduleSlotKey]*modVarSlotState{}
 		regs    = map[uint32]modVarValue{}
 		acc     modVarValue
 		stack   []int
@@ -173,15 +202,19 @@ func moduleInitialDecls(f *abc.File, m *abc.Method) ([]*modVarDecl, map[int]stri
 	boolVal := func(e Expr) modVarValue { return modVarValue{expr: e, typ: "boolean"} }
 	anyVal := func(e Expr) modVarValue { return modVarValue{expr: e, typ: "any"} }
 
-	recordSlot := func(slot int, val modVarValue, conditional bool) {
+	recordSlot := func(module bool, slot int, val modVarValue, conditional bool) {
 		name := names[slot]
-		if name == "" || !validIdent(name) || isReservedWord(name) {
+		if module {
+			name = moduleNames[slot]
+		}
+		if name == "" || !validIdent(name) || isReservedWord(name) || declared[name] {
 			return
 		}
-		st := states[slot]
+		key := moduleSlotKey{module: module, slot: slot}
+		st := states[key]
 		if st == nil {
 			st = &modVarSlotState{}
-			states[slot] = st
+			states[key] = st
 		}
 		if st.decl != nil {
 			// A second store to a declared slot makes the module binding
@@ -196,7 +229,7 @@ func moduleInitialDecls(f *abc.File, m *abc.Method) ([]*modVarDecl, map[int]stri
 			st.blocked = true
 			return
 		}
-		d := &modVarDecl{slot: slot, name: name, typ: val.typ, value: val.expr}
+		d := &modVarDecl{slot: slot, name: name, typ: val.typ, value: val.expr, moduleSlot: module}
 		st.decl = d
 		order = append(order, d)
 	}
@@ -290,8 +323,15 @@ func moduleInitialDecls(f *abc.File, m *abc.Method) ([]*modVarDecl, map[int]stri
 			}
 			if idx := len(stack) - 1 - level; idx == 0 {
 				conditional := tainted || moduleProtectedOffset(m.Code.TryBlocks, in.Offset)
-				recordSlot(slot, value, conditional)
+				recordSlot(false, slot, value, conditional)
 			}
+		case "stmodulevar":
+			if len(imms) < 1 {
+				break
+			}
+			slot := int(imms[0].U)
+			conditional := tainted || moduleProtectedOffset(m.Code.TryBlocks, in.Offset)
+			recordSlot(true, slot, acc, conditional)
 		default:
 			moduleInvalidateWritten(in, regs)
 			if in.Insn.Acc == isa.AccOut || in.Insn.Acc == isa.AccInOut {
@@ -333,6 +373,196 @@ func moduleProtectedOffset(blocks []abc.TryBlock, off int) bool {
 		}
 	}
 	return false
+}
+
+// moduleDeclaredNames returns the source-level names of declarations rendered
+// by the module layout (top-level functions, enums, and class groups). Module
+// variable recovery must not duplicate those bindings from func_main_0 setup.
+func moduleDeclaredNames(c *abc.Class) map[string]bool {
+	if c == nil {
+		return nil
+	}
+	out := map[string]bool{}
+	for _, m := range c.Methods {
+		if m == nil {
+			continue
+		}
+		info := parseModuleMethod(m)
+		switch info.kind {
+		case moduleMethodEnum:
+			if info.ctorName != "" {
+				out[info.ctorName] = true
+			}
+		case moduleMethodTopNamed:
+			if name := methodDisplayName(m, map[string]int{}); name != "" {
+				out[name] = true
+			}
+		case moduleMethodGroupCtor:
+			if name := moduleConstructorClassName(m.Name); name != "" {
+				out[name] = true
+			}
+		}
+	}
+	return out
+}
+
+// moduleVarSlotNames maps module-variable indices to the local export names in
+// the record's module data. stmodulevar/ldlocalmodulevar indexes address this
+// table.
+func moduleVarSlotNames(f *abc.File, c *abc.Class) map[int]string {
+	if f == nil || c == nil {
+		return nil
+	}
+	md := f.ModuleDataForClass(c)
+	if md == nil {
+		return nil
+	}
+	out := map[int]string{}
+	for i, ex := range md.Exports {
+		name := ex.LocalName
+		if name == "" {
+			name = ex.ExportName
+		}
+		if name == "" || !validIdent(name) || isReservedWord(name) {
+			continue
+		}
+		out[i] = name
+	}
+	return out
+}
+
+// moduleLexSlotNames recovers source names for slots of the module lexical
+// environment from throw.undefinedifholewithname guards in the record's
+// methods. The closure graph identifies which captured-chain level is the
+// module environment; own lexical frames are excluded so unrelated locals
+// cannot rename a module binding.
+func moduleLexSlotNames(f *abc.File, c *abc.Class, main *abc.Method) map[int]string {
+	if f == nil || c == nil {
+		return nil
+	}
+	graph := moduleClosureGraph(f, c)
+	if graph == nil {
+		return nil
+	}
+	out := map[int]string{}
+	bad := map[int]bool{}
+	set := func(slot int, name string) {
+		if name == "" || !validIdent(name) || isReservedWord(name) || bad[slot] {
+			return
+		}
+		if prev := out[slot]; prev != "" && prev != name {
+			bad[slot] = true
+			delete(out, slot)
+			return
+		}
+		out[slot] = name
+	}
+	for _, m := range c.Methods {
+		if m == nil || m == main || m.Code == nil || len(m.Code.Bytes) == 0 {
+			continue
+		}
+		chain := graph.captures[m.ID]
+		if chain == nil {
+			continue
+		}
+		moduleLevel := -1
+		for lvl := range chain.levels {
+			seen := false
+			if lvl < len(chain.seen) && len(chain.seen[lvl]) > 0 {
+				seen = true
+			}
+			if len(chain.levels[lvl]) > 0 || seen {
+				moduleLevel = lvl
+			}
+		}
+		if moduleLevel < 0 {
+			continue
+		}
+		insts := isa.Decode(m.Code.Bytes)
+		for i := range insts {
+			in := &insts[i]
+			if in.Insn == nil || in.Unknown {
+				continue
+			}
+			if baseMnemonic(in.Insn.Mnemonic) != "ldlexvar" {
+				continue
+			}
+			imm := immsOf(in)
+			if len(imm) < 2 {
+				continue
+			}
+			level, slot := int(imm[0].U), int(imm[1].U)
+			depth, ok := lexUniqueOwnDepth(m, in.Offset)
+			if !ok || level < depth {
+				continue
+			}
+			if level-depth != moduleLevel {
+				continue
+			}
+			if name := moduleGuardNameAfter(f, m, insts, i); name != "" {
+				set(slot, name)
+			}
+		}
+	}
+	return out
+}
+
+// moduleGuardNameAfter returns the source binding name carried by a
+// throw.undefinedifholewithname that follows a captured-variable read through
+// only register transport instructions in the same straight-line block.
+func moduleGuardNameAfter(f *abc.File, m *abc.Method, insts []isa.Inst, idx int) string {
+	for j, n := idx+1, 0; j < len(insts) && n < 32; j, n = j+1, n+1 {
+		next := &insts[j]
+		if next.Insn == nil {
+			return ""
+		}
+		mn := baseMnemonic(next.Insn.Mnemonic)
+		if mn == "throw.undefinedifholewithname" {
+			name, ok := moduleStringOperand(f, m, next)
+			if ok {
+				return name
+			}
+			return ""
+		}
+		switch mn {
+		case "mov", "sta", "nop":
+			continue
+		}
+		return ""
+	}
+	return ""
+}
+
+// moduleMutableModuleSlots finds module-variable slots written by methods
+// other than the initializer. Such exported bindings must render as let rather
+// than const.
+func moduleMutableModuleSlots(f *abc.File, c *abc.Class, names map[int]string, skip *abc.Method) map[int]bool {
+	if c == nil || len(names) == 0 {
+		return nil
+	}
+	out := map[int]bool{}
+	for _, m := range c.Methods {
+		if m == nil || m == skip || m.Code == nil || len(m.Code.Bytes) == 0 {
+			continue
+		}
+		for _, in := range isa.Decode(m.Code.Bytes) {
+			if in.Insn == nil || in.Unknown {
+				continue
+			}
+			if baseMnemonic(in.Insn.Mnemonic) != "stmodulevar" {
+				continue
+			}
+			imm := immsOf(&in)
+			if len(imm) < 1 {
+				continue
+			}
+			slot := int(imm[0].U)
+			if names[slot] != "" {
+				out[slot] = true
+			}
+		}
+	}
+	return out
 }
 
 // moduleMutableSlots finds module slots written by methods of the class after

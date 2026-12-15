@@ -121,19 +121,11 @@ func isStaticInitializerMethod(m *abc.Method) bool {
 }
 
 func methodGroupKey(name string) string {
-	_, after, ok := strings.Cut(name, "~@")
+	key, _, ok := moduleGroupMarker(name)
 	if !ok {
 		return ""
 	}
-	rest := after
-	j := 0
-	for j < len(rest) && !strings.ContainsRune("=><#*", rune(rest[j])) {
-		j++
-	}
-	if j == 0 {
-		return ""
-	}
-	return rest[:j]
+	return key
 }
 
 func sameMethodGroup(a, b *abc.Method) bool {
@@ -219,11 +211,12 @@ func buildClassFieldPlan(f *abc.File, c *abc.Class, cache *methodCache, names me
 		}
 	}
 	// Static initializers provide static field declarations and initializers.
+	enumMembers := moduleEnumMembersForClass(f, c)
 	for _, m := range c.Methods {
 		if !isStaticInitializerMethod(m) {
 			continue
 		}
-		res := analyzeStaticInitializer(f, c, m, cache, names, c.Name)
+		res := analyzeStaticInitializer(f, c, m, cache, names, c.Name, enumMembers)
 		for _, a := range res.assigns {
 			field := plan.add(a.name, a.typ, accessStatic)
 			if res.pure {
@@ -344,7 +337,7 @@ func staticInitializerReceiverNames(m *abc.Method, stmts []Stmt) map[string]bool
 // assignments to static fields with representable initializers (plus comments
 // and a trivial return). When pure is true, every assignment can be emitted as
 // a field initializer and the method's effects are fully recovered.
-func analyzeStaticInitializer(f *abc.File, c *abc.Class, m *abc.Method, cache *methodCache, names methodNames, className string) staticInitResult {
+func analyzeStaticInitializer(f *abc.File, c *abc.Class, m *abc.Method, cache *methodCache, names methodNames, className string, enumMembers map[string]map[string]bool) staticInitResult {
 	res := staticInitResult{}
 	if m == nil || m.Code == nil {
 		res.pure = true
@@ -386,7 +379,7 @@ func analyzeStaticInitializer(f *abc.File, c *abc.Class, m *abc.Method, cache *m
 				continue
 			}
 			res.fields = append(res.fields, name)
-			initText, typ, lambda, ok := staticFieldInitExpr(f, c, m, cache, names, className, x.Value)
+			initText, typ, lambda, ok := staticFieldInitExpr(f, c, m, cache, names, className, enumMembers, x.Value)
 			if !ok {
 				pure = false
 				continue
@@ -434,9 +427,12 @@ func unquoteFieldKey(text string) string {
 	return ""
 }
 
-func staticFieldInitExpr(f *abc.File, c *abc.Class, owner *abc.Method, cache *methodCache, names methodNames, className string, value Expr) (string, string, *abc.Method, bool) {
+func staticFieldInitExpr(f *abc.File, c *abc.Class, owner *abc.Method, cache *methodCache, names methodNames, className string, enumMembers map[string]map[string]bool, value Expr) (string, string, *abc.Method, bool) {
 	if text, ok := literalInitializer(value); ok {
 		return text, fieldTypeForValue(value), nil, true
+	}
+	if typ, ok := moduleEnumMemberType(enumMembers, value); ok {
+		return exprString(value), typ, nil, true
 	}
 	if v, ok := value.(*Var); ok {
 		// A class-group lambda assigned to a static field is the source's
@@ -805,12 +801,18 @@ func constructorHoistInits(f *abc.File, m *abc.Method, cache *methodCache) (bool
 			if !ok || objName != "this" || seen[name] {
 				return false, nil
 			}
-			text, ok := literalInitializer(x.Value)
+			initText, ok := literalInitializer(x.Value)
+			typ := fieldTypeForValue(x.Value)
 			if !ok {
-				return false, nil
+				enumType, isEnum := moduleEnumMemberType(moduleEnumMembersForMethod(f, m), x.Value)
+				if !isEnum {
+					return false, nil
+				}
+				initText = exprString(x.Value)
+				typ = enumType
 			}
 			seen[name] = true
-			out = append(out, ctorFieldInit{name: name, typ: fieldTypeForValue(x.Value), initText: text})
+			out = append(out, ctorFieldInit{name: name, typ: typ, initText: initText})
 		default:
 			return false, nil
 		}
@@ -925,7 +927,7 @@ func isConsumedFieldLambda(f *abc.File, c *abc.Class, m *abc.Method, cache *meth
 		if sim == nil || !isStaticInitializerMethod(sim) || !sameMethodGroup(sim, m) {
 			continue
 		}
-		res := analyzeStaticInitializer(f, c, sim, cache, names, c.Name)
+		res := analyzeStaticInitializer(f, c, sim, cache, names, c.Name, moduleEnumMembersForClass(f, c))
 		if !res.pure {
 			continue
 		}

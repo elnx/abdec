@@ -1,6 +1,7 @@
 package decomp
 
 import (
+	"strconv"
 	"strings"
 
 	"github.com/elnx/abdec/internal/abc"
@@ -27,11 +28,78 @@ func suppressPureModuleMain(f *abc.File, c *abc.Class, cache *methodCache) bool 
 	return seen
 }
 
+type moduleMainContext struct {
+	f       *abc.File
+	c       *abc.Class
+	cache   *methodCache
+	layout  moduleLayout
+	lexVars map[int]*modVarDecl
+	byName  map[string]*modVarDecl
+	decls   map[string]bool
+	enums   map[string]bool
+}
+
+func newModuleMainContext(f *abc.File, c *abc.Class, m *abc.Method, cache *methodCache) *moduleMainContext {
+	ctx := &moduleMainContext{
+		f:       f,
+		c:       c,
+		cache:   cache,
+		lexVars: map[int]*modVarDecl{},
+		byName:  map[string]*modVarDecl{},
+		decls:   map[string]bool{},
+		enums:   map[string]bool{},
+	}
+	if c == nil {
+		return ctx
+	}
+	ctx.layout = buildModuleLayout(c, nil)
+	if !ctx.layout.failSafe {
+		names := moduleClassMethodNames(c, ctx.layout)
+		for _, t := range ctx.layout.tops {
+			if !t.named && !t.reachable {
+				continue
+			}
+			if name, ok := names.byPtr[t.method]; ok && name != "" {
+				ctx.decls[name] = true
+			}
+		}
+		for _, e := range ctx.layout.enums {
+			if name, ok := names.byPtr[e.method]; ok && name != "" {
+				ctx.decls[name] = true
+				if _, isEnum := extractModuleEnum(f, e.method); isEnum {
+					ctx.enums[name] = true
+				}
+			}
+		}
+		for i := range ctx.layout.groups {
+			if name := ctx.layout.groups[i].name; name != "" {
+				ctx.decls[name] = true
+			}
+		}
+	}
+	for _, d := range moduleVarsForFuncMain(f, c, m) {
+		if d == nil || d.name == "" {
+			continue
+		}
+		ctx.byName[d.name] = d
+		if !d.moduleSlot {
+			ctx.lexVars[d.slot] = d
+		}
+	}
+	return ctx
+}
+
+func (ctx *moduleMainContext) coversVarValue(name string, value Expr) bool {
+	d := ctx.byName[name]
+	return d != nil && d.value != nil && value != nil && exprString(d.value) == exprString(value)
+}
+
 func moduleMainStmtsPure(f *abc.File, c *abc.Class, m *abc.Method, cache *methodCache) bool {
 	stmts, _, ok := normalizedMethodStmts(f, m, cache)
 	if !ok {
 		return false
 	}
+	ctx := newModuleMainContext(f, c, m, cache)
 	for _, s := range stmts {
 		switch x := s.(type) {
 		case *Comment:
@@ -46,11 +114,21 @@ func moduleMainStmtsPure(f *abc.File, c *abc.Class, m *abc.Method, cache *method
 				return false
 			}
 		case *Assign:
-			if !moduleMainExportAssign(f, c, x) {
+			if moduleMainExportAssign(f, c, x) {
+				continue
+			}
+			if !ctx.assignRepresented(x) {
 				return false
 			}
 		case *ExprStmt:
-			if !moduleMainStaticInitCall(f, c, x.Value, cache) {
+			if moduleMainStaticInitCall(f, c, x.Value, cache) {
+				continue
+			}
+			if !ctx.enumInitCall(x.Value) {
+				return false
+			}
+		case *If:
+			if !ctx.enumInitIf(x) {
 				return false
 			}
 		case *RawStmt:
@@ -58,6 +136,207 @@ func moduleMainStmtsPure(f *abc.File, c *abc.Class, m *abc.Method, cache *method
 				continue
 			}
 			return false
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// assignRepresented recognizes compiler wiring whose effect is already present
+// in the rendered declarations: module constant initializers recovered by
+// module_vars.go, function/enum/class bindings stored in the module lexical
+// environment, and export placeholders for recovered enums/constants.
+func (ctx *moduleMainContext) assignRepresented(x *Assign) bool {
+	if x == nil {
+		return false
+	}
+	switch t := x.Target.(type) {
+	case *Prop:
+		obj, ok := t.Obj.(*Var)
+		if !ok || obj.Name != "exports" || t.Name == "" {
+			return false
+		}
+		if !moduleMainExportExists(ctx.f, ctx.c, t.Name) {
+			return false
+		}
+		if ctx.enums[t.Name] && (x.Value == nil || moduleIsUndefinedExpr(x.Value)) {
+			return true
+		}
+		if ctx.coversVarValue(t.Name, x.Value) {
+			return true
+		}
+		return false
+	case *Var:
+		if level, slot, ok := moduleLexSlotName(t.Name); ok && level == 0 {
+			if d := ctx.lexVars[slot]; d != nil && x.Value != nil && exprString(d.value) == exprString(x.Value) {
+				return true
+			}
+		}
+		if ctx.coversVarValue(t.Name, x.Value) {
+			return true
+		}
+		if v, ok := x.Value.(*Var); ok && ctx.decls[v.Name] {
+			return true
+		}
+		return false
+	}
+	return false
+}
+
+func moduleMainExportExists(f *abc.File, c *abc.Class, exportName string) bool {
+	if f == nil || c == nil {
+		return false
+	}
+	md := f.ModuleDataForClass(c)
+	if md == nil {
+		return false
+	}
+	for _, ex := range md.Exports {
+		if ex.Kind != "local" {
+			continue
+		}
+		if ex.ExportName == exportName || (ex.ExportName == "" && ex.LocalName == exportName) {
+			return true
+		}
+	}
+	return false
+}
+
+func moduleIsUndefinedExpr(e Expr) bool {
+	switch v := e.(type) {
+	case *Const:
+		return strings.TrimSpace(v.Text) == "undefined"
+	case *Var:
+		return v.Name == "undefined"
+	}
+	return false
+}
+
+func moduleLexSlotName(name string) (level, slot int, ok bool) {
+	rest, found := strings.CutPrefix(name, "$lex")
+	if !found {
+		return 0, 0, false
+	}
+	a, b, found := strings.Cut(rest, "_")
+	if !found {
+		return 0, 0, false
+	}
+	level, err := strconv.Atoi(a)
+	if err != nil {
+		return 0, 0, false
+	}
+	slot, err = strconv.Atoi(b)
+	if err != nil {
+		return 0, 0, false
+	}
+	return level, slot, true
+}
+
+func moduleTempName(name string) bool {
+	if strings.HasPrefix(name, "$") {
+		return true
+	}
+	if len(name) > 1 && name[0] == 'v' {
+		for _, r := range name[1:] {
+			if r < '0' || r > '9' {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func (ctx *moduleMainContext) enumInitCall(e Expr) bool {
+	call, ok := e.(*Call)
+	if !ok || call == nil {
+		return false
+	}
+	callee, ok := call.Callee.(*Var)
+	if !ok || !ctx.enums[callee.Name] {
+		return false
+	}
+	if len(call.Args) > 1 {
+		return false
+	}
+	if len(call.Args) == 1 {
+		arg, ok := call.Args[0].(*Var)
+		if !ok || !moduleTempName(arg.Name) {
+			return false
+		}
+	}
+	return true
+}
+
+func (ctx *moduleMainContext) enumInitIf(x *If) bool {
+	if x == nil {
+		return false
+	}
+	cond, ok := x.Cond.(*Var)
+	if !ok || !ctx.enums[cond.Name] {
+		return false
+	}
+	if len(x.Then) == 0 && len(x.Else) == 0 {
+		return false
+	}
+	if !ctx.enumInitBranch(x.Then, cond.Name) || !ctx.enumInitBranch(x.Else, cond.Name) {
+		return false
+	}
+	return true
+}
+
+func (ctx *moduleMainContext) enumInitBranch(stmts []Stmt, enumName string) bool {
+	for _, s := range stmts {
+		switch x := s.(type) {
+		case *Comment:
+			continue
+		case *Let:
+			if !moduleTempName(x.Name) {
+				return false
+			}
+			if x.Value == nil {
+				continue
+			}
+			if _, ok := literalInitializer(x.Value); !ok {
+				if v, ok := x.Value.(*Var); !ok || !moduleTempName(v.Name) {
+					return false
+				}
+			}
+		case *Assign:
+			switch t := x.Target.(type) {
+			case *Var:
+				if !moduleTempName(t.Name) {
+					return false
+				}
+				switch v := x.Value.(type) {
+				case *Var:
+					if v.Name != enumName && !moduleTempName(v.Name) {
+						return false
+					}
+				default:
+					if _, ok := literalInitializer(x.Value); !ok {
+						return false
+					}
+				}
+			case *Prop:
+				obj, ok := t.Obj.(*Var)
+				if !ok || obj.Name != "exports" || t.Name != enumName {
+					return false
+				}
+				if x.Value == nil {
+					continue
+				}
+				if _, ok := literalInitializer(x.Value); ok {
+					continue
+				}
+				if v, ok := x.Value.(*Var); ok && moduleTempName(v.Name) {
+					continue
+				}
+				return false
+			default:
+				return false
+			}
 		default:
 			return false
 		}
@@ -136,7 +415,7 @@ func moduleMainStaticInitCall(f *abc.File, c *abc.Class, e Expr, cache *methodCa
 		return false
 	}
 	names := classMethodNames(c)
-	res := analyzeStaticInitializer(f, c, sim, cache, names, className)
+	res := analyzeStaticInitializer(f, c, sim, cache, names, className, moduleEnumMembersForClass(f, c))
 	return res.pure
 }
 
