@@ -237,9 +237,7 @@ func (c *typeInfer) inferMethodReturnType(stmts []Stmt) string {
 				old := c.types
 				if len(narrow) > 0 {
 					merged := make(map[string]string, len(old)+len(narrow))
-					for k, v := range old {
-						merged[k] = v
-					}
+					maps.Copy(merged, old)
 					for k, v := range narrow {
 						if k != "" && v != "" && v != declAny {
 							merged[k] = v
@@ -294,9 +292,7 @@ func mergeNarrow(base, extra map[string]string) map[string]string {
 		return base
 	}
 	out := make(map[string]string, len(base)+len(extra))
-	for k, v := range base {
-		out[k] = v
-	}
+	maps.Copy(out, base)
 	for k, v := range extra {
 		if k == "" || v == "" || v == declAny {
 			continue

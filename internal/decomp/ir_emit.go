@@ -2,6 +2,7 @@ package decomp
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -186,8 +187,8 @@ func irPlanMaterialization(meth *irMethod) {
 	// later statement on that edge; the arm-end rule above is for acyclic
 	// joins. Processing in reverse definition order lets a later value in the
 	// same block relax first so the earlier check sees the final decisions.
-	for i := len(meth.Values) - 1; i >= 0; i-- {
-		v := meth.Values[i]
+	for _, v := range slices.Backward(meth.Values) {
+
 		if v == nil || !v.ordered || !v.materialize || v.Def == nil || v.Def.effect {
 			continue
 		}

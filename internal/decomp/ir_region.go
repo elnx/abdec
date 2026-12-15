@@ -11,6 +11,8 @@ package decomp
 // placed in that arm or, when the other arm is terminal, immediately after the
 // guard.
 
+import "slices"
+
 // planPhiSeeds reserves the accumulator Phi of each conditional join for a
 // seed binding. The outermost conditional that owns a join gets it, so the
 // binding is declared in the scope that contains every read and a nested
@@ -109,12 +111,7 @@ func (e *irEmitter) emitLeaf(i, next int) bool {
 		if b.Cond != nil {
 			return false
 		}
-		for _, in := range b.Insns {
-			if e.insnNeedsStmt(in) {
-				return false
-			}
-		}
-		return true
+		return !slices.ContainsFunc(b.Insns, e.insnNeedsStmt)
 	}
 	for _, in := range b.Insns {
 		if !e.emitInsn(in) {

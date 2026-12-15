@@ -212,10 +212,8 @@ func irDeadRemovable(in *irInsn) bool {
 	default:
 		return false
 	}
-	for _, a := range in.args {
-		if irValueOrdered(a) {
-			return false
-		}
+	if slices.ContainsFunc(in.args, irValueOrdered) {
+		return false
 	}
 	if irValueOrdered(in.recv) {
 		return false
@@ -231,12 +229,7 @@ func irPhiRemovable(phi *irPhi) bool {
 	if phi == nil || phi.Result == nil {
 		return true
 	}
-	for _, v := range phi.Incoming {
-		if irValueOrdered(v) {
-			return false
-		}
-	}
-	return true
+	return !slices.ContainsFunc(phi.Incoming, irValueOrdered)
 }
 
 // irPhiMarkers associates each Phi with the synthetic use instruction recorded

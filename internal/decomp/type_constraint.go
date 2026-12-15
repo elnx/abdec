@@ -1,6 +1,7 @@
 package decomp
 
 import (
+	"maps"
 	"strconv"
 	"strings"
 
@@ -311,9 +312,7 @@ func (c *typeInfer) collectWithTypes(stmts []Stmt, extra map[string]string) {
 	}
 	old := c.types
 	merged := make(map[string]string, len(old)+len(extra))
-	for name, typ := range old {
-		merged[name] = typ
-	}
+	maps.Copy(merged, old)
 	changed := false
 	for name, typ := range extra {
 		if name == "" || typ == "" || typ == declAny {

@@ -5,6 +5,8 @@ package decomp
 // accumulator, with preheader and backedge incoming values), and the loop
 // region code generator (while/for with break/continue edges).
 
+import "slices"
+
 // irPendingLoopPhi records one header Phi while its backedge incoming values
 // are still unknown. Preheader incoming values are filled immediately from the
 // already lifted entry edge; backedges are filled once every block exit state
@@ -314,12 +316,7 @@ func (e *irEmitter) loopHeaderInline(head *irBlock) bool {
 	if head == nil {
 		return false
 	}
-	for _, in := range head.Insns {
-		if e.insnNeedsStmt(in) {
-			return false
-		}
-	}
-	return true
+	return !slices.ContainsFunc(head.Insns, e.insnNeedsStmt)
 }
 
 // loopExitEdgeTrivial reports whether the loop-header exit edge carries no
@@ -605,11 +602,8 @@ func irOrderedLoopPhiSafe(meth *irMethod, v *irValue, def *irInsn) bool {
 	}
 	owner := -1
 	for _, b := range meth.Blocks {
-		for _, in := range b.Insns {
-			if in == def {
-				owner = b.Index
-				break
-			}
+		if slices.Contains(b.Insns, def) {
+			owner = b.Index
 		}
 		if owner >= 0 {
 			break
@@ -626,13 +620,7 @@ func irOrderedLoopPhiSafe(meth *irMethod, v *irValue, def *irInsn) bool {
 			continue
 		}
 		for _, phi := range b.Phis {
-			has := false
-			for _, incoming := range phi.Incoming {
-				if incoming == v {
-					has = true
-					break
-				}
-			}
+			has := slices.Contains(phi.Incoming, v)
 			if !has {
 				continue
 			}
