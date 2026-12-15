@@ -4,6 +4,8 @@
 
 // record: L_GLOBAL; (0x1e8)
 export class _GLOBAL {
+  title: string;
+
   create(): BetaModel {
     // source: structure_beta.ts:14
     return new BetaModel();

@@ -8,27 +8,48 @@ import (
 )
 
 // renderClassFields renders the field declarations at the top of a class.
-// It is the integration point for field/initializer recovery; the default
-// keeps the historical inferred-field behavior.
+// Declarations come from class metadata and from field assignments recovered
+// across constructors, static initializers and other methods. Initializers are
+// emitted only when their evaluation is provably safe to move to the field.
 func renderClassFields(b *strings.Builder, f *abc.File, c *abc.Class, cache *methodCache, names methodNames) {
-	fields := inferFields(f, c, cache)
-	for _, fl := range fields {
-		fmt.Fprintf(b, "  %s%s: %s;\n", fieldModifiers(fl.flags), fl.name, fl.typ)
+	plan := buildClassFieldPlan(f, c, cache, names)
+	for _, fl := range plan.fields {
+		if fl.hasInit {
+			fmt.Fprintf(b, "  %s%s: %s = %s;\n", fieldModifiers(fl.flags), fl.name, fl.typ, fl.init)
+		} else {
+			fmt.Fprintf(b, "  %s%s: %s;\n", fieldModifiers(fl.flags), fl.name, fl.typ)
+		}
 	}
-	if len(fields) > 0 {
+	if len(plan.fields) > 0 {
 		b.WriteByte('\n')
 	}
 }
 
 // suppressModuleMainExtra reports whether func_main_0 rendering can be omitted
-// beyond the ArkUI page plan (for example a pure exports/static-initializer
-// shell whose effects are represented elsewhere).
+// beyond the ArkUI page plan. It is true only when every statement is compiler
+// wiring whose effects are represented elsewhere: exports already rendered by
+// renderModuleExportLines, re-exported modules, or static initializers whose
+// assignments were fully recovered as field initializers.
 func suppressModuleMainExtra(f *abc.File, c *abc.Class, cache *methodCache) bool {
-	return false
+	return suppressPureModuleMain(f, c, cache)
 }
 
-// skipScaffoldMethod reports whether a compiler-generated class method should
-// be omitted from rendered output.
+// skipScaffoldMethod reports whether a compiler-generated method should be
+// omitted from rendered output: synthetic default constructors, constructors
+// whose field initializers were hoisted to declarations, and lambda methods
+// consumed as field initializers.
 func skipScaffoldMethod(f *abc.File, c *abc.Class, m *abc.Method, cache *methodCache) bool {
-	return false
+	if m == nil {
+		return false
+	}
+	if isStaticInitializerMethod(m) {
+		return true
+	}
+	if m.IsConstructor() {
+		if hoist, _ := constructorHoistInits(f, m, cache); hoist {
+			return true
+		}
+		return syntheticConstructor(f, m, cache)
+	}
+	return isConsumedFieldLambda(f, c, m, cache)
 }

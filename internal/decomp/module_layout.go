@@ -442,7 +442,8 @@ func stripInlineModuleExports(exports []abc.ModuleExport, inline map[string]bool
 
 // renderModuleRecord renders one ABC record using its module layout.
 func renderModuleRecord(b *strings.Builder, f *abc.File, c *abc.Class, seen map[string]int, cache *methodCache, stats *groupBuild, exportedLocals map[string]bool, inlineExports map[string]bool) {
-	layout := moduleLayoutForFile(f, c, arkuiSuppressModuleMain(f, c, cache))
+	suppressMain := arkuiSuppressModuleMain(f, c, cache) || suppressModuleMainExtra(f, c, cache)
+	layout := moduleLayoutForFile(f, c, suppressMain)
 	renderModuleLayout(b, f, c, layout, seen, cache, stats, exportedLocals, inlineExports)
 }
 
@@ -481,6 +482,13 @@ func renderModuleLayout(b *strings.Builder, f *abc.File, c *abc.Class, layout mo
 			view.Fields = nil
 		}
 		view.Methods = moduleGroupMethods(f, &view, cache)
+		// static_initializer methods are never emitted as methods, but field
+		// recovery needs them alongside the group's constructors and methods.
+		for _, m := range c.Methods {
+			if m != nil && isStaticInitializerMethod(m) && methodGroupKey(m.Name) == g.key {
+				view.Methods = append(view.Methods, m)
+			}
+		}
 		if stats != nil {
 			stats.classes++
 		}
@@ -496,46 +504,10 @@ func moduleGroupMethods(f *abc.File, view *abc.Class, cache *methodCache) []*abc
 	if view == nil || cache == nil {
 		return nil
 	}
-	if len(inferFields(f, view, cache)) > 0 {
-		return view.Methods
-	}
-	out := make([]*abc.Method, 0, len(view.Methods))
-	for _, m := range view.Methods {
-		if m != nil && moduleSyntheticDefaultConstructor(f, m, cache) {
-			continue
-		}
-		out = append(out, m)
-	}
-	return out
-}
-
-// moduleSyntheticDefaultConstructor reports whether m is clearly a
-// compiler-generated class-group constructor with an empty/default body.
-func moduleSyntheticDefaultConstructor(f *abc.File, m *abc.Method, cache *methodCache) bool {
-	if m == nil || !strings.Contains(m.Name, "~@") || moduleConstructorClassName(m.Name) == "" {
-		return false
-	}
-	e := cache.get(f, m)
-	if e == nil || e.err != nil || e.res == nil {
-		return false
-	}
-	if len(e.res.Decls) > 0 {
-		return false
-	}
-	for _, s := range e.res.Stmts {
-		switch x := s.(type) {
-		case *Comment:
-			continue
-		case *Return:
-			if moduleTrivialDefaultReturn(x.Value) {
-				continue
-			}
-			return false
-		default:
-			return false
-		}
-	}
-	return true
+	// Scaffolding suppression runs in renderClass after field recovery, so the
+	// full method list (including constructors and static_initializer methods)
+	// stays available to the field planner.
+	return view.Methods
 }
 
 func moduleTrivialDefaultReturn(e Expr) bool {

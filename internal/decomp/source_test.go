@@ -273,8 +273,10 @@ func TestMethodReferenceMatchesDefinition(t *testing.T) {
 	if strings.Contains(src, "class closure") {
 		t.Fatalf("pure function module emitted a synthetic class wrapper:\n%s", src)
 	}
-	if !strings.Contains(src, "exports.run = run;") {
-		t.Fatalf("reference does not match its definition:\n%s", src)
+	// The pure module wiring (including exports.run = run) is suppressed; the
+	// inline `export function run` above carries the export instead.
+	if strings.Contains(src, "$moduleMain") || strings.Contains(src, "exports.run = run;") {
+		t.Fatalf("pure module wiring was not suppressed:\n%s", src)
 	}
 	if strings.Contains(src, "$lambda") {
 		t.Fatalf("named function collapsed to a synthetic lambda name:\n%s", src)
