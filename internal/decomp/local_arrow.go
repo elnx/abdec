@@ -353,16 +353,21 @@ func reconstructLocalArrowsInGroup(f *abc.File, records []*abc.Class, methodInfo
 			continue
 		}
 		if pinfo, ok := methodInfo[parent]; !ok || pinfo.name == "" || methodNameSkipped(parent) ||
-			isTopLevelModuleMethod(parent) && strings.HasPrefix(parent.Name, "#*@") {
+			isTopLevelModuleMethod(parent) && !methodIsLambda(parent) {
+			// Named functions at module scope stay standalone; their nested
+			// function expressions are not local arrows of a class or closure
+			// method. Top-level lambda bodies (Promise executors) still get
+			// their local arrow bindings.
 			continue
 		}
 		if pinfo, ok := methodInfo[parent]; ok && (pinfo.name == "initialRender" || pinfo.name == "build") {
 			continue
 		}
-		if arkuiRec[methodInfo[parent].rec] && (arkuiBuilder[parent] || methodIsLambda(parent)) {
+		if arkuiRec[methodInfo[parent].rec] && arkuiBuilder[parent] {
 			// ArkUI builder/component lambdas are consumed by the page
 			// reconstruction pass; mutating their statement trees would make
-			// that parser fail closed.
+			// that parser fail closed. Ordinary callbacks and Promise
+			// executors inside a struct are safe to reconstruct into.
 			continue
 		}
 		if cache.inlined[parent] {
@@ -550,6 +555,7 @@ func processLocalArrowGroup(f *abc.File, parent *abc.Method, list []*localArrowC
 	parentHasThis := callerUsesThis(parent, pe, pw)
 	analysis := newLocalArrowAnalysis(pe, parent, pw)
 	env := localArrowParentEnv(parent, pe, pw, analysis)
+	capturedOwn := parentCapturedOwnNames(f, parent)
 
 	siblings := map[string]bool{}
 	var usable []*localArrowCand
@@ -577,7 +583,11 @@ func processLocalArrowGroup(f *abc.File, parent *abc.Method, list []*localArrowC
 		if !ok {
 			continue
 		}
-		if !placeLocalArrowPlan(analysis, p) {
+		if capturedOwn[p.cand.name] {
+			if !placeCapturedLocalArrowPlan(analysis, p) {
+				continue
+			}
+		} else if !placeLocalArrowPlan(analysis, p) {
 			continue
 		}
 		plans = append(plans, p)
@@ -936,6 +946,45 @@ func buildLocalArrowPlan(f *abc.File, parent *abc.Method, pe *methodEntry, pw bo
 	}
 	arrow.Body = stmts
 	return &localArrowPlan{cand: cand, arrow: arrow, required: required, deps: deps}, true
+}
+
+// parentCapturedOwnNames lists the parent method's own lexical locals that a
+// nested compiled lambda reads. Such a declaration must stay visible to the
+// nested closure, so its local arrow cannot be sunk into a branch that only
+// contains the direct reference.
+func parentCapturedOwnNames(f *abc.File, parent *abc.Method) map[string]bool {
+	out := map[string]bool{}
+	graph := methodClosureGraph(f, parent)
+	if graph == nil || parent == nil {
+		return out
+	}
+	for key := range graph.capturedSlots {
+		if key.method != parent.ID {
+			continue
+		}
+		if info, ok := graph.ownSlots[key]; ok && !info.bad && info.name != "" {
+			out[info.name] = true
+		}
+	}
+	return out
+}
+
+// placeCapturedLocalArrowPlan places a local arrow that a nested lambda
+// captures at the parent's root scope. Every binding it reads must also be
+// visible at that root; otherwise the reconstruction fails closed rather than
+// emitting a closure that cannot see the captured value.
+func placeCapturedLocalArrowPlan(analysis *parentScopeAnalysis, p *localArrowPlan) bool {
+	if analysis == nil || analysis.root == nil || p == nil {
+		return false
+	}
+	for raw := range p.required {
+		scopes := analysis.bindingScopes[raw]
+		if len(scopes) != 1 || scopes[0] != analysis.root {
+			return false
+		}
+	}
+	p.insertScope = analysis.root
+	return true
 }
 
 func placeLocalArrowPlan(analysis *parentScopeAnalysis, p *localArrowPlan) bool {

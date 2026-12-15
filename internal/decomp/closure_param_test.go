@@ -50,6 +50,46 @@ func TestClosureArgParamPropagation(t *testing.T) {
 		}
 	})
 
+	t.Run("receiver use keeps closure parameters", func(t *testing.T) {
+		outer := lexConcat(lexNewEnvWithName(4), lexLda(8), lexStLexVar(0, 0), lexDefineFunc(3), lexRet())
+		inner := lexConcat(lexLdLexVar(0, 0), lexRet())
+		f, c := lexSlotFixtureFile(t,
+			lexSlotFixtureMethod{name: "#~@1>#createAdapter", code: outer, numVRegs: 5, numArgs: 4},
+			lexSlotFixtureMethod{name: "#~@1>@2**#", code: inner, numVRegs: 2},
+		)
+		putString := func(off int, s string) {
+			f.Data[off] = byte(len(s)<<1 | 1)
+			copy(f.Data[off+1:], s)
+		}
+		putString(0x180, "type")
+		pos := 0x160
+		binary.LittleEndian.PutUint32(f.Data[pos:], 6)
+		pos += 4
+		putLit := func(tag byte, value uint32) {
+			f.Data[pos] = tag
+			binary.LittleEndian.PutUint32(f.Data[pos+1:], value)
+			pos += 5
+		}
+		putLit(0x02, 1)
+		putLit(0x05, 0x180)
+		putLit(0x02, 0)
+		binary.LittleEndian.PutUint32(f.Data[0x30:], 0x160)
+		graph := buildClosureGraph(f, c)
+		res := &Result{Stmts: []Stmt{
+			&Return{Value: &Call{
+				Callee: &Prop{Obj: varExpr("a2"), Name: "call"},
+				Args:   []Expr{intExpr(1), varExpr("$lambda")},
+			}},
+		}}
+		w := planBodyRewriteWithGraph(c.Methods[0], res, graph)
+		if !w.realParams || !strings.Contains(w.paramList(), "type: any") {
+			t.Fatalf("receiver-using method lost closure params: %q (real=%v)", w.paramList(), w.realParams)
+		}
+		if w.skipArg != 2 || w.renames["a2"] != "this" {
+			t.Fatalf("receiver rewrite missing: skip=%d renames=%v", w.skipArg, w.renames)
+		}
+	})
+
 	t.Run("nested guard name", func(t *testing.T) {
 		outer := lexConcat(lexNewEnv(1), lexLda(8), lexStLexVar(0, 0), lexDefineFunc(3), lexRet())
 		inner := lexConcat(lexLdLexVar(0, 0), lexSta(0), lexHoleGuard(0), lexRet())

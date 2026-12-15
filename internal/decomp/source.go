@@ -87,7 +87,7 @@ func (c *methodCache) get(f *abc.File, m *abc.Method) *methodEntry {
 		return e
 	}
 	c.mu.Unlock()
-	r, err := Method(f, m)
+	r, err := methodForCache(f, m)
 	e := &methodEntry{res: r, err: err, closure: methodClosureGraph(f, m)}
 	if r != nil {
 		mt := inferMethodTypes(f, m, r.Stmts, r.Decls)

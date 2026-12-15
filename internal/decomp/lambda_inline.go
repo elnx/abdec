@@ -104,6 +104,12 @@ func inlineLambdasInGroup(f *abc.File, classes []*abc.Class, cache *methodCache)
 			if m == nil || !anonymousLambdaMethod(m) {
 				continue
 			}
+			if graph.hasCode && len(graph.definers[m.ID]) == 1 &&
+				graph.definers[m.ID][0] != nil && methodNameSkipped(graph.definers[m.ID][0]) {
+				// Module initializer scaffolding lambdas stay standalone so the
+				// module-main suppression pass still recognizes the wiring.
+				continue
+			}
 			if arkuiRec[c] {
 				if arkuiBuilder[m] {
 					continue
@@ -119,7 +125,15 @@ func inlineLambdasInGroup(f *abc.File, classes []*abc.Class, cache *methodCache)
 			cands = append(cands, lambdaCandidate{m: m, rec: c, name: name})
 		}
 	}
+	depthMemo := map[*abc.Method]int{}
+	depthOf := func(m *abc.Method) int {
+		return lambdaNestingDepth(graph, m, depthMemo, map[*abc.Method]bool{})
+	}
 	sort.SliceStable(cands, func(i, j int) bool {
+		di, dj := depthOf(cands[i].m), depthOf(cands[j].m)
+		if di != dj {
+			return di > dj
+		}
 		if cands[i].rec.ID != cands[j].rec.ID {
 			return cands[i].rec.ID < cands[j].rec.ID
 		}
@@ -137,10 +151,19 @@ func inlineLambdasInGroup(f *abc.File, classes []*abc.Class, cache *methodCache)
 			nameCount[info.name]++
 		}
 	}
+	// Reconstruct named local arrows before inlining anonymous callbacks so a
+	// callback that calls a local arrow sees its binding in the parent AST.
+	reconstructLocalArrowsInGroup(f, records, methodInfo, allMethods, cache, globals, graph, arkuiRec, arkuiBuilder)
+	// Inline nested callbacks before the lambdas that define them. A lambda
+	// defined inside another lambda has a greater nesting depth; once the
+	// outer lambda is copied into its caller, later changes to the inner
+	// standalone body would no longer be visible.
 	for _, cand := range cands {
+		if cache.inlined[cand.m] {
+			continue
+		}
 		tryInlineLambda(f, cand, records, methodInfo, allMethods, cache, globals, graph, nameCount, arkuiRec)
 	}
-	reconstructLocalArrowsInGroup(f, records, methodInfo, allMethods, cache, globals, graph, arkuiRec, arkuiBuilder)
 }
 
 // anonymousLambdaMethod recognizes compiler-emitted anonymous arrow methods by
@@ -189,6 +212,34 @@ func anonymousLambdaMethod(m *abc.Method) bool {
 	return strings.HasPrefix(raw, "#*@") || strings.HasPrefix(raw, "#*#")
 }
 
+// lambdaNestingDepth counts how many lambda methods define m through the
+// definition graph. Methods defined by ordinary class/function methods have
+// depth one, so deeper nested callbacks are inlined first.
+func lambdaNestingDepth(graph *lambdaCodeGraph, m *abc.Method, memo map[*abc.Method]int, visiting map[*abc.Method]bool) int {
+	if m == nil {
+		return 0
+	}
+	if d, ok := memo[m]; ok {
+		return d
+	}
+	if visiting[m] {
+		return 0
+	}
+	visiting[m] = true
+	depth := 1
+	if graph != nil && graph.hasCode {
+		if defs := graph.definers[m.ID]; len(defs) == 1 && defs[0] != nil && defs[0] != m {
+			parent := defs[0]
+			if methodIsLambda(parent) {
+				depth = lambdaNestingDepth(graph, parent, memo, visiting) + 1
+			}
+		}
+	}
+	delete(visiting, m)
+	memo[m] = depth
+	return depth
+}
+
 // lambdaNeedsCaptureInline reports whether a lambda body carries compiler
 // capture cells that are worth resolving at the call site. ArkUI handler
 // lambdas without captures already render as readable standalone methods and
@@ -215,6 +266,9 @@ func lambdaNeedsCaptureInline(f *abc.File, m *abc.Method, cache *methodCache) bo
 		if l, ok := s.(*Let); ok && (strings.HasPrefix(l.Name, "$capture_") || strings.HasPrefix(l.Name, "$lex")) {
 			return true
 		}
+	}
+	if graph := methodClosureGraph(f, m); graph != nil && len(graph.capturedNames(m.ID)) > 0 {
+		return true
 	}
 	return false
 }
@@ -342,7 +396,7 @@ var builtinGlobalNames = map[string]bool{
 	"clearInterval": true, "clearTimeout": true, "console": true,
 	"decodeURI": true, "decodeURIComponent": true, "encodeURI": true,
 	"encodeURIComponent": true, "eval": true, "exports": true,
-	"globalThis": true, "isFinite": true, "isNaN": true, "module": true,
+	"getContext": true, "globalThis": true, "isFinite": true, "isNaN": true, "module": true,
 	"parseFloat": true, "parseInt": true, "queueMicrotask": true,
 	"require": true, "setInterval": true, "setTimeout": true,
 	"structuredClone": true, "undefined": true,
@@ -353,6 +407,9 @@ func tryInlineLambda(f *abc.File, cand lambdaCandidate, records []*abc.Class,
 	allMethods []*abc.Method, cache *methodCache, globals map[string]bool,
 	graph *lambdaCodeGraph, nameCount map[string]int, arkuiRec map[*abc.Class]bool) {
 	lm := cand.m
+	if cache.inlined[lm] {
+		return
+	}
 	le := cache.get(f, lm)
 	if le == nil || le.err != nil || le.res == nil {
 		return
@@ -509,6 +566,9 @@ func rawMentionsTarget(stmts []Stmt, name string) bool {
 func callerUsesThis(m *abc.Method, e *methodEntry, w bodyRewrite) bool {
 	if m == nil || e == nil || e.res == nil || isTopLevelModuleMethod(m) {
 		return false
+	}
+	if methodHasInstanceReceiver(m) {
+		return true
 	}
 	// A non-top-level lambda closes over its defining class instance's this
 	// even when its own body never mentions it (for example an ArkUI builder
@@ -1635,6 +1695,12 @@ func buildInlinedArrow(f *abc.File, caller *abc.Method, ce *methodEntry, w bodyR
 		}
 		if strings.HasPrefix(name, "$capture_") {
 			raw, pok := resolveCaptureAliasTarget(name, caller, callerEnv, callerHasThis)
+			if !pok {
+				if src, ok := decodeCaptureAlias(name); ok &&
+					callerAllowsCapturePassThrough(f, caller, ce, src) {
+					raw, pok = src, true
+				}
+			}
 			if !pok {
 				return nil, false
 			}

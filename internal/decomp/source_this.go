@@ -141,6 +141,9 @@ func planBodyRewriteWithGraph(m *abc.Method, r *Result, graph *closureGraph) bod
 			}
 			if safe {
 				for i := range hidden {
+					if i == recv {
+						continue
+					}
 					if refs[argVarName(i)] || raw[argVarName(i)] {
 						safe = false
 						break
@@ -455,6 +458,29 @@ func methodIsLambda(m *abc.Method) bool {
 		return true
 	}
 	return strings.Contains(n, ">@") || strings.Contains(n, "<@")
+}
+
+// methodHasInstanceReceiver reports whether m is an ordinary instance method
+// whose hidden receiver argument is available as this even when its own body
+// never mentions this. A nested lambda that captures the receiver still needs
+// the enclosing method to supply this.
+func methodHasInstanceReceiver(m *abc.Method) bool {
+	if m == nil || m.Code == nil || isTopLevelModuleMethod(m) || methodIsLambda(m) {
+		return false
+	}
+	if strings.Contains(m.Name, "<#") || strings.Contains(m.Name, "<@") {
+		return false
+	}
+	switch parseModuleMethod(m).kind {
+	case moduleMethodTopNamed, moduleMethodTopAnon, moduleMethodEnum, moduleMethodSkipped:
+		return false
+	case moduleMethodGroupMethod, moduleMethodGroupCtor:
+		return hiddenArgCount(m, int(m.Code.NumArgs)) == 3
+	}
+	if m.IsStatic() {
+		return false
+	}
+	return hiddenArgCount(m, int(m.Code.NumArgs)) == 3
 }
 
 // isTopLevelModuleMethod reports whether m is a top-level module function or

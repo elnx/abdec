@@ -555,3 +555,293 @@ func TestStandaloneCaptureInitFromOuterArg(t *testing.T) {
 		t.Fatalf("capture init alias leaked:\n%s", out)
 	}
 }
+
+func multiArgDebug(names ...string) *abc.DebugInfo {
+	d := &abc.DebugInfo{}
+	for i, name := range names {
+		d.Locals = append(d.Locals, abc.LocalVariable{Name: name, Register: int32(3 + i), Type: "any"})
+	}
+	return d
+}
+
+func withClassClosureGraph(fx lambdaFixture, graph *closureGraph, fn func()) {
+	entry := &classGraphEntry{}
+	entry.once.Do(func() { entry.graph = graph })
+	classGraphCache.Store(fx.c, entry)
+	defer classGraphCache.Delete(fx.c)
+	for _, e := range fx.cache.m {
+		if e != nil && e.closure == nil {
+			e.closure = graph
+		}
+	}
+	fn()
+}
+
+func TestClassMethodArrowCallbackCapturesParams(t *testing.T) {
+	caller := &abc.Method{
+		ID: 0x101, Name: "#~@0>#createAdapter",
+		Code: &abc.Code{NumArgs: 5},
+		DebugInfo: &abc.DebugInfo{Locals: []abc.LocalVariable{
+			{Name: "type", Register: 3, Type: "number"},
+			{Name: "configJson", Register: 4, Type: "string"},
+		}},
+	}
+	lambda := &abc.Method{ID: 0x102, Name: "$lambda", Code: &abc.Code{NumArgs: 4}, DebugInfo: argDebug("seq")}
+	c := &abc.Class{
+		ID:         0x100,
+		Descriptor: "Lentry/src/main/ets/util/AamTest;",
+		Name:       "AamClient",
+		Methods:    []*abc.Method{caller, lambda},
+	}
+	caller.ClassID = c.ID
+	lambda.ClassID = c.ID
+	f := &abc.File{Frozen: true, Classes: []*abc.Class{c}, ClassByID: map[uint32]*abc.Class{c.ID: c}}
+	cache := newMethodCache()
+	cache.m[caller] = &methodEntry{res: &Result{Stmts: []Stmt{
+		&Return{Value: &Call{
+			Callee: &Prop{Obj: varExpr("a2"), Name: "call"},
+			Args:   []Expr{intExpr(1), varExpr("$lambda")},
+		}},
+	}}}
+	cache.m[lambda] = &methodEntry{res: &Result{Stmts: []Stmt{
+		methodCallStmt("a3", "writeInt", varExpr("type")),
+		methodCallStmt("a3", "writeCStr", varExpr("configJson")),
+		&Return{},
+	}}}
+	fx := lambdaFixture{f: f, c: c, cache: cache}
+	graph := &closureGraph{argNames: map[uint32]map[int]string{
+		caller.ID: {3: "type", 4: "configJson"},
+	}}
+	withClassClosureGraph(fx, graph, func() {
+		prepareGroupRendering(f, []*abc.Class{c}, cache)
+	})
+	if !cache.inlined[lambda] {
+		t.Fatalf("class-method arrow callback was not inlined: %s", renderLambdaFixture(fx))
+	}
+	out := renderLambdaFixture(fx)
+	for _, want := range []string{
+		"createAdapter(type: number, configJson: string): any",
+		"this.call(1, (seq) => {",
+		"seq.writeInt(type);",
+		"seq.writeCStr(configJson);",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing class callback fragment %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "$lambda(") || strings.Contains(out, "this.call(1, $lambda)") {
+		t.Fatalf("class callback was not consumed:\n%s", out)
+	}
+}
+
+func TestPromiseExecutorChainedOuterLocals(t *testing.T) {
+	callerBody := []Stmt{
+		&Let{Name: "data", Decl: true, Value: &Call{Callee: &Prop{Obj: varExpr("MessageSequence"), Name: "create"}}},
+		&Let{Name: "reply", Decl: true, Value: &Call{Callee: &Prop{Obj: varExpr("MessageSequence"), Name: "create"}}},
+		&Return{Value: &Call{
+			Callee: &Prop{
+				Obj:  &New{Callee: varExpr("Promise"), Args: []Expr{varExpr("$lambda")}},
+				Name: "then",
+			},
+			Args: []Expr{varExpr("$lambda_4")},
+		}},
+	}
+	executor := []Stmt{
+		&ExprStmt{Value: &Call{
+			Callee: &Prop{
+				Obj: &Call{
+					Callee: &Prop{
+						Obj: &Call{
+							Callee: &Prop{Obj: varExpr("remote"), Name: "sendMessageRequest"},
+							Args:   []Expr{varExpr("data"), varExpr("reply")},
+						},
+						Name: "then",
+					},
+					Args: []Expr{varExpr("$lambda_2")},
+				},
+				Name: "catch",
+			},
+			Args: []Expr{varExpr("$lambda_3")},
+		}},
+		callStmt("a3", varExpr("data")),
+		&Return{},
+	}
+	thenBody := []Stmt{
+		&ExprStmt{Value: &Call{Callee: varExpr("resolve"), Args: []Expr{varExpr("data")}}},
+		&Return{},
+	}
+	catchBody := []Stmt{
+		&ExprStmt{Value: &Call{Callee: varExpr("resolve"), Args: []Expr{varExpr("reply")}}},
+		&Return{},
+	}
+	outerThen := []Stmt{
+		methodCallStmt("data", "reclaim"),
+		methodCallStmt("reply", "reclaim"),
+		&Return{Value: varExpr("a3")},
+	}
+	fx := newLocalArrowFixture(t, "callDownload", 4, callerBody, []localLambdaSpec{
+		{name: "$lambda", args: 4, body: executor, debug: argDebug("resolve")},
+		{name: "$lambda_2", args: 4, body: thenBody, debug: argDebug("result")},
+		{name: "$lambda_3", args: 4, body: catchBody, debug: argDebug("e")},
+		{name: "$lambda_4", args: 4, body: outerThen, debug: argDebug("o")},
+	})
+	caller := fx.c.Methods[0]
+	caller.DebugInfo = &abc.DebugInfo{Locals: []abc.LocalVariable{{Name: "remote", Register: 3, Type: "any"}}}
+	graph := &closureGraph{argNames: map[uint32]map[int]string{caller.ID: {3: "remote"}}}
+	withClassClosureGraph(fx, graph, func() {
+		prepareGroupRendering(fx.f, []*abc.Class{fx.c}, fx.cache)
+	})
+	for _, m := range fx.c.Methods[1:] {
+		if !fx.cache.inlined[m] {
+			t.Fatalf("Promise/chained lambda %q was not inlined:\n%s", m.Name, renderLambdaFixture(fx))
+		}
+	}
+	out := renderLambdaFixture(fx)
+	for _, want := range []string{
+		"let data = MessageSequence.create();",
+		"let reply = MessageSequence.create();",
+		"remote.sendMessageRequest(data, reply).then((result) => {",
+		"resolve(data);",
+		"}).catch((e) => {",
+		"resolve(reply);",
+		"data.reclaim();",
+		"reply.reclaim();",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing Promise/chained fragment %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "$lambda") {
+		t.Fatalf("lifted Promise lambda definition leaked:\n%s", out)
+	}
+}
+
+func TestTimerClosureCapturesOuterLocals(t *testing.T) {
+	callerBody := []Stmt{
+		&Let{Name: "done", Decl: true, Value: boolExpr(false)},
+		&Return{Value: &New{Callee: varExpr("Promise"), Args: []Expr{varExpr("$lambda")}}},
+	}
+	executor := []Stmt{
+		callStmt("a3", varExpr("ms")),
+		callStmt("setTimeout", varExpr("$lambda_2"), varExpr("ms")),
+		&Return{},
+	}
+	timer := []Stmt{
+		&If{
+			Cond: &Un{Op: "!", X: varExpr("done")},
+			Then: []Stmt{
+				&Assign{Target: varExpr("done"), Value: boolExpr(true)},
+				&ExprStmt{Value: &Call{
+					Callee: &Prop{Obj: varExpr("console"), Name: "log"},
+					Args: []Expr{&Bin{
+						Op: "+",
+						L:  &Bin{Op: "+", L: varExpr("label"), R: stringExpr(": timeout ")},
+						R:  varExpr("ms"),
+					}},
+				}},
+				callStmt("resolve", nullExpr()),
+			},
+		},
+		&Return{},
+	}
+	fx := newLocalArrowFixture(t, "raceTimeout", 6, callerBody, []localLambdaSpec{
+		{name: "$lambda", args: 4, body: executor, debug: argDebug("resolve")},
+		{name: "$lambda_2", args: 3, body: timer},
+	})
+	caller := fx.c.Methods[0]
+	caller.DebugInfo = &abc.DebugInfo{Locals: []abc.LocalVariable{
+		{Name: "p", Register: 3, Type: "any"},
+		{Name: "ms", Register: 4, Type: "number"},
+		{Name: "label", Register: 5, Type: "string"},
+	}}
+	exec := fx.c.Methods[1]
+	graph := &closureGraph{
+		argNames: map[uint32]map[int]string{
+			caller.ID: {3: "p", 4: "ms", 5: "label"},
+		},
+		captures: map[uint32]*lexCaptureChain{
+			exec.ID: {levels: []map[int]string{{0: "done", 1: "label", 2: "ms"}}},
+		},
+	}
+	withClassClosureGraph(fx, graph, func() {
+		prepareGroupRendering(fx.f, []*abc.Class{fx.c}, fx.cache)
+	})
+	for _, m := range fx.c.Methods[1:] {
+		if !fx.cache.inlined[m] {
+			t.Fatalf("timer closure lambda %q was not inlined:\n%s", m.Name, renderLambdaFixture(fx))
+		}
+	}
+	out := renderLambdaFixture(fx)
+	for _, want := range []string{
+		"raceTimeout(p: any, ms: number, label: string): Promise",
+		"let done = false;",
+		"new Promise((resolve) => {",
+		"setTimeout(() => {",
+		"if (!done) {",
+		"done = true;",
+		`console.log(label + ": timeout " + ms);`,
+		"resolve(null);",
+		"}, ms);",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing timer closure fragment %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "$lambda") {
+		t.Fatalf("lifted timer lambda definition leaked:\n%s", out)
+	}
+}
+
+func TestClassCallbackFailsClosedOnUnresolvedCapture(t *testing.T) {
+	caller := &abc.Method{ID: 0x101, Name: "#~@0>#createAdapter", Code: &abc.Code{NumArgs: 6}}
+	lambda := &abc.Method{ID: 0x102, Name: "$lambda", Code: &abc.Code{NumArgs: 4}, DebugInfo: argDebug("seq")}
+	c := &abc.Class{
+		ID:         0x100,
+		Descriptor: "Lentry/src/main/ets/util/AamTest;",
+		Name:       "AamClient",
+		Methods:    []*abc.Method{caller, lambda},
+	}
+	caller.ClassID = c.ID
+	lambda.ClassID = c.ID
+	f := &abc.File{Frozen: true, Classes: []*abc.Class{c}, ClassByID: map[uint32]*abc.Class{c.ID: c}}
+	cache := newMethodCache()
+	cache.m[caller] = &methodEntry{res: &Result{Stmts: []Stmt{
+		&Return{Value: &Call{
+			Callee: &Prop{Obj: varExpr("a2"), Name: "call"},
+			Args:   []Expr{intExpr(1), varExpr("$lambda")},
+		}},
+	}}}
+	cache.m[lambda] = &methodEntry{res: &Result{Stmts: []Stmt{
+		methodCallStmt("a3", "writeInt", varExpr("missingCapture")),
+		&Return{},
+	}}}
+	fx := lambdaFixture{f: f, c: c, cache: cache}
+	graph := &closureGraph{argNames: map[uint32]map[int]string{caller.ID: {3: "type"}}}
+	withClassClosureGraph(fx, graph, func() {
+		prepareGroupRendering(f, []*abc.Class{c}, cache)
+	})
+	if len(cache.inlined) != 0 {
+		t.Fatalf("unresolved capture callback was inlined: %v", cache.inlined)
+	}
+	out := renderLambdaFixture(fx)
+	if !strings.Contains(out, "$lambda") || !strings.Contains(out, "missingCapture") {
+		t.Fatalf("unresolved capture callback did not fail closed:\n%s", out)
+	}
+}
+
+func TestEmitCapturedLocalSurvivesCleanup(t *testing.T) {
+	d := &dctx{decls: map[string]bool{}, need: map[string]bool{}}
+	if !d.emitCapturedLocal("data", &Call{Callee: varExpr("create")}) {
+		t.Fatal("emitCapturedLocal rejected captured local")
+	}
+	d.emitCapturedLocal("data", varExpr("other"))
+	stmts := cleanup(d.stmts)
+	stmts = dropDeadLocalStores(stmts, d.decls)
+	if !d.need["data"] {
+		t.Fatalf("captured local declaration missing from need: %v", d.need)
+	}
+	got := StmtsToString(stmts)
+	if !strings.Contains(got, "data = create();") || !strings.Contains(got, "data = other;") {
+		t.Fatalf("captured local stores were dropped:\n%s", got)
+	}
+}

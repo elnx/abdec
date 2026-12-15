@@ -94,9 +94,13 @@ func (d *dctx) ownSlotCaptured(idx, slot int) bool {
 	return graph != nil && graph.isCapturedSlot(d.m.ID, off, slot)
 }
 
-// emitCapturedLocal emits a source-named local for a captured lexical slot.
-// The binding stays out of d.decls so dropDeadLocalStores treats it as a
-// cross-method capture rather than a dead in-method store.
+// emitCapturedLocal preserves a source-named local for a captured lexical
+// slot. The declaration is hoisted through d.need (not d.decls) and the value
+// is emitted as an assignment: cleanup drops unread pure `let` bindings and
+// dropDeadLocalStores drops stores for names in d.decls, while a captured
+// binding is read by another method's lambda rather than this method's AST.
+// Renderers declare d.need names at function entry, and lambda inlining treats
+// them as the captured local's bindings.
 func (d *dctx) emitCapturedLocal(name string, value Expr) bool {
 	if d == nil || name == "" {
 		return false
@@ -107,21 +111,35 @@ func (d *dctx) emitCapturedLocal(name string, value Expr) bool {
 	if d.capturedDecls == nil {
 		d.capturedDecls = map[string]bool{}
 	}
-	d.capturedDecls[name] = true
-	declared := false
-	for _, s := range d.stmts {
-		if l, ok := s.(*Let); ok && l.Name == name && l.Decl {
-			declared = true
-			break
+	if !d.capturedDecls[name] {
+		d.capturedDecls[name] = true
+		declared := false
+		for _, s := range d.stmts {
+			if l, ok := s.(*Let); ok && l.Name == name && l.Decl {
+				declared = true
+				break
+			}
+		}
+		if !declared && !d.decls[name] {
+			d.need[name] = true
+		}
+	} else if !d.decls[name] {
+		// A snapshot/restore of the emit state may have dropped an earlier need
+		// entry while the captured binding was still in use.
+		declared := false
+		for _, st := range d.stmts {
+			if l, ok := st.(*Let); ok && l.Name == name && l.Decl {
+				declared = true
+				break
+			}
+		}
+		if !declared {
+			d.need[name] = true
 		}
 	}
-	if declared {
-		if value != nil {
-			d.emit(&Assign{Target: varExpr(name), Value: value})
-		}
-		return true
+	if value != nil {
+		d.emit(&Assign{Target: varExpr(name), Value: value})
 	}
-	d.emit(&Let{Name: name, Value: value, Decl: true})
 	return true
 }
 
