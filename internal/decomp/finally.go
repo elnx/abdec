@@ -139,26 +139,32 @@ func (d *dctx) hasFinallySentinel(lo, hi int) bool {
 // were consumed. Handlers that are not finally dispatchers stay with the
 // regular catch construction.
 func (d *dctx) extractFinally(reg *tryRegion, base *env) ([]Stmt, map[int]bool) {
-	type finalizer struct {
+	type pendingFinalizer struct {
 		h   tryCatch
 		end int
 	}
-	var finalizers []finalizer
-	consumed := map[int]bool{}
-	for i, h := range reg.catches {
+	var finalizers []pendingFinalizer
+	for _, h := range reg.catches {
 		end, ok := d.finalizerSpan(h)
 		if !ok {
 			continue
 		}
-		consumed[i] = true
-		finalizers = append(finalizers, finalizer{h: h, end: end})
+		finalizers = append(finalizers, pendingFinalizer{h: h, end: end})
 	}
 	if len(finalizers) == 0 {
 		return nil, nil
 	}
 	var out []Stmt
+	consumed := map[int]bool{}
 	for _, f := range finalizers {
 		h := f.h
+		// Extraction temporarily emits the handler range so the finalizer
+		// body can be inspected and normalized. If normalization leaves a
+		// label or goto, the handler is shared with surrounding control flow
+		// and must stay a regular catch: moving the marker into finally would
+		// make its target unreachable or undefined. Restore the complete
+		// emission state in that case.
+		snap := d.snapshotEmitState()
 		d.handled[h.start] = true
 		saved := d.env
 		d.env = base.clone()
@@ -167,15 +173,76 @@ func (d *dctx) extractFinally(reg *tryRegion, base *env) ([]Stmt, map[int]bool) 
 			d.emitRange(h.start, f.end, nil)
 		})
 		d.env = saved
+		body = stripFinallyList(body)
+		if finallyBodyHasControlMarkers(body) || finallyBodyHasUnstructured(body) ||
+			finallyBodyHasException(body) || finallyBodyHasValueReturn(body) {
+			d.restoreEmitState(snap)
+			continue
+		}
 		for b := h.start; b < f.end && b < len(d.cfg.blocks); b++ {
 			d.emitted[b] = true
 		}
-		out = append(out, stripFinallyList(body)...)
+		for i, r := range reg.catches {
+			if sameCatch(r, h) {
+				consumed[i] = true
+			}
+		}
+		out = append(out, body...)
 	}
 	if len(out) > 0 && strings.Contains(StmtsToString(out), "$exception") {
 		d.need["$exception"] = true
 	}
 	return out, consumed
+}
+
+// finallyBodyHasControlMarkers reports whether a normalized finalizer body
+// contains an explicit label or goto. Those are continuation markers from the
+// surrounding method, not finally cleanup; keeping them inside finally would
+// make the corresponding goto target valid only inside the handler.
+func finallyBodyHasControlMarkers(stmts []Stmt) bool {
+	found := false
+	forEachStmt(stmts, func(s Stmt) {
+		switch s.(type) {
+		case *Label, *Goto:
+			found = true
+		}
+	})
+	return found
+}
+
+// finallyBodyHasUnstructured reports whether extraction left an unstructured
+// catch/jump marker inside the would-be finally body. That means the handler
+// range also owns unrelated control flow; keeping it as a catch is safer than
+// moving a partial catch into finally.
+func finallyBodyHasUnstructured(stmts []Stmt) bool {
+	found := false
+	forEachStmt(stmts, func(s Stmt) {
+		if c, ok := s.(*Comment); ok && strings.HasPrefix(c.Text, "unstructured") {
+			found = true
+		}
+	})
+	return found
+}
+
+// finallyBodyHasException rejects a would-be finalizer that still references
+// the catch binding. A source-level finally cannot see a catch parameter, so
+// such a body was a catch/continuation that the dispatcher heuristic mistook
+// for cleanup.
+func finallyBodyHasException(stmts []Stmt) bool {
+	return strings.Contains(StmtsToString(stmts), "$exception")
+}
+
+// finallyBodyHasValueReturn rejects a finalizer that returns a value. The
+// compiler's completion dispatcher returns only undefined; a value return means
+// the handler also owns a real catch/continuation path.
+func finallyBodyHasValueReturn(stmts []Stmt) bool {
+	found := false
+	forEachStmt(stmts, func(s Stmt) {
+		if r, ok := s.(*Return); ok && r.Value != nil && !undefinedConst(r.Value) {
+			found = true
+		}
+	})
+	return found
 }
 
 // stripFinallyList removes the compiler's finally bookkeeping from the
