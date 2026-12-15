@@ -14,6 +14,7 @@ func TestPostPassOrder(t *testing.T) {
 		"recoverShortCircuit",
 		"foldBranchValues",
 		"reduceTemps",
+		"dropDeadLocalStores",
 	}
 	passes := postPasses()
 	if len(passes) != len(want) {
