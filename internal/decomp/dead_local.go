@@ -1,6 +1,9 @@
 package decomp
 
-import "strings"
+import (
+	"slices"
+	"strings"
+)
 
 // dropDeadLocalStores removes stores to source-level locals that are never
 // read. The emitter materializes a register into its source name at merges and
@@ -100,12 +103,7 @@ func localUseCounts(stmts []Stmt) (reads, stores map[string]int) {
 // identifier. A plain substring test would match almost every short local name
 // and make the pass useless.
 func rawMentionsName(raw, name string) bool {
-	for _, tok := range identTokens(raw) {
-		if tok == name {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(identTokens(raw), name)
 }
 
 // localName reports whether name is a source local the pass may rewrite.
