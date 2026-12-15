@@ -22,10 +22,10 @@ var irBranchOps = map[string]bool{
 
 // irSupportedOps is the structured-IR whitelist. It names base mnemonics:
 // baseMnemonic strips wide./deprecated. prefixes. It covers instructions whose
-// lowering is a local expression or a local store, plus the branch mnemonics
-// the CFG-driven lifter consumes. Anything that needs a loop or try structure, a
-// lexical/sendable environment, or a runtime helper outside irSupportedRuntime
-// is rejected.
+// lowering is a local expression or a local store, lexical environment frame
+// management, plus the branch mnemonics the CFG-driven lifter consumes.
+// Anything that needs a try structure, a generator/async state machine, or a
+// runtime helper outside irSupportedRuntime is rejected.
 var irSupportedOps = func() map[string]bool {
 	m := map[string]bool{
 		"nop": true,
@@ -72,6 +72,9 @@ var irSupportedOps = func() map[string]bool {
 
 		"throw": true, "return": true, "returnundefined": true,
 		"supercallthisrange": true, "supercallrange": true,
+
+		"newlexenv": true, "newlexenvwithname": true, "poplexenv": true,
+		"ldlexvar": true, "stlexvar": true,
 	}
 	// Arithmetic, comparison, bitwise, shift and unary operators are shared
 	// with the emitter so the two backends cannot drift apart.
@@ -188,11 +191,12 @@ func irPrecheck(m *abc.Method) (string, bool) {
 }
 
 // irCheckCFG applies the structural support contract to a built CFG. A method
-// is accepted when it has no try table or handler, no lexical environment or
-// generator/async feature, every reachable block is structured by the region
-// tree with no opaque or try region, every opcode is whitelisted, and any
-// cycle is a reducible natural loop with at least one preheader. Natural loops
-// are allowed; irreducible cycles and self-loops fail closed.
+// is accepted when it has no try table or handler, no generator/async feature,
+// every reachable block is structured by the region tree with no opaque or try
+// region, every opcode is whitelisted, lexical environment frame stacks agree
+// at every block boundary, and any cycle is a reducible natural loop with at
+// least one preheader. Natural loops are allowed; irreducible cycles and
+// self-loops fail closed.
 func irCheckCFG(c *cfg, regions *region) (string, bool) {
 	if c == nil || len(c.blocks) == 0 {
 		return "no code", false
@@ -201,9 +205,10 @@ func irCheckCFG(c *cfg, regions *region) (string, bool) {
 		return "exception handlers", false
 	}
 	features := classifyCFG(c)
-	if features.Generator || features.Async || features.HasLexEnv {
-		return "generator/async/lex env", false
+	if features.Generator || features.Async {
+		return "generator/async", false
 	}
+	hasLex := false
 	for i, b := range c.blocks {
 		if !c.reachable[i] {
 			return "unreachable block", false
@@ -230,6 +235,9 @@ func irCheckCFG(c *cfg, regions *region) (string, bool) {
 			if !irSupportedMnemonic(in.Insn.Mnemonic) {
 				return "opcode " + in.Insn.Mnemonic, false
 			}
+			if irLexOpcode(baseMnemonic(in.Insn.Mnemonic)) {
+				hasLex = true
+			}
 			if !in.Insn.Jump {
 				continue
 			}
@@ -246,6 +254,11 @@ func irCheckCFG(c *cfg, regions *region) (string, bool) {
 			} else if baseMnemonic(in.Insn.Mnemonic) != "jmp" {
 				return "jump " + in.Insn.Mnemonic, false
 			}
+		}
+	}
+	if hasLex {
+		if _, ok := irLexFrameFlow(c); !ok {
+			return "lex env flow", false
 		}
 	}
 	if _, ok := buildIRLoopInfo(c); !ok {
@@ -318,6 +331,11 @@ type irLifter struct {
 	// loopPhis records the header Phis whose backedge incoming values are
 	// filled after every block exit state exists.
 	loopPhis []irPendingLoopPhi
+
+	// lex holds the prepared lexical frame stacks and cell bindings; frames is
+	// the current own-frame stack while lifting one block.
+	lex    *irLexInfo
+	frames []int
 }
 
 // liftIR lowers the method of d after the support check has passed. It returns
@@ -356,9 +374,21 @@ func liftIR(d *dctx) (*irMethod, bool) {
 		return nil, false
 	}
 	meth.Loops = loops
-	l := &irLifter{d: d, meth: meth, initial: map[uint32]*irValue{}}
+	var lex *irLexInfo
+	if d.features.HasLexEnv {
+		lex, ok = prepareIRLex(d, d.cfg)
+		if !ok {
+			return nil, false
+		}
+	}
+	l := &irLifter{d: d, meth: meth, initial: map[uint32]*irValue{}, lex: lex}
 	exits := make([]*irState, n)
 	for _, bi := range order {
+		if l.lex != nil && bi < len(l.lex.entry) {
+			l.frames = append([]int(nil), l.lex.entry[bi]...)
+		} else {
+			l.frames = nil
+		}
 		var entry *irState
 		if info := meth.Loops[bi]; info != nil {
 			entry, ok = l.loopHeaderState(bi, exits, info)
@@ -767,6 +797,56 @@ func (l *irLifter) lift(in *isa.Inst) bool {
 			return false
 		}
 		l.copyReg(regs[0], l.readReg(regs[1]))
+		return true
+	}
+
+	switch m {
+	case "newlexenv", "newlexenvwithname":
+		if len(l.frames) >= maxLexCaptureDepth {
+			return false
+		}
+		l.frames = append(l.frames, in.Offset)
+		// Both forms set acc to undefined, matching the legacy emitter.
+		l.acc = l.constValue(undefinedExpr())
+		return true
+	case "poplexenv":
+		if len(l.frames) > 0 {
+			l.frames = l.frames[:len(l.frames)-1]
+		}
+		// poplexenv leaves the accumulator unchanged.
+		return true
+	case "ldlexvar", "stlexvar":
+		if len(imms) < 2 || l.lex == nil {
+			return false
+		}
+		level, slot := int(imms[0].U), int(imms[1].U)
+		cell, ok := l.lex.lexCellForInstruction(l.frames, level, slot)
+		if !ok {
+			return false
+		}
+		if m == "ldlexvar" {
+			irin := l.add(irOpLexLoad, in)
+			irin.name = cell.name
+			irin.lexDecl = cell.declare
+			v := l.newValue()
+			v.ordered = true
+			l.bind(irin, v)
+			l.acc = v
+			return true
+		}
+		value := l.acc
+		if len(regs) > 0 {
+			// deprecated.stlexvar carries the value in a register.
+			value = l.readReg(regs[0])
+		}
+		if value == nil {
+			return false
+		}
+		irin := l.add(irOpLexStore, in)
+		irin.effect = true
+		irin.name = cell.name
+		irin.lexDecl = cell.declare
+		irin.use(value)
 		return true
 	}
 

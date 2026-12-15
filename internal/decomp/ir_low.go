@@ -76,6 +76,8 @@ const (
 	irOpStoreIndex  = "store.index"  // args[0][args[1]] = args[2]
 	irOpStoreGlobal = "store.global" // name = args[0]
 	irOpStoreModule = "store.module" // exports.name or $module[imm] = args[0]
+	irOpLexLoad     = "lex.load"     // read a lexical environment cell by name
+	irOpLexStore    = "lex.store"    // write a lexical environment cell by name
 	irOpThrow       = "throw"        // throw args[0]
 	irOpReturn      = "return"       // return args[0] (or nil)
 	irOpEffect      = "effect"       // expression statement with no value
@@ -104,6 +106,11 @@ type irInsn struct {
 	// reference. It is resolved to a name only at code generation; name and
 	// expr are the safe fallback for an unresolved reference.
 	entity *irEntity
+
+	// lexDecl marks a lexical cell name that code generation must declare
+	// (synthetic $lex/$capture cells and method-local own-frame cells). A
+	// captured source binding stays a free variable.
+	lexDecl bool
 
 	// src is the bytecode instruction this IR instruction was lifted from, or
 	// nil for synthetic instructions. It keeps diagnostics and tests attached
@@ -231,6 +238,19 @@ func (in *irInsn) fallbackValue(e Expr) {
 		return
 	}
 	in.expr = e
+}
+
+// irValueOrdered reports whether v evaluates in an observable order relative
+// to effects. A lexical slot read is always ordered: a captured closure may
+// mutate the cell across an intervening call or store.
+func irValueOrdered(v *irValue) bool {
+	if v == nil {
+		return false
+	}
+	if v.ordered {
+		return true
+	}
+	return v.Def != nil && v.Def.op == irOpLexLoad
 }
 
 // effectiveUses returns the uses of v after looking through register copies.

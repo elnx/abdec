@@ -654,7 +654,9 @@ func forOfDropDeadTempAssignsList(stmts []Stmt, counts map[string]int) []Stmt {
 	out := make([]Stmt, 0, len(stmts))
 	for _, s := range stmts {
 		if a, ok := s.(*Assign); ok {
-			if v, ok := a.Target.(*Var); ok && (forLooksLikeTemp(v.Name) || strings.HasPrefix(v.Name, "$")) &&
+			if v, ok := a.Target.(*Var); ok &&
+				!strings.HasPrefix(v.Name, "$lex") && !strings.HasPrefix(v.Name, "$capture") &&
+				(forLooksLikeTemp(v.Name) || strings.HasPrefix(v.Name, "$")) &&
 				counts[v.Name] == 0 && pureExpr(a.Value) {
 				continue
 			}

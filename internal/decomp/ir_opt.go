@@ -136,7 +136,7 @@ func irEliminateDead(meth *irMethod) {
 			if in == nil {
 				continue
 			}
-			if !in.effect && (in.result == nil || !in.result.ordered) {
+			if !in.effect && (in.result == nil || !irValueOrdered(in.result)) {
 				continue
 			}
 			for _, a := range in.args {
@@ -193,12 +193,18 @@ func irDeadRemovable(in *irInsn) bool {
 	if in == nil || in.effect || in.result == nil {
 		return false
 	}
+	// A lex store is an observable write to a captured/loop-crossing cell; it
+	// is effectful in lifted IR and never deleted even if a synthetic test
+	// forgot to flag it.
+	if in.op == irOpLexStore {
+		return false
+	}
 	// A copy is an identity: dropping an unused copy never drops the
 	// evaluation of its source value.
 	if in.op == irOpCopy {
 		return true
 	}
-	if in.result.ordered {
+	if irValueOrdered(in.result) {
 		return false
 	}
 	switch in.op {
@@ -207,11 +213,11 @@ func irDeadRemovable(in *irInsn) bool {
 		return false
 	}
 	for _, a := range in.args {
-		if a != nil && a.ordered {
+		if irValueOrdered(a) {
 			return false
 		}
 	}
-	if in.recv != nil && in.recv.ordered {
+	if irValueOrdered(in.recv) {
 		return false
 	}
 	return true
@@ -226,7 +232,7 @@ func irPhiRemovable(phi *irPhi) bool {
 		return true
 	}
 	for _, v := range phi.Incoming {
-		if v != nil && v.ordered {
+		if irValueOrdered(v) {
 			return false
 		}
 	}

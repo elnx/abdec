@@ -296,7 +296,7 @@ func (e *irEmitter) insnNeedsStmt(in *irInsn) bool {
 	}
 	switch in.op {
 	case irOpStoreProp, irOpStoreIndex, irOpStoreGlobal, irOpStoreModule,
-		irOpThrow, irOpReturn, irOpEffect:
+		irOpLexStore, irOpThrow, irOpReturn, irOpEffect:
 		return true
 	}
 	if in.effect {
@@ -580,7 +580,7 @@ func irInsnEmitsStmt(in *irInsn) bool {
 	}
 	switch in.op {
 	case irOpStoreProp, irOpStoreIndex, irOpStoreGlobal, irOpStoreModule,
-		irOpThrow, irOpReturn, irOpEffect:
+		irOpLexStore, irOpThrow, irOpReturn, irOpEffect:
 		return true
 	}
 	if in.effect {

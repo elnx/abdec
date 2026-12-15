@@ -105,7 +105,6 @@ func TestIRRejectsControlFlowAndFeatures(t *testing.T) {
 		{"../../testdata/try_nested.abc", "#*#nested"},        // try blocks
 		{"../../testdata/temp_reduce.abc", "#*#awaitUse"},     // async
 		{"../../testdata/sendable_ops.abc", "func_main_0"},    // sendable runtime
-		{"../../testdata/opcodes_value.abc", "#*#nsUse"},      // lex env
 		{"../../testdata/control_flow.abc", "#*#pick"},        // unreachable block
 		{"../../testdata/short_circuit.abc", "#*#andIf"},      // no join, opaque region
 	}
@@ -142,7 +141,15 @@ func TestIRSupportCheckWhitelist(t *testing.T) {
 		{"callruntime.istrue", true},
 		{"throw.undefinedifholewithname", true},
 		{"defineclasswithbuffer", true},
-		{"newlexenv", false},
+		{"newlexenv", true},
+		{"newlexenvwithname", true},
+		{"poplexenv", true},
+		{"ldlexvar", true},
+		{"stlexvar", true},
+		{"wide.newlexenv", true},
+		{"wide.ldlexvar", true},
+		{"deprecated.poplexenv", true},
+		{"deprecated.stlexvar", true},
 	}
 	for _, tc := range cases {
 		if got := irSupportedMnemonic(tc.mnemonic); got != tc.want {

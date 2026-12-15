@@ -7,12 +7,12 @@ import "github.com/elnx/abdec/internal/abc"
 // chooses the old emitter whenever this returns false.
 //
 // The support contract is irPrecheck plus irCheckCFG. A method is accepted when
-// it has no try table, handlers, lexical environments, generator/async
-// features, unreachable blocks, try or opaque region fallback, unknown opcodes
-// or unsupported callruntime.* helpers, and every cycle is a reducible natural
-// loop with a preheader. Forward conditional jumps, backward loop backedges and
-// unconditional jumps are lifted; the opcode whitelist is irSupportedOps plus
-// irSupportedRuntime.
+// it has no try table, handlers, generator/async features, unreachable blocks,
+// try or opaque region fallback, unknown opcodes or unsupported callruntime.*
+// helpers, lexical environment frame stacks agree at every block boundary, and
+// every cycle is a reducible natural loop with a preheader. Forward conditional
+// jumps, backward loop backedges and unconditional jumps are lifted; the opcode
+// whitelist is irSupportedOps plus irSupportedRuntime.
 //
 // The CFG (and its region tree) is built exactly once by newDctx and shared with
 // the remaining checks and the lifter. On success the returned dctx carries f,

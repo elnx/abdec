@@ -1,6 +1,9 @@
 package decomp
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
 
 // This file renders the value IR back to the existing Expr/Stmt AST. Pure
 // values are inlined at their uses. Values whose evaluation must stay at a
@@ -39,6 +42,7 @@ func emitIR(d *dctx, meth *irMethod) bool {
 	irPlanMaterialization(meth)
 	e := &irEmitter{d: d, meth: meth}
 	e.planPhiNames()
+	e.planLexDecls()
 	if d.cfg != nil && d.regions != nil && len(meth.Blocks) == len(d.cfg.blocks) {
 		e.planPhiSeeds(d.regions)
 		return e.emitRegion(d.regions, len(meth.Blocks))
@@ -112,7 +116,8 @@ func irPlanMaterialization(meth *irMethod) {
 			v.materialize = true
 			continue
 		}
-		if !v.ordered && !v.identity {
+		ordered := irValueOrdered(v)
+		if !ordered && !v.identity {
 			continue
 		}
 		uses := v.effectiveUses()
@@ -122,7 +127,7 @@ func irPlanMaterialization(meth *irMethod) {
 		// An ordered value that feeds a Phi is evaluated at its definition
 		// point. Inlining it into the arm-end assignment would move the read
 		// across every statement in between.
-		if v.ordered {
+		if ordered {
 			for _, u := range uses {
 				if u.op == irOpPhi {
 					v.materialize = true
@@ -206,6 +211,20 @@ func (e *irEmitter) emitInsn(in *irInsn) bool {
 			target = &Index{Obj: varExpr("$module"), Idx: intExpr(in.imm)}
 		}
 		e.d.emit(&Assign{Target: target, Value: e.expr(in.args[0])})
+	case irOpLexStore:
+		if len(in.args) < 1 || in.name == "" {
+			return false
+		}
+		e.requireLexDecl(in)
+		e.d.emit(&Assign{Target: varExpr(in.name), Value: e.expr(in.args[0])})
+	case irOpLexLoad:
+		if in.name == "" {
+			return false
+		}
+		e.requireLexDecl(in)
+		if in.result != nil && in.result.materialize {
+			e.materialize(in)
+		}
 	case irOpThrow:
 		var value Expr
 		if len(in.args) > 0 {
@@ -322,10 +341,57 @@ func (e *irEmitter) expr(v *irValue) Expr {
 		return in.expr
 	case irOpMethod, irOpField, irOpClass:
 		return e.entityExpr(in)
+	case irOpLexLoad:
+		if in.name == "" {
+			return undefinedExpr()
+		}
+		e.requireLexDecl(in)
+		return varExpr(in.name)
 	case irOpCall, irOpNew, irOpAwait:
 		return e.valueExpr(in)
 	}
 	return undefinedExpr()
+}
+
+// requireLexDecl declares a lexical memory cell when the lifter marked it as a
+// method-local/alias cell, or when a synthetic IR instruction uses the
+// conventional $lex/$capture spelling.
+func (e *irEmitter) requireLexDecl(in *irInsn) {
+	if e == nil || e.d == nil || in == nil || in.name == "" {
+		return
+	}
+	if in.lexDecl || strings.HasPrefix(in.name, "$lex") || strings.HasPrefix(in.name, "$capture") {
+		e.d.need[in.name] = true
+	}
+}
+
+// planLexDecls emits one method-entry declaration for every lexical memory cell
+// that must be bound in this method. The declaration lives in the statement
+// list so it stays visible across branches and loops; d.need is still recorded
+// so the binding is tracked like other synthetic names.
+func (e *irEmitter) planLexDecls() {
+	if e == nil || e.d == nil || e.meth == nil {
+		return
+	}
+	for _, b := range e.meth.Blocks {
+		if b == nil {
+			continue
+		}
+		for _, in := range b.Insns {
+			if in == nil || (in.op != irOpLexLoad && in.op != irOpLexStore) || in.name == "" {
+				continue
+			}
+			if !(in.lexDecl || strings.HasPrefix(in.name, "$lex") || strings.HasPrefix(in.name, "$capture")) {
+				continue
+			}
+			e.d.need[in.name] = true
+			if e.d.decls[in.name] {
+				continue
+			}
+			e.d.declare(in.name)
+			e.d.emit(&Let{Name: in.name, Type: "any", Decl: true})
+		}
+	}
 }
 
 // entityExpr renders a method/field/class reference. The name is resolved now,
