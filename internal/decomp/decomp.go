@@ -35,6 +35,9 @@ type env struct {
 	names map[uint32]string
 	acc   Expr
 	lex   [][]Expr
+	// lexOff holds the newlexenv offset that created each lex frame in
+	// parallel with lex; 0 marks the captured base frame.
+	lexOff []int
 }
 
 func (e *env) clone() *env {
@@ -47,6 +50,9 @@ func (e *env) clone() *env {
 	c.lex = make([][]Expr, len(e.lex))
 	for i := range e.lex {
 		c.lex[i] = append([]Expr(nil), e.lex[i]...)
+	}
+	if len(e.lexOff) > 0 {
+		c.lexOff = append([]int(nil), e.lexOff...)
 	}
 	return c
 }
@@ -104,6 +110,9 @@ type dctx struct {
 	generatorPending string
 	generatorAwaitN  int
 	generatorVars    map[string]bool
+	// capturedDecls records source-named bindings for captured lexical slots
+	// emitted as declarations in the body instead of hoisted d.decls locals.
+	capturedDecls map[string]bool
 	// Bindings saved before storing $resumeMode into a register; restored
 	// after the guard branch is emitted. See generator_state.go.
 	generatorModeSaved map[uint32]Expr
@@ -1458,11 +1467,19 @@ func (d *dctx) exec(in *isa.Inst) {
 		if len(imms) > 0 {
 			n = int(imms[0].U)
 		}
+		for len(d.env.lexOff) < len(d.env.lex) {
+			d.env.lexOff = append(d.env.lexOff, 0)
+		}
 		d.env.lex = append(d.env.lex, make([]Expr, n))
+		d.env.lexOff = append(d.env.lexOff, in.Offset)
+		d.seedOwnLexFrame(len(d.env.lex)-1, in.Offset)
 		d.setAcc(undefinedExpr())
 	case "poplexenv":
 		if len(d.env.lex) > 1 {
 			d.env.lex = d.env.lex[:len(d.env.lex)-1]
+		}
+		if len(d.env.lexOff) > len(d.env.lex) {
+			d.env.lexOff = d.env.lexOff[:len(d.env.lex)]
 		}
 	case "stmodulevar":
 		idx := firstImm(in)

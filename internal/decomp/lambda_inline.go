@@ -77,6 +77,7 @@ func inlineLambdasInGroup(f *abc.File, classes []*abc.Class, cache *methodCache)
 			allMethods = append(allMethods, m)
 		}
 	}
+	resolveClosureOwnCells(f, records, cache)
 	globals := collectGroupGlobals(f, records, cache)
 	graph := buildLambdaCodeGraph(f, allMethods)
 
@@ -162,8 +163,8 @@ func anonymousLambdaMethod(m *abc.Method) bool {
 	if last < 0 {
 		return false
 	}
-	suffix := strings.TrimLeft(raw[last+1:], "^")
-	if hasIdentRune(suffix) {
+	suffix := raw[last+1:]
+	if !methodSuffixAnonymous(suffix) {
 		// Named nested function/lambda: keep standalone.
 		return false
 	}
@@ -307,6 +308,14 @@ func collectGroupGlobals(f *abc.File, records []*abc.Class, cache *methodCache) 
 				}
 			}
 		}
+		for _, m := range c.Methods {
+			if m == nil || m.Code == nil {
+				continue
+			}
+			if n, ok := names.lookup(m); ok && n != "" && validIdent(n) && !strings.HasPrefix(n, "$") && !isReservedWord(n) {
+				globals[n] = true
+			}
+		}
 		for i := range layout.groups {
 			if g := layout.groups[i]; g.name != "" && validIdent(g.name) {
 				globals[g.name] = true
@@ -419,10 +428,16 @@ func tryInlineLambda(f *abc.File, cand lambdaCandidate, records []*abc.Class,
 	state := &lambdaScanState{target: cand.name, w: w}
 	scanCallerStmts(caller, ce.res.Stmts, rootEnv, state)
 	if len(state.occ) != 1 {
+		if cand.name == "e" || cand.name == "f" {
+			println("REJ occ", cand.name, len(state.occ), "caller", caller.Name)
+		}
 		return
 	}
 	occ := state.occ[0]
 	if occ.unsafe || !occ.directArg {
+		if cand.name == "e" || cand.name == "f" {
+			println("REJ unsafe", cand.name, occ.unsafe, occ.directArg)
+		}
 		return
 	}
 	// In bytecode mode, ensure no other method mentions a unique synthetic
@@ -443,6 +458,9 @@ func tryInlineLambda(f *abc.File, cand lambdaCandidate, records []*abc.Class,
 	}
 	arrow, ok := buildInlinedArrow(f, caller, ce, w, callerHasThis, occ.env, lm, le, globals)
 	if !ok {
+		if cand.name == "e" || cand.name == "f" {
+			println("REJ build", cand.name)
+		}
 		return
 	}
 	newStmts, replaced := replaceLambdaArg(ce.res.Stmts, cand.name, arrow)
@@ -627,11 +645,11 @@ func scanCallerStmts(m *abc.Method, stmts []Stmt, rootEnv map[string]string, st 
 			scanExpr(x.Else, false, env)
 		case *ObjectLit:
 			for _, f := range x.Fields {
-				scanExpr(f.Value, false, env)
+				scanExpr(f.Value, true, env)
 			}
 		case *ArrayLit:
 			for _, el := range x.Elems {
-				scanExpr(el, false, env)
+				scanExpr(el, true, env)
 			}
 		case *Await:
 			scanExpr(x.X, false, env)
@@ -654,7 +672,7 @@ func scanCallerStmts(m *abc.Method, stmts []Stmt, rootEnv map[string]string, st 
 		for _, s := range list {
 			switch x := s.(type) {
 			case *Let:
-				scanExpr(x.Value, false, env)
+				scanExpr(x.Value, true, env)
 				if x.Decl && x.Name != "" {
 					if !st.w.aliases[x.Name] {
 						rendered := renameBinding(x.Name, st.w.renames)
@@ -672,13 +690,13 @@ func scanCallerStmts(m *abc.Method, stmts []Stmt, rootEnv map[string]string, st 
 				default:
 					scanExpr(x.Target, false, env)
 				}
-				scanExpr(x.Value, false, env)
+				scanExpr(x.Value, true, env)
 			case *ExprStmt:
 				scanExpr(x.Value, false, env)
 			case *Return:
-				scanExpr(x.Value, false, env)
+				scanExpr(x.Value, true, env)
 			case *Throw:
-				scanExpr(x.Value, false, env)
+				scanExpr(x.Value, true, env)
 			case *If:
 				scanExpr(x.Cond, false, env)
 				scanStmts(x.Then, cloneEnv(env))
@@ -811,7 +829,7 @@ func replaceLambdaArg(stmts []Stmt, target string, arrow Expr) ([]Stmt, bool) {
 			fields := make([]ObjectField, len(x.Fields))
 			changed := false
 			for i, f := range x.Fields {
-				nv, c := replExprCtx(f.Value, false)
+				nv, c := replExprCtx(f.Value, true)
 				fields[i] = ObjectField{Key: f.Key, Value: nv}
 				changed = changed || c
 			}
@@ -823,7 +841,7 @@ func replaceLambdaArg(stmts []Stmt, target string, arrow Expr) ([]Stmt, bool) {
 			elems := make([]Expr, len(x.Elems))
 			changed := false
 			for i, el := range x.Elems {
-				ne, c := replExprCtx(el, false)
+				ne, c := replExprCtx(el, true)
 				elems[i] = ne
 				changed = changed || c
 			}
@@ -871,7 +889,7 @@ func replaceLambdaArg(stmts []Stmt, target string, arrow Expr) ([]Stmt, bool) {
 			sc := false
 			switch x := s.(type) {
 			case *Let:
-				nv, c := replExprCtx(x.Value, false)
+				nv, c := replExprCtx(x.Value, true)
 				if c {
 					sc = true
 					cp := *x
@@ -880,7 +898,7 @@ func replaceLambdaArg(stmts []Stmt, target string, arrow Expr) ([]Stmt, bool) {
 				}
 			case *Assign:
 				nt, c1 := replExprCtx(x.Target, false)
-				nv, c2 := replExprCtx(x.Value, false)
+				nv, c2 := replExprCtx(x.Value, true)
 				if c1 || c2 {
 					sc = true
 					ns = &Assign{Target: nt, Value: nv}
@@ -892,13 +910,13 @@ func replaceLambdaArg(stmts []Stmt, target string, arrow Expr) ([]Stmt, bool) {
 					ns = &ExprStmt{Value: nv}
 				}
 			case *Return:
-				nv, c := replExprCtx(x.Value, false)
+				nv, c := replExprCtx(x.Value, true)
 				if c {
 					sc = true
 					ns = &Return{Value: nv}
 				}
 			case *Throw:
-				nv, c := replExprCtx(x.Value, false)
+				nv, c := replExprCtx(x.Value, true)
 				if c {
 					sc = true
 					ns = &Throw{Value: nv}
@@ -1665,6 +1683,12 @@ func buildInlinedArrow(f *abc.File, caller *abc.Method, ce *methodEntry, w bodyR
 		if globals[name] {
 			continue
 		}
+		if callerAllowsCapturePassThrough(f, caller, ce, name) {
+			continue
+		}
+		if lm.Name == "#*@1*#^e" || lm.Name == "#*@1*#^f" {
+			println("FREE_FAIL", lm.Name, name)
+		}
 		return nil, false
 	}
 	if len(sub) > 0 {
@@ -1695,6 +1719,29 @@ func buildInlinedArrow(f *abc.File, caller *abc.Method, ce *methodEntry, w bodyR
 	return arrow, true
 }
 
+// callerAllowsCapturePassThrough reports whether a lambda's free name is
+// already an unbound capture of the caller, so inlining can leave it to be
+// resolved when the caller itself is inlined or rendered. A caller local with
+// the same name shadows the capture and fails closed.
+func callerAllowsCapturePassThrough(f *abc.File, caller *abc.Method, ce *methodEntry, name string) bool {
+	if caller == nil || ce == nil || ce.res == nil || name == "" || strings.HasPrefix(name, "$") {
+		return false
+	}
+	if methodBoundNames(f, caller, ce, ce.res.Stmts)[name] {
+		return false
+	}
+	if referencedNames(ce.res.Stmts)[name] {
+		return true
+	}
+	if ce.closure != nil && ce.closure.capturedNames(caller.ID)[name] {
+		return true
+	}
+	if graph := methodClosureGraph(f, caller); graph != nil && graph.capturedNames(caller.ID)[name] {
+		return true
+	}
+	return false
+}
+
 // callerEnvReserved reports whether name is one of the caller's recovered
 // rendered parameter/alias names. Lambda bindings must stay disjoint from these
 // so recomputing the caller rewrite after mutation preserves parameter names.
@@ -1716,6 +1763,210 @@ func callerEnvReserved(name string, caller *abc.Method, w bodyRewrite, ce *metho
 		}
 	}
 	return false
+}
+
+// resolveClosureOwnCells resolves method-owned lexical cells (IR/legacy $lex
+// names and own-environment $capture_*_e* init aliases) before lambda inlining,
+// without touching receiver or captured-chain aliases that ArkUI candidate
+// selection still keys on.
+func resolveClosureOwnCells(f *abc.File, classes []*abc.Class, cache *methodCache) {
+	if f == nil || cache == nil || len(classes) == 0 {
+		return
+	}
+	for _, c := range classes {
+		if c == nil {
+			continue
+		}
+		graph := groupClosureGraph(f, c)
+		for _, m := range c.Methods {
+			if m == nil || m.Code == nil || cache.inlined[m] {
+				continue
+			}
+			e := cache.get(f, m)
+			if e == nil || e.err != nil || e.res == nil || len(e.res.Stmts) == 0 {
+				continue
+			}
+			if e.closure == nil {
+				e.closure = graph
+			}
+			resolveOwnClosureCellAliases(m, e, graph)
+		}
+	}
+}
+
+// lexLegacyFrameOffsets lists newlexenv creation offsets in bytecode order;
+// legacy $lex<idx>_<slot> cells index the own env stack from 1.
+func lexLegacyFrameOffsets(m *abc.Method) []int {
+	if m == nil || m.Code == nil || len(m.Code.Bytes) == 0 {
+		return nil
+	}
+	var out []int
+	insts := isa.Decode(m.Code.Bytes)
+	for i := range insts {
+		in := &insts[i]
+		if in.Insn == nil {
+			continue
+		}
+		switch baseMnemonic(in.Insn.Mnemonic) {
+		case "newlexenv", "newlexenvwithname":
+			out = append(out, in.Offset)
+		}
+	}
+	return out
+}
+
+func parseLexCellName(name string) (id, slot int, ok bool) {
+	if !strings.HasPrefix(name, "$lex") {
+		return 0, 0, false
+	}
+	rest := name[len("$lex"):]
+	i := strings.IndexByte(rest, '_')
+	if i <= 0 || i >= len(rest)-1 {
+		return 0, 0, false
+	}
+	id, err1 := strconv.Atoi(rest[:i])
+	slot, err2 := strconv.Atoi(rest[i+1:])
+	if err1 != nil || err2 != nil || id < 0 || slot < 0 {
+		return 0, 0, false
+	}
+	return id, slot, true
+}
+
+func resolveOwnClosureCellAliases(m *abc.Method, e *methodEntry, graph *closureGraph) {
+	if m == nil || e == nil || e.res == nil || graph == nil {
+		return
+	}
+	stmts := e.res.Stmts
+	refs := referencedNames(stmts)
+	names := make(map[string]bool, len(refs))
+	for n := range refs {
+		names[n] = true
+	}
+	for _, d := range e.res.Decls {
+		names[d] = true
+	}
+	forEachStmt(stmts, func(s Stmt) {
+		switch x := s.(type) {
+		case *Let:
+			if strings.HasPrefix(x.Name, "$lex") || strings.HasPrefix(x.Name, "$capture_") {
+				names[x.Name] = true
+			}
+		case *ForOf:
+			if strings.HasPrefix(x.Decl, "$lex") || strings.HasPrefix(x.Decl, "$capture_") {
+				names[x.Decl] = true
+			}
+		case *Try:
+			for _, c := range x.Catches {
+				if strings.HasPrefix(c.Param, "$lex") || strings.HasPrefix(c.Param, "$capture_") {
+					names[c.Param] = true
+				}
+			}
+		}
+	})
+	rawRefs := rawIdentRefs(stmts)
+	bound := methodBoundNames(nil, m, e, stmts)
+	var offsets []int
+	if !e.res.IR {
+		offsets = lexLegacyFrameOffsets(m)
+	}
+	renames := map[string]string{}
+	drop := map[string]bool{}
+	for name := range names {
+		if rawRefs[name] {
+			continue
+		}
+		if strings.HasPrefix(name, "$capture_") {
+			if !strings.Contains(name, "_e") && !strings.Contains(name, "_l") {
+				continue
+			}
+			if !strings.Contains(name, "_e") {
+				continue
+			}
+			rhs, ok := captureAliasInitVar(stmts, name)
+			if !ok {
+				continue
+			}
+			target := resolveCaptureInitTarget(rhs, m, false, bound)
+			if target == "" && usableCaptureBindingName(rhs) {
+				target = rhs
+			}
+			if target == "" || target == name {
+				continue
+			}
+			renames[name] = target
+			drop[name] = true
+			continue
+		}
+		id, slot, ok := parseLexCellName(name)
+		if !ok {
+			continue
+		}
+		off := 0
+		if e.res.IR {
+			off = id
+		} else {
+			if id < 1 || id-1 >= len(offsets) {
+				continue
+			}
+			off = offsets[id-1]
+		}
+		info, ok := graph.ownSlotInfo(m.ID, off, slot)
+		if !ok || info.bad || info.name == "" {
+			continue
+		}
+		if rhs, ok := captureAliasInitVar(stmts, name); ok {
+			target := resolveCaptureInitTarget(rhs, m, false, bound)
+			if target == "" && info.name == rhs && usableCaptureBindingName(rhs) {
+				target = rhs
+			}
+			if target == "" && info.flags&lexNameGeneric != 0 {
+				if _, argOK := argIndex(info.name, int(m.Code.NumArgs)); argOK && rhs == info.name {
+					target = rhs
+				}
+			}
+			if target != "" && target != name {
+				renames[name] = target
+				drop[name] = true
+				continue
+			}
+		}
+		if info.flags&(lexNameGeneric|lexNameWeak) != 0 {
+			continue
+		}
+		target := info.name
+		if !usableCaptureBindingName(target) || target == name {
+			continue
+		}
+		collision := false
+		for b := range bound {
+			if b != name && b == target {
+				collision = true
+				break
+			}
+		}
+		if collision {
+			continue
+		}
+		renames[name] = target
+	}
+	if len(renames) == 0 {
+		return
+	}
+	var dropped map[string]bool
+	if len(drop) > 0 {
+		dropped = drop
+		stmts = dropCaptureDecls(stmts, dropped)
+	}
+	stmts = renameStmts(stmts, renames)
+	e.res.Stmts = stmts
+	e.res.Decls = filterDroppedDecls(e.res.Decls, dropped)
+	for name := range drop {
+		if e.res.DeclTypes != nil {
+			delete(e.res.DeclTypes, name)
+		}
+	}
+	e.rewrite = nil
+	e.types = nil
 }
 
 // resolveGroupCaptures rewrites closure receiver and capture-cell aliases that

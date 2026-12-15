@@ -103,7 +103,12 @@ func (d *dctx) newLexEnvWithName(in *isa.Inst) {
 	for slot, name := range names {
 		slots[slot] = varExpr(name)
 	}
+	for len(d.env.lexOff) < len(d.env.lex) {
+		d.env.lexOff = append(d.env.lexOff, 0)
+	}
 	d.env.lex = append(d.env.lex, slots)
+	d.env.lexOff = append(d.env.lexOff, in.Offset)
+	d.seedOwnLexFrame(len(d.env.lex)-1, in.Offset)
 	d.setAcc(undefinedExpr())
 }
 
@@ -232,6 +237,12 @@ func (d *dctx) storeLexCell(idx, slot, level int, in *isa.Inst, value Expr) {
 			return
 		}
 		// Own environment cell: declare on first bind, update afterwards.
+		if d.ownSlotArgAlias(idx, slot, name) {
+			return
+		}
+		if d.ownSlotCaptured(idx, slot) && d.emitCapturedLocal(name, value) {
+			return
+		}
 		d.setLet(name, value)
 		return
 	}

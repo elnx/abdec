@@ -357,7 +357,7 @@ func (d *dctx) lexNameCollides(name string) bool {
 			return true
 		}
 	}
-	return d.decls[name] || d.need[name]
+	return d.decls[name] || d.need[name] || d.capturedDecls[name]
 }
 
 // lexStaticNameCollides checks the target method's fixed name space: every

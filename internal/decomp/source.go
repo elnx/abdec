@@ -59,6 +59,7 @@ type methodEntry struct {
 	err     error
 	types   *methodTypes
 	rewrite *bodyRewrite
+	closure *closureGraph
 }
 
 type methodCache struct {
@@ -82,11 +83,11 @@ func (c *methodCache) get(f *abc.File, m *abc.Method) *methodEntry {
 	}
 	c.mu.Unlock()
 	r, err := Method(f, m)
-	e := &methodEntry{res: r, err: err}
+	e := &methodEntry{res: r, err: err, closure: methodClosureGraph(f, m)}
 	if r != nil {
 		mt := inferMethodTypes(f, m, r.Stmts, r.Decls)
 		e.types = &mt
-		w := planBodyRewrite(m, r)
+		w := planBodyRewriteWithGraph(m, r, e.closure)
 		e.rewrite = &w
 	}
 	c.mu.Lock()
@@ -120,7 +121,7 @@ func cachedBodyRewrite(m *abc.Method, e *methodEntry) bodyRewrite {
 	if e == nil || e.res == nil {
 		return bodyRewrite{skipArg: -1}
 	}
-	return planBodyRewrite(m, e.res)
+	return planBodyRewriteWithGraph(m, e.res, e.closure)
 }
 
 // prewarmMethods decompiles a group's methods with a global concurrency
@@ -1015,6 +1016,25 @@ func methodNameSkipped(m *abc.Method) bool {
 // hasIdentRune reports whether s contains a character that can start a
 // source-level identifier. Purely numeric or empty compiler suffixes (for
 // example "^1" on an anonymous lambda) do not qualify.
+// methodSuffixAnonymous reports whether a compiler method-name suffix encodes
+// an anonymous lambda counter. The compiler emits hexadecimal counters after
+// '^', so letters a-f there are still anonymous names.
+func methodSuffixAnonymous(suffix string) bool {
+	if strings.HasPrefix(suffix, "^") {
+		rest := strings.TrimLeft(suffix, "^")
+		if rest == "" {
+			return true
+		}
+		for _, c := range rest {
+			if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+				return false
+			}
+		}
+		return true
+	}
+	return !hasIdentRune(suffix)
+}
+
 func hasIdentRune(s string) bool {
 	for _, c := range s {
 		if c == '_' || c == '$' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' {
@@ -1039,12 +1059,18 @@ func methodDisplayName(m *abc.Method, used map[string]int) string {
 	// Anonymous lambdas end with an empty or purely numeric/^ suffix and get
 	// the synthetic $lambda name instead.
 	if i := strings.LastIndexByte(n, '#'); i >= 0 {
-		suffix := strings.TrimLeft(n[i+1:], "^")
-		if hasIdentRune(suffix) {
-			n = n[i+1:]
-		} else if strings.Contains(n, "=@") || strings.Contains(n, ">@") || strings.Contains(n, "#*#") {
+		rawSuffix := n[i+1:]
+		suffix := strings.TrimLeft(rawSuffix, "^")
+		switch {
+		case !methodSuffixAnonymous(rawSuffix):
+			n = rawSuffix
+		case strings.Contains(n, "=@") || strings.Contains(n, ">@") || strings.Contains(n, "#*#"):
 			n = "$lambda"
-		} else {
+		case strings.HasPrefix(rawSuffix, "^") && suffix != "":
+			// Anonymous compiler counters are hexadecimal; keep them in the
+			// internal namespace so hex letters never collide with locals.
+			n = "$" + suffix
+		default:
 			n = suffix
 		}
 	}

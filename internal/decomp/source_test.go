@@ -264,7 +264,7 @@ func TestMethodReferenceMatchesDefinition(t *testing.T) {
 	if !strings.Contains(src, "export function run(): any {") {
 		t.Fatalf("named function definition missing:\n%s", src)
 	}
-	if !strings.Contains(src, "function makeAdder(...args: any[]): any {") {
+	if !strings.Contains(src, "function makeAdder(base: any): any {") {
 		t.Fatalf("top-level helper definition missing:\n%s", src)
 	}
 	if !strings.Contains(src, "function add(x: any): number {") {

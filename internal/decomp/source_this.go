@@ -50,6 +50,12 @@ func (w bodyRewrite) paramList() string {
 // planBodyRewrite infers the hidden receiver and resolves source parameter
 // names for one method. It returns an empty rewrite when nothing applies.
 func planBodyRewrite(m *abc.Method, r *Result) bodyRewrite {
+	return planBodyRewriteWithGraph(m, r, nil)
+}
+
+// planBodyRewriteWithGraph is planBodyRewrite with the class closure graph
+// available for parameter names recovered from captured-slot guards.
+func planBodyRewriteWithGraph(m *abc.Method, r *Result, graph *closureGraph) bodyRewrite {
 	w := bodyRewrite{skipArg: -1}
 	if m == nil || m.Code == nil || r == nil {
 		return w
@@ -105,6 +111,36 @@ func planBodyRewrite(m *abc.Method, r *Result) bodyRewrite {
 					if i == recv {
 						continue
 					}
+					if refs[argVarName(i)] || raw[argVarName(i)] {
+						safe = false
+						break
+					}
+				}
+			}
+			if safe {
+				useReal = true
+				realParams = bindings
+			}
+		}
+	}
+	if !hasParams && !useReal && hidden >= 0 && n > hidden {
+		if bindings, ok := closureArgParamBindings(m, hidden, r, graph); ok {
+			safe := true
+			for i := hidden; i < n; i++ {
+				if raw[argVarName(i)] {
+					safe = false
+					break
+				}
+			}
+			var refs map[string]bool
+			if safe {
+				refs = referencedNames(r.Stmts)
+				if refs["args"] {
+					safe = false
+				}
+			}
+			if safe {
+				for i := range hidden {
 					if refs[argVarName(i)] || raw[argVarName(i)] {
 						safe = false
 						break
@@ -209,6 +245,197 @@ func bodyIdentNames(stmts []Stmt) map[string]bool {
 		}
 	})
 	return names
+}
+
+// closureArgParamBindings merges unambiguous DebugInfo.Locals argument names
+// with names propagated from closure-graph guard/scope slots. It fails closed
+// on conflicts, missing names, reserved identifiers, and name shadowing.
+func closureArgParamBindings(m *abc.Method, hidden int, r *Result, graph *closureGraph) ([]argLocalParam, bool) {
+	if m == nil || m.Code == nil || graph == nil || graph.argNames[m.ID] == nil {
+		return nil, false
+	}
+	n := int(m.Code.NumArgs)
+	if hidden < 0 || hidden >= n {
+		return nil, false
+	}
+	count := n - hidden
+	type debugBind struct {
+		names map[string]bool
+		types map[string]bool
+		bad   bool
+	}
+	debug := make([]*debugBind, count)
+	reservedRefs := paramReservedNames(m, r)
+	if m.DebugInfo != nil {
+		for _, lv := range m.DebugInfo.Locals {
+			reg := int(lv.Register)
+			if reg < hidden || reg >= n {
+				continue
+			}
+			raw := strings.TrimSpace(lv.Name)
+			if raw == "" {
+				continue
+			}
+			idx := reg - hidden
+			b := debug[idx]
+			if b == nil {
+				b = &debugBind{names: map[string]bool{}, types: map[string]bool{}}
+				debug[idx] = b
+			}
+			if b.bad {
+				continue
+			}
+			if isDebugHiddenArgName(raw) || isSyntheticParamName(m, raw) {
+				b.bad = true
+				continue
+			}
+			name := raw
+			if !validIdent(name) || strings.HasPrefix(name, "$") || isReservedWord(name) ||
+				name == "args" || name == "arguments" || name == "exports" || name == "globalThis" ||
+				registerName(m, name) || (reservedRefs != nil && reservedRefs[name]) {
+				b.bad = true
+				continue
+			}
+			b.names[name] = true
+			if len(b.names) > 1 {
+				b.bad = true
+				continue
+			}
+			if typ := sanitizeDebugType(lv.Type); typ != "" {
+				b.types[typ] = true
+			}
+		}
+	}
+	declared := paramDeclaredReservedNames(m, r)
+	used := map[string]bool{}
+	out := make([]argLocalParam, count)
+	for i := range count {
+		arg := hidden + i
+		debugName := ""
+		typ := ""
+		if b := debug[i]; b != nil {
+			if b.bad || len(b.names) > 1 {
+				return nil, false
+			}
+			for name := range b.names {
+				debugName = name
+			}
+			if len(b.types) == 1 {
+				for t := range b.types {
+					typ = t
+				}
+			}
+		}
+		closureName, haveClosure := closureArgName(graph, m, arg)
+		if !haveClosure {
+			closureName = ""
+		}
+		if debugName != "" && closureName != "" && debugName != closureName {
+			return nil, false
+		}
+		name := debugName
+		if name == "" {
+			name = closureName
+		}
+		if name == "" {
+			return nil, false
+		}
+		if !validIdent(name) || isReservedWord(name) || strings.HasPrefix(name, "$") ||
+			name == "this" || name == "args" || name == "arguments" ||
+			name == "exports" || name == "globalThis" || registerName(m, name) ||
+			used[name] || declared[name] {
+			return nil, false
+		}
+		if typ == "" {
+			typ = debugTypeForArgName(m, hidden, name)
+		}
+		used[name] = true
+		out[i] = argLocalParam{name: name, typ: typ}
+	}
+	return out, true
+}
+
+// debugTypeForArgName recovers a unique sanitized debug type for a recovered
+// argument name even when the name came from the closure graph.
+func debugTypeForArgName(m *abc.Method, hidden int, name string) string {
+	if m == nil || m.DebugInfo == nil || name == "" {
+		return ""
+	}
+	n := int(m.Code.NumArgs)
+	types := map[string]bool{}
+	for _, lv := range m.DebugInfo.Locals {
+		reg := int(lv.Register)
+		if reg < hidden || reg >= n {
+			continue
+		}
+		if strings.TrimSpace(lv.Name) == "" {
+			continue
+		}
+		if sanitizeMember(lv.Name) != name {
+			continue
+		}
+		if typ := sanitizeDebugType(lv.Type); typ != "" {
+			types[typ] = true
+		}
+	}
+	if len(types) != 1 {
+		return ""
+	}
+	for typ := range types {
+		return typ
+	}
+	return ""
+}
+
+// paramDeclaredReservedNames returns locals declared in the method body. A
+// recovered parameter must not shadow a local binding; references to the
+// parameter itself are allowed because the body may already use its name.
+func paramDeclaredReservedNames(m *abc.Method, r *Result) map[string]bool {
+	reserved := map[string]bool{}
+	if r != nil {
+		for _, d := range r.Decls {
+			if d != "" {
+				reserved[d] = true
+			}
+		}
+		forEachStmt(r.Stmts, func(s Stmt) {
+			switch x := s.(type) {
+			case *Let:
+				if x.Name != "" {
+					reserved[x.Name] = true
+				}
+			case *ForOf:
+				if x.Decl != "" {
+					reserved[x.Decl] = true
+				}
+			case *Try:
+				for _, c := range x.Catches {
+					if c.Param != "" {
+						reserved[c.Param] = true
+					}
+				}
+			}
+		})
+	}
+	if m != nil && m.DebugInfo != nil {
+		n := 0
+		if m.Code != nil {
+			n = int(m.Code.NumArgs)
+		}
+		for _, lv := range m.DebugInfo.Locals {
+			name := sanitizeMember(lv.Name)
+			if name == "" {
+				continue
+			}
+			reg := int(lv.Register)
+			if reg >= 0 && reg < n {
+				// Argument locals describe the parameter itself, not a local.
+				continue
+			}
+			reserved[name] = true
+		}
+	}
+	return reserved
 }
 
 func argVarName(i int) string { return fmt.Sprintf("a%d", i) }

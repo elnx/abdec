@@ -20,9 +20,43 @@ type lexSlotKey struct {
 // over. levels[0] is the environment a read addresses at level 0 when the
 // method starts; levels[1] is the next enclosing environment, and so on.
 type lexCaptureChain struct {
-	levels []map[int]string
-	flags  []map[int]lexNameFlag
-	seen   []map[int]bool
+	levels  []map[int]string
+	flags   []map[int]lexNameFlag
+	seen    []map[int]bool
+	origins []lexFrameOrigin
+}
+
+// lexFrameOrigin identifies the method and newlexenv offset that created one
+// simulated lexical environment. It lets guard names observed by a nested
+// closure propagate back to the defining method's own slots and arguments.
+type lexFrameOrigin struct {
+	method uint32
+	off    int
+	valid  bool
+}
+
+// lexSlotRef identifies a lexical slot by its defining frame rather than by
+// the relative level used at a read site.
+type lexSlotRef struct {
+	method uint32
+	off    int
+	slot   int
+}
+
+// lexOwnSlotKey identifies a slot of one method-owned lexical environment.
+type lexOwnSlotKey struct {
+	method uint32
+	off    int
+	slot   int
+}
+
+// lexSlotNameInfo is the merged provenance of one method-owned environment
+// slot. bad marks conflicting evidence and keeps the slot unresolved.
+type lexSlotNameInfo struct {
+	name  string
+	flags lexNameFlag
+	seen  bool
+	bad   bool
 }
 
 // lexNameFlag records the provenance strength of one recovered name.
@@ -82,7 +116,12 @@ func (c *lexCaptureChain) isWeak(level, slot int) bool {
 // class. It maps each method to the environments visible when the method is
 // defined; slots whose value could not be named unambiguously are absent.
 type closureGraph struct {
-	captures map[uint32]*lexCaptureChain
+	captures      map[uint32]*lexCaptureChain
+	ownSlots      map[lexOwnSlotKey]lexSlotNameInfo
+	capturedSlots map[lexOwnSlotKey]bool
+	slotArgs      map[lexOwnSlotKey]int
+	slotArgBad    map[lexOwnSlotKey]bool
+	argNames      map[uint32]map[int]string
 }
 
 // classGraphEntry makes the class scan single-flight: the eager LoadOrStore
@@ -103,6 +142,23 @@ const (
 	// in definition order, so this only matters for cyclic definitions.
 	maxLexCapturePasses = 4
 )
+
+// methodClosureGraph returns the shared class closure graph for one method.
+func methodClosureGraph(f *abc.File, m *abc.Method) *closureGraph {
+	if f == nil || m == nil {
+		return nil
+	}
+	c := f.ClassAt(m.ClassID)
+	if c == nil {
+		return nil
+	}
+	v, _ := classGraphCache.LoadOrStore(c, &classGraphEntry{})
+	e := v.(*classGraphEntry)
+	e.once.Do(func() {
+		e.graph = buildClosureGraph(f, c)
+	})
+	return e.graph
+}
 
 // closureGraph returns the class-wide lexical closure graph of the method being
 // decompiled, building it on first use. It is keyed by class record so the
@@ -138,11 +194,16 @@ type lexMethodCode struct {
 // lexScan carries the immutable inputs and shared result maps of one class
 // simulation.
 type lexScan struct {
-	f         *abc.File
-	members   map[uint32]bool
-	graph     *closureGraph
-	module    *lexModuleSymbols
-	conflicts map[uint32]map[lexSlotKey]bool
+	f          *abc.File
+	members    map[uint32]bool
+	graph      *closureGraph
+	module     *lexModuleSymbols
+	conflicts  map[uint32]map[lexSlotKey]bool
+	slotNames  map[lexOwnSlotKey]lexSlotNameInfo
+	slotArgs   map[lexOwnSlotKey]int
+	slotArgBad map[lexOwnSlotKey]bool
+	captured   map[lexOwnSlotKey]bool
+	byMethod   map[uint32]*abc.Method
 }
 
 // buildClosureGraph recovers the class-wide lexical names without trusting
@@ -155,7 +216,14 @@ type lexScan struct {
 // while assignment of a concrete unnamed value is remembered for an explicit
 // slot-identified capture alias.
 func buildClosureGraph(f *abc.File, c *abc.Class) *closureGraph {
-	graph := &closureGraph{captures: map[uint32]*lexCaptureChain{}}
+	graph := &closureGraph{
+		captures:      map[uint32]*lexCaptureChain{},
+		ownSlots:      map[lexOwnSlotKey]lexSlotNameInfo{},
+		capturedSlots: map[lexOwnSlotKey]bool{},
+		slotArgs:      map[lexOwnSlotKey]int{},
+		slotArgBad:    map[lexOwnSlotKey]bool{},
+		argNames:      map[uint32]map[int]string{},
+	}
 	members := make(map[uint32]bool, len(c.Methods))
 	for _, m := range c.Methods {
 		members[m.ID] = true
@@ -243,12 +311,21 @@ func buildClosureGraph(f *abc.File, c *abc.Class) *closureGraph {
 	if cyclic || multiDefiner {
 		passes = maxLexCapturePasses
 	}
+	byMethod := make(map[uint32]*abc.Method, len(c.Methods))
+	for _, m := range c.Methods {
+		byMethod[m.ID] = m
+	}
 	scan := &lexScan{
-		f:         f,
-		members:   members,
-		graph:     graph,
-		module:    newLexModuleSymbols(f, c),
-		conflicts: map[uint32]map[lexSlotKey]bool{},
+		f:          f,
+		members:    members,
+		graph:      graph,
+		module:     newLexModuleSymbols(f, c),
+		conflicts:  map[uint32]map[lexSlotKey]bool{},
+		slotNames:  map[lexOwnSlotKey]lexSlotNameInfo{},
+		slotArgs:   map[lexOwnSlotKey]int{},
+		slotArgBad: map[lexOwnSlotKey]bool{},
+		captured:   map[lexOwnSlotKey]bool{},
+		byMethod:   byMethod,
 	}
 	for pass := 0; pass < passes; pass++ {
 		changed := false
@@ -275,6 +352,12 @@ func buildClosureGraph(f *abc.File, c *abc.Class) *closureGraph {
 			}
 		}
 	}
+	graph.ownSlots = scan.slotNames
+	graph.capturedSlots = scan.captured
+	graph.slotArgs = scan.slotArgs
+	graph.slotArgBad = scan.slotArgBad
+	graph.propagateOwnSlots()
+	graph.deriveArgNames(byMethod)
 	return graph
 }
 
@@ -282,8 +365,11 @@ func buildClosureGraph(f *abc.File, c *abc.Class) *closureGraph {
 // flags records whether the name is only a fallback register origin or a weak
 // property-derived hint; a live debug-info name may replace a generic one.
 type lexRegSym struct {
-	name  string
-	flags lexNameFlag
+	name   string
+	flags  lexNameFlag
+	argIdx int
+	hasArg bool
+	origin *lexSlotRef
 }
 
 // lexPendingCapture is one method definition observed during a scan. The
@@ -292,6 +378,81 @@ type lexRegSym struct {
 type lexPendingCapture struct {
 	id    uint32
 	stack []*lexFrame
+}
+
+// observeSlotName merges one recovered slot name observation. Conflicting
+// strong names make the slot ambiguous and leave it unnamed.
+func (s *lexScan) observeSlotName(key lexOwnSlotKey, name string, flags lexNameFlag, seen bool) {
+	if name == "" && !seen {
+		return
+	}
+	info := s.slotNames[key]
+	if seen {
+		info.seen = true
+	}
+	if name != "" {
+		switch {
+		case info.bad:
+		case info.name == "":
+			info.name, info.flags = name, flags
+		case info.name == name:
+			if lexNameRank(flags) > lexNameRank(info.flags) {
+				info.flags = flags
+			}
+		case lexNameRank(flags) > lexNameRank(info.flags):
+			info.name, info.flags = name, flags
+		case lexNameRank(flags) == lexNameRank(info.flags) && lexNameRank(flags) != 1:
+			// Declared names, guards and debug locals disagree.
+			info.bad = true
+			info.name = ""
+			info.flags = 0
+		}
+	}
+	s.slotNames[key] = info
+}
+
+// observeArg records one argument-register initialization of a frame slot.
+func (s *lexScan) observeArg(key lexOwnSlotKey, arg int, bad bool) {
+	if bad {
+		s.slotArgBad[key] = true
+		delete(s.slotArgs, key)
+		return
+	}
+	if s.slotArgBad[key] {
+		return
+	}
+	if prev, ok := s.slotArgs[key]; ok && prev != arg {
+		s.slotArgBad[key] = true
+		delete(s.slotArgs, key)
+		return
+	}
+	s.slotArgs[key] = arg
+}
+
+// observeFrame merges the final simulated state of one own environment frame.
+func (s *lexScan) observeFrame(off int, fr *lexFrame) {
+	if fr == nil || !fr.originValid {
+		return
+	}
+	for slot, sym := range fr.syms {
+		if fr.bad[slot] {
+			continue
+		}
+		key := lexOwnSlotKey{method: fr.owner, off: off, slot: slot}
+		s.observeSlotName(key, sym.name, sym.flags, true)
+	}
+	for slot := range fr.seen {
+		key := lexOwnSlotKey{method: fr.owner, off: off, slot: slot}
+		s.observeSlotName(key, "", 0, true)
+	}
+	for slot, arg := range fr.argIdx {
+		key := lexOwnSlotKey{method: fr.owner, off: off, slot: slot}
+		s.observeArg(key, arg, false)
+	}
+	for slot := range fr.argBad {
+		key := lexOwnSlotKey{method: fr.owner, off: off, slot: slot}
+		s.observeArg(key, 0, true)
+	}
 }
 
 // capturePending snapshots the deferred definitions of one method.
@@ -446,12 +607,14 @@ func (s *lexScan) scanMethod(dm *lexMethodCode) bool {
 		switch baseMnemonic(in.Insn.Mnemonic) {
 		case "newlexenv":
 			if frames[in.Offset] == nil {
-				frames[in.Offset] = &lexFrame{}
+				frames[in.Offset] = &lexFrame{owner: m.ID, off: in.Offset, originValid: true}
 			}
 			acc, aliases = lexRegSym{}, nil
 		case "newlexenvwithname":
 			if frames[in.Offset] == nil {
-				frames[in.Offset] = lexFrameOf(lexEnvNamesFor(s.f, m, in))
+				fr := lexFrameOf(lexEnvNamesFor(s.f, m, in))
+				fr.owner, fr.off, fr.originValid = m.ID, in.Offset, true
+				frames[in.Offset] = fr
 			}
 			acc, aliases = lexRegSym{}, nil
 		case "poplexenv":
@@ -465,7 +628,7 @@ func (s *lexScan) scanMethod(dm *lexMethodCode) bool {
 			// The stored register still aliases the accumulator, so a hole
 			// guard that names the accumulator names the register too.
 			if rs := regsOf(in); len(rs) > 0 {
-				if acc.name == "" {
+				if acc.name == "" && acc.origin == nil && !acc.hasArg {
 					delete(regs, rs[0])
 				} else {
 					regs[rs[0]] = acc
@@ -475,7 +638,7 @@ func (s *lexScan) scanMethod(dm *lexMethodCode) bool {
 		case "mov":
 			if rs := regsOf(in); len(rs) >= 2 {
 				sym := lexRegValue(m, dm.regs, regs, rs[1], in.Offset)
-				if sym.name == "" {
+				if sym.name == "" && sym.origin == nil && !sym.hasArg {
 					delete(regs, rs[0])
 				} else {
 					regs[rs[0]] = sym
@@ -487,16 +650,45 @@ func (s *lexScan) scanMethod(dm *lexMethodCode) bool {
 				level, slot := int(imm[0].U), int(imm[1].U)
 				name := ""
 				agree := true
+				var ref *lexSlotRef
+				refAgree := true
 				for _, stack := range stacks {
-					n := lexFrameName(stack, level, slot)
-					if n == "" || (name != "" && name != n) {
+					idx := len(stack) - 1 - level
+					if idx < 0 || idx >= len(stack) {
 						agree = false
+						refAgree = false
 						break
 					}
-					name = n
+					fr := stack[idx]
+					n := fr.slot(slot)
+					if n == "" || (name != "" && name != n) {
+						agree = false
+					} else {
+						name = n
+					}
+					if !fr.originValid {
+						refAgree = false
+					} else {
+						cand := lexSlotRef{method: fr.owner, off: fr.off, slot: slot}
+						if ref == nil {
+							cp := cand
+							ref = &cp
+						} else if *ref != cand {
+							refAgree = false
+						}
+					}
 				}
-				if agree && name != "" {
-					acc = lexRegSym{name: name}
+				if !agree {
+					name = ""
+				}
+				if !refAgree {
+					ref = nil
+				}
+				if ref != nil && ref.method != m.ID {
+					s.captured[lexOwnSlotKey{method: ref.method, off: ref.off, slot: ref.slot}] = true
+				}
+				if name != "" || ref != nil {
+					acc = lexRegSym{name: name, origin: ref}
 				}
 			}
 		case "stlexvar":
@@ -518,6 +710,13 @@ func (s *lexScan) scanMethod(dm *lexMethodCode) bool {
 			name := stringOperand(s.f, m, in)
 			if !lexSourceName(name) {
 				break
+			}
+			if origin := acc.origin; origin != nil {
+				key := lexOwnSlotKey{method: origin.method, off: origin.off, slot: origin.slot}
+				s.observeSlotName(key, name, 0, true)
+				if origin.method != m.ID {
+					s.captured[key] = true
+				}
 			}
 			acc = lexRegSym{name: name}
 			for _, r := range aliases {
@@ -604,6 +803,9 @@ func (s *lexScan) scanMethod(dm *lexMethodCode) bool {
 			}
 		}
 	}
+	for off, fr := range frames {
+		s.observeFrame(off, fr)
+	}
 	if s.capturePending(pending) {
 		changed = true
 	}
@@ -614,19 +816,29 @@ func (s *lexScan) scanMethod(dm *lexMethodCode) bool {
 // register always has an identity of its own (a parameter or a local), which is
 // used when neither a traced value nor unambiguous debug info names it.
 func lexRegValue(m *abc.Method, rn *lexRegNames, regs map[uint32]lexRegSym, r uint32, pc int) lexRegSym {
-	if sym, ok := regs[r]; ok && sym.name != "" {
-		if sym.flags&lexNameGeneric == 0 {
-			return sym
-		}
-		if name := rn.nameAt(r, pc); name != "" {
-			return lexRegSym{name: name}
+	withArg := func(sym lexRegSym) lexRegSym {
+		if m != nil && m.Code != nil && r >= m.Code.NumVRegs && r < m.Code.NumVRegs+m.Code.NumArgs {
+			sym.hasArg = true
+			sym.argIdx = int(r - m.Code.NumVRegs)
 		}
 		return sym
 	}
-	if name := rn.nameAt(r, pc); name != "" {
-		return lexRegSym{name: name}
+	if sym, ok := regs[r]; ok && (sym.name != "" || sym.origin != nil || sym.hasArg) {
+		if sym.name != "" && sym.flags&lexNameGeneric == 0 {
+			return withArg(sym)
+		}
+		if name := rn.nameAt(r, pc); name != "" {
+			return withArg(lexRegSym{name: name, origin: sym.origin, hasArg: sym.hasArg, argIdx: sym.argIdx})
+		}
+		if sym.name != "" {
+			return withArg(sym)
+		}
+		return withArg(lexRegSym{name: regName(m, r), flags: lexNameGeneric, origin: sym.origin, hasArg: sym.hasArg, argIdx: sym.argIdx})
 	}
-	return lexRegSym{name: regName(m, r), flags: lexNameGeneric}
+	if name := rn.nameAt(r, pc); name != "" {
+		return withArg(lexRegSym{name: name})
+	}
+	return withArg(lexRegSym{name: regName(m, r), flags: lexNameGeneric})
 }
 
 // lexLocalRange is one debug-info local binding, live over [start, end).
@@ -737,10 +949,33 @@ func (rn *lexRegNames) nameAt(reg uint32, pc int) string {
 // used until a different name is stored into the same slot, which makes the
 // slot ambiguous and leaves it unnamed.
 type lexFrame struct {
-	syms     map[int]lexRegSym
-	declared map[int]bool
-	bad      map[int]bool
-	seen     map[int]bool
+	syms        map[int]lexRegSym
+	declared    map[int]bool
+	bad         map[int]bool
+	seen        map[int]bool
+	owner       uint32
+	off         int
+	originValid bool
+	argIdx      map[int]int
+	argBad      map[int]bool
+}
+
+func (fr *lexFrame) noteArg(slot int, sym lexRegSym) {
+	if !sym.hasArg || fr.argBad[slot] {
+		return
+	}
+	if fr.argIdx == nil {
+		fr.argIdx = map[int]int{}
+	}
+	if prev, ok := fr.argIdx[slot]; ok && prev != sym.argIdx {
+		if fr.argBad == nil {
+			fr.argBad = map[int]bool{}
+		}
+		fr.argBad[slot] = true
+		delete(fr.argIdx, slot)
+		return
+	}
+	fr.argIdx[slot] = sym.argIdx
 }
 
 func lexFrameOf(names map[int]string) *lexFrame {
@@ -788,6 +1023,7 @@ func (fr *lexFrame) markSeen(idx int) {
 }
 
 func (fr *lexFrame) store(idx int, sym lexRegSym) {
+	fr.noteArg(idx, sym)
 	if fr.declared[idx] {
 		return
 	}
@@ -904,7 +1140,13 @@ func captureStack(chain *lexCaptureChain) []*lexFrame {
 		if level < len(chain.seen) {
 			seen = chain.seen[level]
 		}
-		stack[depth-1-level] = lexFrameFromChain(chain.levels[level], flags, seen)
+		fr := lexFrameFromChain(chain.levels[level], flags, seen)
+		if level < len(chain.origins) && chain.origins[level].valid {
+			fr.owner = chain.origins[level].method
+			fr.off = chain.origins[level].off
+			fr.originValid = true
+		}
+		stack[depth-1-level] = fr
 	}
 	return stack
 }
@@ -916,12 +1158,15 @@ func captureStack(chain *lexCaptureChain) []*lexFrame {
 func captureChain(stack []*lexFrame) *lexCaptureChain {
 	depth := min(len(stack), maxLexCaptureDepth)
 	chain := &lexCaptureChain{
-		levels: make([]map[int]string, depth),
-		flags:  make([]map[int]lexNameFlag, depth),
-		seen:   make([]map[int]bool, depth),
+		levels:  make([]map[int]string, depth),
+		flags:   make([]map[int]lexNameFlag, depth),
+		seen:    make([]map[int]bool, depth),
+		origins: make([]lexFrameOrigin, depth),
 	}
 	for level := range depth {
-		chain.levels[level], chain.flags[level], chain.seen[level] = stack[len(stack)-1-level].snapshot()
+		fr := stack[len(stack)-1-level]
+		chain.levels[level], chain.flags[level], chain.seen[level] = fr.snapshot()
+		chain.origins[level] = lexFrameOrigin{method: fr.owner, off: fr.off, valid: fr.originValid}
 	}
 	return chain
 }
@@ -953,6 +1198,25 @@ func recordCaptureChain(graph *closureGraph, conflicts map[uint32]map[lexSlotKey
 	}
 	for len(cur.seen) < len(cur.levels) {
 		cur.seen = append(cur.seen, nil)
+	}
+	for len(cur.origins) < len(cur.levels) {
+		cur.origins = append(cur.origins, lexFrameOrigin{})
+	}
+	for level := range chain.origins {
+		if level >= len(cur.origins) {
+			break
+		}
+		newOrigin := chain.origins[level]
+		if !newOrigin.valid {
+			continue
+		}
+		prev := cur.origins[level]
+		if !prev.valid {
+			cur.origins[level] = newOrigin
+		} else if prev.method != newOrigin.method || prev.off != newOrigin.off {
+			// Two defining frames for the same level cannot be attributed.
+			cur.origins[level] = lexFrameOrigin{}
+		}
 	}
 	bad := conflicts[id]
 	for level, frame := range chain.levels {
@@ -1047,6 +1311,177 @@ func recordCaptureChain(graph *closureGraph, conflicts map[uint32]map[lexSlotKey
 		}
 	}
 	return changed
+}
+
+// propagateOwnSlots copies final own-environment slot names into every capture
+// chain whose level originated at that frame. A guard observed in a nested
+// closure therefore names the defining method's slot and sibling reads.
+func (g *closureGraph) propagateOwnSlots() {
+	if g == nil {
+		return
+	}
+	type frameKey struct {
+		method uint32
+		off    int
+	}
+	byFrame := map[frameKey][]lexOwnSlotKey{}
+	for key := range g.ownSlots {
+		byFrame[frameKey{method: key.method, off: key.off}] = append(byFrame[frameKey{method: key.method, off: key.off}], key)
+	}
+	for _, chain := range g.captures {
+		if chain == nil {
+			continue
+		}
+		for level, origin := range chain.origins {
+			if !origin.valid || level >= len(chain.levels) {
+				continue
+			}
+			keys := byFrame[frameKey{method: origin.method, off: origin.off}]
+			for _, key := range keys {
+				info := g.ownSlots[key]
+				slot := key.slot
+				levelMap := chain.levels[level]
+				if info.bad {
+					delete(levelMap, slot)
+					if level < len(chain.flags) {
+						delete(chain.flags[level], slot)
+					}
+					continue
+				}
+				if info.name == "" {
+					continue
+				}
+				prev, ok := levelMap[slot]
+				prevFlags := chain.flagsAt(level, slot)
+				switch {
+				case !ok:
+					if levelMap == nil {
+						levelMap = map[int]string{}
+						chain.levels[level] = levelMap
+					}
+					levelMap[slot] = info.name
+					if info.flags != 0 {
+						if chain.flags[level] == nil {
+							chain.flags[level] = map[int]lexNameFlag{}
+						}
+						chain.flags[level][slot] = info.flags
+					}
+				case prev == info.name:
+					if lexNameRank(info.flags) > lexNameRank(prevFlags) {
+						if chain.flags[level] == nil {
+							chain.flags[level] = map[int]lexNameFlag{}
+						}
+						chain.flags[level][slot] = info.flags
+					}
+				case lexNameRank(info.flags) > lexNameRank(prevFlags):
+					levelMap[slot] = info.name
+					if chain.flags[level] == nil {
+						chain.flags[level] = map[int]lexNameFlag{}
+					}
+					chain.flags[level][slot] = info.flags
+				case lexNameRank(info.flags) == lexNameRank(prevFlags) && lexNameRank(info.flags) != 1:
+					delete(levelMap, slot)
+					if level < len(chain.flags) {
+						delete(chain.flags[level], slot)
+					}
+				}
+			}
+		}
+	}
+}
+
+// deriveArgNames maps unambiguous own-slot names back to the user argument
+// register that initializes them. Conflicting slots or shadowed names leave the
+// argument unresolved.
+func (g *closureGraph) deriveArgNames(byMethod map[uint32]*abc.Method) {
+	if g == nil {
+		return
+	}
+	ambiguous := map[uint32]map[int]bool{}
+	for key, info := range g.ownSlots {
+		if info.bad || info.name == "" || info.flags&(lexNameGeneric|lexNameWeak) != 0 {
+			continue
+		}
+		if !lexSourceName(info.name) || info.name == "this" || info.name == "args" || info.name == "arguments" || strings.HasPrefix(info.name, "$") {
+			continue
+		}
+		if g.slotArgBad[key] {
+			continue
+		}
+		arg, ok := g.slotArgs[key]
+		if !ok {
+			continue
+		}
+		m := byMethod[key.method]
+		if m == nil || m.Code == nil {
+			continue
+		}
+		n := int(m.Code.NumArgs)
+		hidden := hiddenArgCount(m, n)
+		if arg < hidden || arg >= n {
+			continue
+		}
+		if ambiguous[key.method] != nil && ambiguous[key.method][arg] {
+			continue
+		}
+		names := g.argNames[key.method]
+		if names == nil {
+			names = map[int]string{}
+			g.argNames[key.method] = names
+		}
+		if prev, exists := names[arg]; exists && prev != info.name {
+			delete(names, arg)
+			if ambiguous[key.method] == nil {
+				ambiguous[key.method] = map[int]bool{}
+			}
+			ambiguous[key.method][arg] = true
+			continue
+		}
+		names[arg] = info.name
+	}
+}
+
+func (g *closureGraph) ownSlotInfo(methodID uint32, off, slot int) (lexSlotNameInfo, bool) {
+	if g == nil {
+		return lexSlotNameInfo{}, false
+	}
+	info, ok := g.ownSlots[lexOwnSlotKey{method: methodID, off: off, slot: slot}]
+	return info, ok
+}
+
+func (g *closureGraph) isCapturedSlot(methodID uint32, off, slot int) bool {
+	if g == nil {
+		return false
+	}
+	return g.capturedSlots[lexOwnSlotKey{method: methodID, off: off, slot: slot}]
+}
+
+func (g *closureGraph) argNameFor(methodID uint32, arg int) (string, bool) {
+	if g == nil {
+		return "", false
+	}
+	name, ok := g.argNames[methodID][arg]
+	return name, ok && name != ""
+}
+
+// capturedNames lists source names visible from a method's captured chain.
+func (g *closureGraph) capturedNames(methodID uint32) map[string]bool {
+	out := map[string]bool{}
+	if g == nil {
+		return out
+	}
+	chain := g.captures[methodID]
+	if chain == nil {
+		return out
+	}
+	for level := range chain.levels {
+		for _, name := range chain.levels[level] {
+			if name != "" && lexSourceName(name) {
+				out[name] = true
+			}
+		}
+	}
+	return out
 }
 
 // literalMethods returns the methods referenced by an instruction's literal
