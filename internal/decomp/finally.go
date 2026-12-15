@@ -353,7 +353,17 @@ func (d *dctx) extractFinally(reg *tryRegion, base *env) ([]Stmt, map[int]bool) 
 		})
 		d.env = saved
 		body = stripFinallyList(body)
-		body = stripFinallyDeadLocals(body, d.finalizerStaleDebugNames(h, f.end))
+		body, droppedDecls := stripFinallyDeadLocalsDrop(body, d.finalizerStaleDebugNames(h, f.end))
+		for _, name := range droppedDecls {
+			if compilerStagingName(name) || strings.HasPrefix(name, "$") {
+				continue
+			}
+			// The declaration was only staged in the finalizer. Let the
+			// protected body or entry declarations recreate it in its real
+			// scope instead of emitting reads as free identifiers.
+			delete(d.decls, name)
+			delete(d.declValued, name)
+		}
 		if finallyBodyHasControlMarkers(body) || finallyBodyHasUnstructured(body) ||
 			finallyBodyHasException(body) || finallyBodyHasValueReturn(body) {
 			d.restoreEmitState(snap)
@@ -535,17 +545,24 @@ func (d *dctx) finalizerStaleDebugNames(h tryCatch, end int) map[string]bool {
 // named after closed debug locals or compiler registers/accumulators. A
 // side-effecting value is kept as a bare expression so cleanup calls survive.
 func stripFinallyDeadLocals(stmts []Stmt, stale map[string]bool) []Stmt {
+	out, _ := stripFinallyDeadLocalsDrop(stmts, stale)
+	return out
+}
+
+func stripFinallyDeadLocalsDrop(stmts []Stmt, stale map[string]bool) ([]Stmt, []string) {
 	if len(stale) == 0 {
-		return stmts
+		return stmts, nil
 	}
 	drop := func(name string) bool {
 		return compilerStagingName(name) || stale[name]
 	}
+	var dropped []string
 	out := make([]Stmt, 0, len(stmts))
 	for _, s := range stmts {
 		switch x := s.(type) {
 		case *Let:
 			if drop(x.Name) && (x.Value == nil || pureExpr(x.Value)) {
+				dropped = append(dropped, x.Name)
 				continue
 			}
 			if drop(x.Name) && x.Value != nil {
@@ -563,42 +580,47 @@ func stripFinallyDeadLocals(stmts []Stmt, stale map[string]bool) []Stmt {
 			}
 			out = append(out, x)
 		case *If:
-			x.Then = stripFinallyDeadLocals(x.Then, stale)
-			x.Else = stripFinallyDeadLocals(x.Else, stale)
+			x.Then, dropped = mergeDroppedDecls(x.Then, stale, dropped)
+			x.Else, dropped = mergeDroppedDecls(x.Else, stale, dropped)
 			out = append(out, x)
 		case *Try:
-			x.Body = stripFinallyDeadLocals(x.Body, stale)
+			x.Body, dropped = mergeDroppedDecls(x.Body, stale, dropped)
 			x.Catches = append([]Catch(nil), x.Catches...)
 			for i := range x.Catches {
-				x.Catches[i].Body = stripFinallyDeadLocals(x.Catches[i].Body, stale)
+				x.Catches[i].Body, dropped = mergeDroppedDecls(x.Catches[i].Body, stale, dropped)
 			}
-			x.Finally = stripFinallyDeadLocals(x.Finally, stale)
+			x.Finally, dropped = mergeDroppedDecls(x.Finally, stale, dropped)
 			out = append(out, x)
 		case *While:
-			x.Body = stripFinallyDeadLocals(x.Body, stale)
+			x.Body, dropped = mergeDroppedDecls(x.Body, stale, dropped)
 			out = append(out, x)
 		case *DoWhile:
-			x.Body = stripFinallyDeadLocals(x.Body, stale)
+			x.Body, dropped = mergeDroppedDecls(x.Body, stale, dropped)
 			out = append(out, x)
 		case *For:
-			x.Init = stripFinallyDeadLocals(x.Init, stale)
-			x.Post = stripFinallyDeadLocals(x.Post, stale)
-			x.Body = stripFinallyDeadLocals(x.Body, stale)
+			x.Init, dropped = mergeDroppedDecls(x.Init, stale, dropped)
+			x.Post, dropped = mergeDroppedDecls(x.Post, stale, dropped)
+			x.Body, dropped = mergeDroppedDecls(x.Body, stale, dropped)
 			out = append(out, x)
 		case *ForOf:
-			x.Body = stripFinallyDeadLocals(x.Body, stale)
+			x.Body, dropped = mergeDroppedDecls(x.Body, stale, dropped)
 			out = append(out, x)
 		case *Switch:
 			x.Cases = append([]SwitchCase(nil), x.Cases...)
 			for i := range x.Cases {
-				x.Cases[i].Body = stripFinallyDeadLocals(x.Cases[i].Body, stale)
+				x.Cases[i].Body, dropped = mergeDroppedDecls(x.Cases[i].Body, stale, dropped)
 			}
 			out = append(out, x)
 		default:
 			out = append(out, s)
 		}
 	}
-	return out
+	return out, dropped
+}
+
+func mergeDroppedDecls(stmts []Stmt, stale map[string]bool, dst []string) ([]Stmt, []string) {
+	out, more := stripFinallyDeadLocalsDrop(stmts, stale)
+	return out, append(dst, more...)
 }
 
 // stripFinallyList removes the compiler's finally bookkeeping from the
