@@ -390,3 +390,81 @@ func TestModuleMainSuppressedByRecoveredOpaqueBinding(t *testing.T) {
 		t.Fatalf("recovered opaque binding:\n%q", out)
 	}
 }
+
+func TestModuleMainPureStaticWrapperRemovedWhenRetained(t *testing.T) {
+	c := &abc.Class{ID: 90, Name: "Widget"}
+	ctor := &abc.Method{ID: 91, ClassID: 90, Name: "#~@0=#Widget", Code: &abc.Code{NumArgs: 3}}
+	si := &abc.Method{ID: 92, ClassID: 90, Name: "#~@0>#static_initializer", Code: &abc.Code{NumArgs: 3}}
+	main := &abc.Method{ID: 93, ClassID: 90, Name: "func_main_0", Code: &abc.Code{NumArgs: 3}}
+	c.Methods = []*abc.Method{ctor, si, main}
+	f, cache := scaffoldFixture(c, map[*abc.Method][]Stmt{
+		ctor: {&Return{Value: varExpr("this")}},
+		si: {
+			&Assign{Target: &Prop{Obj: varExpr("a2"), Name: "status"}, Value: stringExpr("INIT")},
+			&Return{Value: undefinedExpr()},
+		},
+		main: {
+			&ExprStmt{Value: &Call{Callee: &Prop{Obj: varExpr("static_initializer"), Name: "call"}, Args: []Expr{varExpr("Widget")}}},
+			&ExprStmt{Value: &Call{Callee: varExpr("sideEffect")}},
+			&Return{Value: undefinedExpr()},
+		},
+	})
+	if suppressModuleMainExtra(f, c, cache) {
+		t.Fatal("moduleMain with user side effect was suppressed")
+	}
+	stmts := cache.get(f, main).res.Stmts
+	if len(stmts) != 2 {
+		t.Fatalf("pure static wrapper was not removed: %#v", stmts)
+	}
+	for _, s := range stmts {
+		if es, ok := s.(*ExprStmt); ok {
+			if _, bad := staticInitializerCallClass(es.Value); bad {
+				t.Fatalf("static_initializer wrapper remained: %s", exprString(es.Value))
+			}
+		}
+	}
+}
+
+func TestModuleMainStaticInitRealEffectsExpanded(t *testing.T) {
+	c := &abc.Class{ID: 100, Name: "Widget"}
+	ctor := &abc.Method{ID: 101, ClassID: 100, Name: "#~@0=#Widget", Code: &abc.Code{NumArgs: 3}}
+	si := &abc.Method{ID: 102, ClassID: 100, Name: "#~@0>#static_initializer", Code: &abc.Code{NumArgs: 3}}
+	main := &abc.Method{ID: 103, ClassID: 100, Name: "func_main_0", Code: &abc.Code{NumArgs: 3}}
+	c.Methods = []*abc.Method{ctor, si, main}
+	f, cache := scaffoldFixture(c, map[*abc.Method][]Stmt{
+		ctor: {&Return{Value: varExpr("this")}},
+		si: {
+			&Assign{Target: &Prop{Obj: varExpr("a2"), Name: "inst"}, Value: &New{Callee: varExpr("Widget")}},
+			&Return{Value: undefinedExpr()},
+		},
+		main: {
+			&ExprStmt{Value: &Call{Callee: &Prop{Obj: varExpr("static_initializer"), Name: "call"}, Args: []Expr{varExpr("Widget")}}},
+			&Return{Value: undefinedExpr()},
+		},
+	})
+	if suppressModuleMainExtra(f, c, cache) {
+		t.Fatal("moduleMain with static init side effect was suppressed")
+	}
+	stmts := cache.get(f, main).res.Stmts
+	if len(stmts) != 2 {
+		t.Fatalf("static init was not expanded: %#v", stmts)
+	}
+	a, ok := stmts[0].(*Assign)
+	if !ok || exprString(a.Target) != "Widget.inst" || exprString(a.Value) != "new Widget()" {
+		t.Fatalf("unexpected expanded static init: %s", stmtDebug(stmts[0]))
+	}
+	for _, s := range stmts {
+		if es, ok := s.(*ExprStmt); ok {
+			if _, bad := staticInitializerCallClass(es.Value); bad {
+				t.Fatalf("static_initializer wrapper remained: %s", exprString(es.Value))
+			}
+		}
+	}
+}
+
+func stmtDebug(s Stmt) string {
+	if a, ok := s.(*Assign); ok {
+		return exprString(a.Target) + " = " + exprString(a.Value)
+	}
+	return "?"
+}

@@ -623,3 +623,60 @@ func TestRenderModuleVarsObjectPropertyStoreUpdatesLiteral(t *testing.T) {
 		t.Fatalf("object property store left stale literal:\n%q", out)
 	}
 }
+
+func modNewObjRange(count, startReg int) []byte {
+	return []byte{0x08, 0x00, byte(count), byte(startReg)}
+}
+
+func modStOwnByIndex(objReg, idx int) []byte {
+	return []byte{0x79, 0x00, byte(objReg), byte(idx), byte(idx >> 8)}
+}
+
+func TestRenderModuleVarsNewAndArrayOfNew(t *testing.T) {
+	b, _, _ := newModVarFixture(t, lexSlotFixtureMethod{name: "func_main_0", numVRegs: 6})
+	scope := b.literalID(scopeNamesLit(map[int]string{0: "probeLog", 1: "CASES"}))
+	probeLogID := b.stringID("ProbeLog")
+	caseID := b.stringID("Case")
+	emptyArr := b.literalID(nil)
+	code := modConcat(
+		modNewLexWithName(2, scope),
+		modTryLdGlobal(probeLogID), modSta(1), modLda(1),
+		modNewObjRange(1, 1), modSta(0), modLda(0), modStLex(0, 0),
+		modCreateArrBuffer(emptyArr), modSta(3),
+		modTryLdGlobal(caseID), modSta(1),
+		modLdai(7), modSta(2),
+		modNewObjRange(2, 1),
+		modStOwnByIndex(3, 0),
+		modLda(3), modStLex(0, 1),
+		modRet(),
+	)
+	b.c.Methods[0].Code.Bytes = code
+	b.c.Methods[0].Code.CodeSize = uint32(len(code))
+
+	out := renderModuleVars(b.f, []*abc.Class{b.c}, nil)
+	for _, want := range []string{
+		"const probeLog: ProbeLog = new ProbeLog();",
+		"const CASES: any = [new Case(7)];",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %q in:\n%s", want, out)
+		}
+	}
+}
+
+func TestRenderModuleVarsOpaqueNewFailsClosed(t *testing.T) {
+	b, _, _ := newModVarFixture(t, lexSlotFixtureMethod{name: "func_main_0", numVRegs: 4})
+	scope := b.literalID(scopeNamesLit(map[int]string{0: "BAD"}))
+	code := modConcat(
+		modNewLexWithName(1, scope),
+		modLdai(5), modSta(1),
+		modNewObjRange(1, 1),
+		modSta(0), modLda(0), modStLex(0, 0),
+		modRet(),
+	)
+	b.c.Methods[0].Code.Bytes = code
+	b.c.Methods[0].Code.CodeSize = uint32(len(code))
+	if out := renderModuleVars(b.f, []*abc.Class{b.c}, nil); out != "" {
+		t.Fatalf("opaque constructor callee was emitted:\n%q", out)
+	}
+}

@@ -15,6 +15,7 @@ import (
 // func_main_0 before the class/function bodies.
 func renderModuleVars(f *abc.File, classes []*abc.Class, cache *methodCache) string {
 	decls := collectModuleVars(f, classes)
+	decls = appendDecompiledModuleVars(f, classes, cache, decls)
 	if len(decls) == 0 {
 		return ""
 	}
@@ -155,30 +156,44 @@ func moduleInitialDecls(f *abc.File, c *abc.Class, m *abc.Method) ([]*modVarDecl
 	}
 	startIdx := firstEnv
 	firstMnemonic := ""
+	trackLexEnv := firstEnv >= 0
 	if startIdx < 0 {
 		// A module whose bindings all live in module-variable slots has no
 		// lexical environment; start the analysis at the method entry.
 		startIdx = 0
 	} else {
-		firstMnemonic = baseMnemonic(insts[firstEnv].Insn.Mnemonic)
 		for i := range firstEnv {
 			mn := baseMnemonic(insts[i].Insn.Mnemonic)
+			if mn == "stmodulevar" || mn == "stlexvar" {
+				// Module bindings were already being initialized before this
+				// environment was created, so it is a nested class/closure
+				// environment rather than the module lexical environment.
+				trackLexEnv = false
+				continue
+			}
 			if insts[i].Insn.Jump || insts[i].Insn.Return || isReturn(mn) || mn == "throw" || mn == "rethrow" {
 				return nil, nil
 			}
 		}
+		if trackLexEnv {
+			firstMnemonic = baseMnemonic(insts[firstEnv].Insn.Mnemonic)
+		} else {
+			startIdx = 0
+		}
 	}
 	var names map[int]string
-	if firstMnemonic == "newlexenvwithname" {
+	if trackLexEnv && firstMnemonic == "newlexenvwithname" {
 		names = lexEnvNamesFor(f, m, &insts[firstEnv])
 	}
-	guardNames := moduleLexSlotNames(f, c, m)
-	if firstMnemonic == "newlexenv" || len(names) == 0 {
-		names = guardNames
-	} else if len(guardNames) > 0 {
-		for slot, name := range guardNames {
-			if names[slot] == "" {
-				names[slot] = name
+	if trackLexEnv {
+		guardNames := moduleLexSlotNames(f, c, m)
+		if firstMnemonic == "newlexenv" || len(names) == 0 {
+			names = guardNames
+		} else if len(guardNames) > 0 {
+			for slot, name := range guardNames {
+				if names[slot] == "" {
+					names[slot] = name
+				}
 			}
 		}
 	}
@@ -285,13 +300,58 @@ func moduleInitialDecls(f *abc.File, c *abc.Class, m *abc.Method) ([]*modVarDecl
 		slot   int
 		value  modVarValue
 	}
-	transfer := func(in *isa.Inst, st *moduleSimState) *moduleSlotStore {
+	slotDisplayName := func(module bool, slot int) string {
+		if module {
+			return moduleNames[slot]
+		}
+		return names[slot]
+	}
+	storeSlotBinding := func(st *moduleSimState, module bool, slot int, val modVarValue, allowBind bool) {
+		if st == nil {
+			return
+		}
+		var target *map[int]moduleSlotBinding
+		if module {
+			target = &st.moduleSlots
+		} else {
+			target = &st.lexSlots
+		}
+		name := slotDisplayName(module, slot)
+		if !allowBind || val.expr == nil || name == "" || !validIdent(name) || isReservedWord(name) {
+			if *target != nil {
+				delete(*target, slot)
+			}
+			return
+		}
+		if *target == nil {
+			*target = map[int]moduleSlotBinding{}
+		}
+		(*target)[slot] = moduleSlotBinding{val: val, name: name}
+	}
+	loadSlotBinding := func(st *moduleSimState, module bool, slot int) modVarValue {
+		if st == nil {
+			return modVarValue{}
+		}
+		var source map[int]moduleSlotBinding
+		if module {
+			source = st.moduleSlots
+		} else {
+			source = st.lexSlots
+		}
+		b, ok := source[slot]
+		if !ok || b.name == "" || b.val.expr == nil {
+			return modVarValue{}
+		}
+		return modVarValue{expr: varExpr(b.name), typ: b.val.typ}
+	}
+	transfer := func(in *isa.Inst, st *moduleSimState, allowBind bool) *moduleSlotStore {
 		if in == nil || in.Insn == nil {
 			return nil
 		}
 		mn := baseMnemonic(in.Insn.Mnemonic)
 		imms := immsOf(in)
 		regs := regsOf(in)
+		safeBind := allowBind && !moduleProtectedOffset(m.Code.TryBlocks, in.Offset)
 		setReg := func(r uint32, v modVarValue) {
 			if v.expr == nil {
 				delete(st.regs, r)
@@ -305,7 +365,7 @@ func moduleInitialDecls(f *abc.File, c *abc.Class, m *abc.Method) ([]*modVarDecl
 		switch mn {
 		case "nop":
 		case "newlexenv", "newlexenvwithname":
-			if st.stackKnown {
+			if trackLexEnv && st.stackKnown {
 				st.stack = append(st.stack, in.Offset)
 			}
 			st.acc = modVarValue{}
@@ -372,6 +432,58 @@ func moduleInitialDecls(f *abc.File, c *abc.Class, m *abc.Method) ([]*modVarDecl
 					st.acc = anyVal(varExpr(name))
 				}
 			}
+		case "ldlocalmodulevar":
+			st.acc = modVarValue{}
+			if len(imms) > 0 {
+				st.acc = loadSlotBinding(st, true, int(imms[0].U))
+			}
+		case "ldlexvar":
+			st.acc = modVarValue{}
+			if len(imms) >= 2 && st.stackKnown {
+				level, slot := int(imms[0].U), int(imms[1].U)
+				if idx := len(st.stack) - 1 - level; idx == 0 {
+					st.acc = loadSlotBinding(st, false, slot)
+				}
+			}
+		case "defineclasswithbuffer":
+			st.acc = modVarValue{}
+			if target := moduleInstructionMethod(f, m, in); target != nil && target.IsConstructor() {
+				if name := methodRefName(f, target); name != "" && validIdent(name) && !isReservedWord(name) {
+					st.acc = anyVal(varExpr(name))
+				}
+			}
+		case "newobjrange":
+			st.acc = modVarValue{}
+			if len(regs) == 0 || len(imms) < 1 {
+				moduleInvalidateMutableLits(st)
+				break
+			}
+			start := regs[len(regs)-1]
+			count := int(lastImm(in))
+			if count < 1 || start+uint32(count) > 256 {
+				moduleInvalidateMutableLits(st)
+				break
+			}
+			callee := st.regs[start]
+			args := make([]Expr, 0, count-1)
+			ok := callee.expr != nil && moduleSimpleNewCallee(callee.expr)
+			if ok {
+				for i := 1; i < count; i++ {
+					v := st.regs[start+uint32(i)]
+					if v.expr == nil {
+						ok = false
+						break
+					}
+					args = append(args, v.expr)
+				}
+			}
+			if !ok {
+				moduleInvalidateMutableLits(st)
+				break
+			}
+			newExpr := &New{Callee: callee.expr, Args: args}
+			moduleInvalidateMutableArgs(st, append([]Expr{callee.expr}, args...)...)
+			st.acc = modVarValue{expr: newExpr, typ: moduleNewExprType(callee.expr)}
 		case "createemptyobject":
 			st.acc = anyVal(&ObjectLit{})
 		case "createemptyarray":
@@ -432,7 +544,7 @@ func moduleInitialDecls(f *abc.File, c *abc.Class, m *abc.Method) ([]*modVarDecl
 				moduleInvalidateMutableLits(st)
 				break
 			}
-			moduleInvalidateMutableLits(st)
+			moduleInvalidateMutableArgs(st, append([]Expr{callee.expr, recv.expr}, args...)...)
 			st.acc = modVarValue{expr: expr, typ: moduleCallExprType(callee.expr)}
 		case "callarg0", "callarg1", "callarg2", "callarg3", "callargs2", "callargs3":
 			callee := st.acc
@@ -463,7 +575,7 @@ func moduleInitialDecls(f *abc.File, c *abc.Class, m *abc.Method) ([]*modVarDecl
 				moduleInvalidateMutableLits(st)
 				break
 			}
-			moduleInvalidateMutableLits(st)
+			moduleInvalidateMutableArgs(st, append([]Expr{callee.expr}, args...)...)
 			st.acc = modVarValue{
 				expr: &Call{Callee: callee.expr, Args: args},
 				typ:  moduleCallExprType(callee.expr),
@@ -481,12 +593,15 @@ func moduleInitialDecls(f *abc.File, c *abc.Class, m *abc.Method) ([]*modVarDecl
 				// deprecated.stlexvar carries the value in a register.
 				value = st.regs[regs[0]]
 			}
+			storeSlotBinding(st, false, slot, value, safeBind)
 			return &moduleSlotStore{module: false, slot: slot, value: value}
 		case "stmodulevar":
 			if len(imms) < 1 {
 				break
 			}
-			return &moduleSlotStore{module: true, slot: int(imms[0].U), value: st.acc}
+			slot := int(imms[0].U)
+			storeSlotBinding(st, true, slot, st.acc, safeBind)
+			return &moduleSlotStore{module: true, slot: slot, value: st.acc}
 		case "stobjbyname", "stownbyname", "definepropertybyname", "definefieldbyname":
 			if len(regs) == 0 {
 				break
@@ -677,8 +792,9 @@ func moduleInitialDecls(f *abc.File, c *abc.Class, m *abc.Method) ([]*modVarDecl
 		inQueue[bi] = false
 		st := cloneModuleSimState(inStates[bi])
 		b := &blocks[bi]
+		uncond := unconditional(bi)
 		for idx := b.start; idx < b.end; idx++ {
-			transfer(&flowInsts[idx], st)
+			transfer(&flowInsts[idx], st, uncond)
 		}
 		for _, succ := range b.succ {
 			if succ < 0 || succ >= n || !reachable[succ] {
@@ -707,7 +823,7 @@ func moduleInitialDecls(f *abc.File, c *abc.Class, m *abc.Method) ([]*modVarDecl
 		uncond := unconditional(bi)
 		for idx := b.start; idx < b.end; idx++ {
 			in := &flowInsts[idx]
-			store := transfer(in, st)
+			store := transfer(in, st, uncond)
 			if store == nil {
 				continue
 			}
@@ -718,24 +834,56 @@ func moduleInitialDecls(f *abc.File, c *abc.Class, m *abc.Method) ([]*modVarDecl
 	return order, names
 }
 
+// moduleSlotBinding is one module-environment slot whose source binding name
+// is known and has been written unconditionally on the current path. Reads of
+// such a slot yield the source identifier rather than an inlined literal so a
+// later module initializer preserves references to the earlier declaration.
+type moduleSlotBinding struct {
+	val  modVarValue
+	name string
+}
+
 type moduleSimState struct {
-	regs       map[uint32]modVarValue
-	acc        modVarValue
-	stack      []int
-	stackKnown bool
+	regs        map[uint32]modVarValue
+	acc         modVarValue
+	stack       []int
+	stackKnown  bool
+	lexSlots    map[int]moduleSlotBinding
+	moduleSlots map[int]moduleSlotBinding
 }
 
 func cloneModuleSimState(st *moduleSimState) *moduleSimState {
 	out := &moduleSimState{
-		regs:       make(map[uint32]modVarValue, len(st.regs)),
-		acc:        st.acc,
-		stackKnown: st.stackKnown,
+		regs:        make(map[uint32]modVarValue, len(st.regs)),
+		acc:         st.acc,
+		stackKnown:  st.stackKnown,
+		lexSlots:    maps.Clone(st.lexSlots),
+		moduleSlots: maps.Clone(st.moduleSlots),
 	}
 	maps.Copy(out.regs, st.regs)
 	if st.stackKnown && len(st.stack) > 0 {
 		out.stack = append([]int(nil), st.stack...)
 	}
 	return out
+}
+
+func moduleSlotBoundEqual(a, b moduleSlotBinding) bool {
+	return a.name == b.name && moduleValEqual(a.val, b.val)
+}
+
+func joinModuleSlotMap(dst *map[int]moduleSlotBinding, src map[int]moduleSlotBinding) bool {
+	changed := false
+	if *dst == nil {
+		*dst = map[int]moduleSlotBinding{}
+	}
+	for slot, cur := range *dst {
+		other, ok := src[slot]
+		if !ok || !moduleSlotBoundEqual(cur, other) {
+			delete(*dst, slot)
+			changed = true
+		}
+	}
+	return changed
 }
 
 func moduleObjectLitSet(e Expr, key string, val Expr) (Expr, bool) {
@@ -826,6 +974,74 @@ func moduleInvalidateMutableLits(st *moduleSimState) {
 	}
 }
 
+// moduleInvalidateMutableArgs drops tracked object/array literals that appear
+// as operands of a call or construction. Unlike broad invalidation, a fresh
+// array being populated in a register is preserved because it did not escape
+// into the call.
+func moduleInvalidateMutableArgs(st *moduleSimState, exprs ...Expr) {
+	if st == nil || len(exprs) == 0 {
+		return
+	}
+	targets := map[string]bool{}
+	var collect func(Expr)
+	collect = func(e Expr) {
+		if e == nil {
+			return
+		}
+		if moduleMutableLiteral(e) {
+			targets[exprString(e)] = true
+		}
+		switch x := e.(type) {
+		case *Prop:
+			collect(x.Obj)
+		case *Index:
+			collect(x.Obj)
+			collect(x.Idx)
+		case *Call:
+			collect(x.Callee)
+			for _, a := range x.Args {
+				collect(a)
+			}
+		case *New:
+			collect(x.Callee)
+			for _, a := range x.Args {
+				collect(a)
+			}
+		case *Bin:
+			collect(x.L)
+			collect(x.R)
+		case *Un:
+			collect(x.X)
+		case *Ternary:
+			collect(x.Cond)
+			collect(x.Then)
+			collect(x.Else)
+		case *ObjectLit:
+			for _, f := range x.Fields {
+				collect(f.Value)
+			}
+		case *ArrayLit:
+			for _, el := range x.Elems {
+				collect(el)
+			}
+		}
+	}
+	for _, e := range exprs {
+		collect(e)
+	}
+	if len(targets) == 0 {
+		return
+	}
+	for r, v := range st.regs {
+		if v.expr != nil && moduleMutableLiteral(v.expr) && targets[exprString(v.expr)] {
+			delete(st.regs, r)
+		}
+	}
+	if st.acc.expr != nil && moduleMutableLiteral(st.acc.expr) && targets[exprString(st.acc.expr)] {
+		st.acc = modVarValue{}
+	}
+}
+
 func moduleValEqual(a, b modVarValue) bool {
 	if a.expr == nil || b.expr == nil {
 		return a.expr == nil && b.expr == nil
@@ -857,6 +1073,12 @@ func joinModuleSimState(dst, src *moduleSimState) bool {
 			dst.stack = nil
 			changed = true
 		}
+	}
+	if joinModuleSlotMap(&dst.lexSlots, src.lexSlots) {
+		changed = true
+	}
+	if joinModuleSlotMap(&dst.moduleSlots, src.moduleSlots) {
+		changed = true
 	}
 	return changed
 }
@@ -1070,6 +1292,57 @@ func moduleCallWithReceiverExpr(callee, recv Expr, args []Expr) (Expr, bool) {
 		Callee: &Prop{Obj: callee, Name: "call"},
 		Args:   append([]Expr{recv}, args...),
 	}, true
+}
+
+// moduleInstructionMethod resolves the method entity operand of definefunc,
+// definemethod and defineclasswithbuffer instructions.
+func moduleInstructionMethod(f *abc.File, m *abc.Method, in *isa.Inst) *abc.Method {
+	if f == nil || m == nil || in == nil {
+		return nil
+	}
+	for _, v := range in.Values {
+		if v.Kind != isa.ID || v.IDKind != "method" {
+			continue
+		}
+		off, ok := f.ResolveOffsetByIndex(m.ID, uint32(v.U))
+		if !ok {
+			return nil
+		}
+		return f.MethodAt(off)
+	}
+	return nil
+}
+
+// moduleSimpleNewCallee accepts only a plain global/local constructor or a
+// dotted namespace/class path. Computed callees or call results fail closed.
+func moduleSimpleNewCallee(e Expr) bool {
+	switch x := e.(type) {
+	case *Var:
+		return x.Name != "" && validIdent(x.Name) && !isReservedWord(x.Name)
+	case *Prop:
+		if x.Name == "" || !validIdent(x.Name) {
+			return false
+		}
+		switch obj := x.Obj.(type) {
+		case *Var:
+			return obj.Name != "" && validIdent(obj.Name) && !isReservedWord(obj.Name)
+		case *Prop:
+			return moduleSimpleNewCallee(obj)
+		}
+	}
+	return false
+}
+
+func moduleNewExprType(callee Expr) string {
+	switch x := callee.(type) {
+	case *Var:
+		return x.Name
+	case *Prop:
+		if x.Name != "" && validIdent(x.Name) {
+			return x.Name
+		}
+	}
+	return "any"
 }
 
 func moduleCallExprType(callee Expr) string {

@@ -21,6 +21,7 @@ func suppressPureModuleMain(f *abc.File, c *abc.Class, cache *methodCache) bool 
 			continue
 		}
 		seen = true
+		prepareModuleStaticInitializers(f, c, m, cache)
 		if !moduleMainStmtsPure(f, c, m, cache) {
 			return false
 		}
@@ -37,6 +38,8 @@ type moduleMainContext struct {
 	byName  map[string]*modVarDecl
 	decls   map[string]bool
 	enums   map[string]bool
+	aliases map[string]Expr
+	pending map[string]bool
 }
 
 func newModuleMainContext(f *abc.File, c *abc.Class, m *abc.Method, cache *methodCache) *moduleMainContext {
@@ -48,6 +51,8 @@ func newModuleMainContext(f *abc.File, c *abc.Class, m *abc.Method, cache *metho
 		byName:  map[string]*modVarDecl{},
 		decls:   map[string]bool{},
 		enums:   map[string]bool{},
+		aliases: map[string]Expr{},
+		pending: map[string]bool{},
 	}
 	if c == nil {
 		return ctx
@@ -86,12 +91,25 @@ func newModuleMainContext(f *abc.File, c *abc.Class, m *abc.Method, cache *metho
 			ctx.lexVars[d.slot] = d
 		}
 	}
+	for _, d := range moduleMainDecompiledDecls(f, c, m, cache) {
+		if d == nil || d.name == "" || ctx.byName[d.name] != nil {
+			continue
+		}
+		ctx.byName[d.name] = d
+	}
 	return ctx
 }
 
 func (ctx *moduleMainContext) coversVarValue(name string, value Expr) bool {
 	d := ctx.byName[name]
-	return d != nil && d.value != nil && value != nil && exprString(d.value) == exprString(value)
+	if d == nil || d.value == nil || value == nil {
+		return false
+	}
+	if ctx.exprKey(d.value) != ctx.exprKey(value) {
+		return false
+	}
+	ctx.markAliasesUsed(value)
+	return true
 }
 
 // letRepresented recognizes a module declaration that module_vars.go recovered
@@ -108,7 +126,11 @@ func (ctx *moduleMainContext) letRepresented(l *Let) bool {
 	if l.Value == nil || moduleIsUndefinedExpr(l.Value) {
 		return true
 	}
-	return d.value != nil && exprString(d.value) == exprString(l.Value)
+	if d.value == nil || ctx.exprKey(d.value) != ctx.exprKey(l.Value) {
+		return false
+	}
+	ctx.markAliasesUsed(l.Value)
+	return true
 }
 
 // exprRepresented recognizes a standalone expression that matches the
@@ -119,11 +141,12 @@ func (ctx *moduleMainContext) exprRepresented(e Expr, budget map[string]int) boo
 	if e == nil {
 		return false
 	}
-	s := exprString(e)
+	s := ctx.exprKey(e)
 	if budget[s] <= 0 {
 		return false
 	}
 	budget[s]--
+	ctx.markAliasesUsed(e)
 	return true
 }
 
@@ -136,10 +159,34 @@ func moduleMainStmtsPure(f *abc.File, c *abc.Class, m *abc.Method, cache *method
 	exprBudget := map[string]int{}
 	for _, d := range ctx.byName {
 		if d != nil && d.value != nil {
-			exprBudget[exprString(d.value)]++
+			exprBudget[ctx.exprKey(d.value)]++
 		}
 	}
-	for _, s := range stmts {
+	tempBindings := map[string][]string{}
+	pendingDecls := map[string]bool{}
+	for i := 0; i < len(stmts); {
+		tempName := ""
+		if l, ok := stmts[i].(*Let); ok && l != nil {
+			tempName = l.Name
+		}
+		if next, built, ok := ctx.matchedModuleLiteralBuild(stmts, i); ok {
+			key := ctx.exprKey(built)
+			if exprBudget[key] > 0 {
+				exprBudget[key]--
+				if tempName != "" {
+					tempBindings[tempName] = ctx.namesForKey(key)
+				}
+			} else if tempName != "" {
+				ctx.aliases[tempName] = built
+				ctx.pending[tempName] = true
+			} else {
+				return false
+			}
+			i = next
+			continue
+		}
+		s := stmts[i]
+		i++
 		switch x := s.(type) {
 		case *Comment:
 			continue
@@ -149,15 +196,22 @@ func moduleMainStmtsPure(f *abc.File, c *abc.Class, m *abc.Method, cache *method
 			}
 			return false
 		case *Let:
-			if !moduleTrivialWiringLet(x) && !ctx.letRepresented(x) {
-				return false
-			}
-		case *Assign:
-			if moduleMainExportAssign(f, c, x) {
+			if moduleTrivialWiringLet(x) || ctx.letRepresented(x) {
 				continue
 			}
-			if !ctx.assignRepresented(x) {
+			if x.Decl && (x.Value == nil || moduleIsUndefinedExpr(x.Value)) && validIdent(x.Name) && !isReservedWord(x.Name) {
+				pendingDecls[x.Name] = true
+				continue
+			}
+			return false
+		case *Assign:
+			accepted := moduleMainExportAssign(f, c, x) || ctx.defaultExportAlias(x) ||
+				ctx.prototypeMethodAssign(x) || ctx.tempBindingAssign(f, c, x, tempBindings)
+			if !accepted && !ctx.assignRepresented(x) {
 				return false
+			}
+			if t, ok := x.Target.(*Var); ok && pendingDecls[t.Name] {
+				delete(pendingDecls, t.Name)
 			}
 		case *ExprStmt:
 			if moduleMainStaticInitCall(f, c, x.Value, cache) {
@@ -183,7 +237,130 @@ func moduleMainStmtsPure(f *abc.File, c *abc.Class, m *abc.Method, cache *method
 			return false
 		}
 	}
-	return true
+	return len(ctx.pending) == 0 && len(pendingDecls) == 0
+}
+
+// defaultExportAlias recognizes the compiler's default-export wiring
+// (`exports.default = ClassName`), whose local export name is a synthetic
+// placeholder while the real top-level declaration is rendered by name.
+func (ctx *moduleMainContext) defaultExportAlias(x *Assign) bool {
+	if ctx == nil || x == nil {
+		return false
+	}
+	prop, ok := x.Target.(*Prop)
+	if !ok || prop == nil || prop.Name != "default" {
+		return false
+	}
+	obj, ok := prop.Obj.(*Var)
+	if !ok || obj.Name != "exports" {
+		return false
+	}
+	local, ok := x.Value.(*Var)
+	if !ok || local.Name == "" || !ctx.decls[local.Name] {
+		return false
+	}
+	md := ctx.f.ModuleDataForClass(ctx.c)
+	if md == nil {
+		return false
+	}
+	for _, ex := range md.Exports {
+		if ex.Kind != "local" || ex.ExportName != "default" {
+			continue
+		}
+		if ex.LocalName == local.Name || !validIdent(ex.LocalName) || strings.HasPrefix(ex.LocalName, "*") {
+			return true
+		}
+	}
+	return false
+}
+
+// prototypeMethodAssign recognizes the compiler's slow-path class method
+// wiring (`Class.prototype.method = method`) when the class is rendered via
+// module layout and the target method is one of its rendered declarations.
+func (ctx *moduleMainContext) prototypeMethodAssign(x *Assign) bool {
+	if ctx == nil || x == nil || ctx.c == nil || ctx.layout.failSafe {
+		return false
+	}
+	target, ok := x.Target.(*Prop)
+	if !ok || target == nil {
+		return false
+	}
+	proto, ok := target.Obj.(*Prop)
+	if !ok || proto == nil || proto.Name != "prototype" {
+		return false
+	}
+	cls, ok := proto.Obj.(*Var)
+	if !ok || cls.Name == "" || !ctx.decls[cls.Name] {
+		return false
+	}
+	val, ok := x.Value.(*Var)
+	if !ok || val.Name != target.Name || target.Name == "" {
+		return false
+	}
+	var groupKey string
+	for i := range ctx.layout.groups {
+		if ctx.layout.groups[i].name == cls.Name {
+			groupKey = ctx.layout.groups[i].key
+			break
+		}
+	}
+	if groupKey == "" {
+		return false
+	}
+	names := moduleClassMethodNames(ctx.c, ctx.layout)
+	for _, m := range ctx.c.Methods {
+		if m == nil || methodGroupKey(m.Name) != groupKey {
+			continue
+		}
+		if name, ok := names.byPtr[m]; ok && name == target.Name {
+			return true
+		}
+	}
+	return false
+}
+
+// tempBindingAssign recognizes the final store of a temporarily built
+// literal into its recovered module binding or export slot.
+func (ctx *moduleMainContext) tempBindingAssign(f *abc.File, c *abc.Class, x *Assign, tempBindings map[string][]string) bool {
+	if ctx == nil || x == nil {
+		return false
+	}
+	v, ok := x.Value.(*Var)
+	if !ok || v.Name == "" {
+		return false
+	}
+	names := tempBindings[v.Name]
+	if len(names) == 0 {
+		if alias, ok := ctx.aliases[v.Name]; ok && alias != nil {
+			names = ctx.namesForKey(ctx.exprKey(alias))
+		}
+	}
+	if len(names) == 0 {
+		return false
+	}
+	has := func(name string) bool {
+		for _, n := range names {
+			if n == name {
+				return true
+			}
+		}
+		return false
+	}
+	matched := false
+	switch t := x.Target.(type) {
+	case *Var:
+		matched = has(t.Name)
+	case *Prop:
+		obj, ok := t.Obj.(*Var)
+		if !ok || obj.Name != "exports" || !moduleMainExportExists(f, c, t.Name) {
+			return false
+		}
+		matched = has(t.Name)
+	}
+	if matched {
+		ctx.markAliasesUsed(x.Value)
+	}
+	return matched
 }
 
 // assignRepresented recognizes compiler wiring whose effect is already present
@@ -220,6 +397,9 @@ func (ctx *moduleMainContext) assignRepresented(x *Assign) bool {
 			return true
 		}
 		if v, ok := x.Value.(*Var); ok && ctx.decls[v.Name] {
+			if t.Name != "" && ctx.byName[t.Name] == nil && !ctx.decls[t.Name] {
+				ctx.aliases[t.Name] = x.Value
+			}
 			return true
 		}
 		return false
@@ -252,6 +432,8 @@ func moduleIsUndefinedExpr(e Expr) bool {
 		return strings.TrimSpace(v.Text) == "undefined"
 	case *Var:
 		return v.Name == "undefined"
+	case *Raw:
+		return strings.TrimSpace(v.Text) == "undefined"
 	}
 	return false
 }
