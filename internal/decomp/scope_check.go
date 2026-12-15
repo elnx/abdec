@@ -26,6 +26,8 @@ package decomp
 // for loop bindings (`for (const x of ...)`), which cannot be hoisted without
 // rewriting the loop.
 
+import "slices"
+
 // escapedLet collects the hoist metadata for one escaping name.
 type escapedLet struct {
 	typ      string
@@ -171,8 +173,7 @@ func (c *scopeCheck) scanList(list []Stmt, outside map[string]bool) {
 		return
 	}
 	later := c.cloneReads(outside)
-	for i := len(list) - 1; i >= 0; i-- {
-		s := list[i]
+	for _, s := range slices.Backward(list) {
 		if l, ok := s.(*Let); ok {
 			// A read later in the same list is in scope: the declaration only
 			// escapes to the enclosing context.

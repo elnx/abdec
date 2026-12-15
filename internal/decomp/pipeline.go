@@ -21,6 +21,18 @@ var methodPostPasses = []methodPass{
 	{name: "reduceTemps", run: func(d *dctx) []Stmt { return d.reduceTemps(d.stmts) }},
 	{name: "dropDeadLocalStores", run: func(d *dctx) []Stmt { return dropDeadLocalStores(d.stmts, d.decls) }},
 	{name: "dropNoOpExprs", run: func(d *dctx) []Stmt { return dropNoOpExprs(d.stmts) }},
+	{name: "recoverArkUIBuilderChains", run: func(d *dctx) []Stmt { return recoverArkUIBuilderChains(d.stmts) }},
+	{name: "hoistEscapingLets", run: func(d *dctx) []Stmt {
+		out := hoistEscapingLets(d.stmts, nil)
+		// A hoisted declaration is emitted as a top-level Let. Mark it in
+		// decls so resultDecls does not emit a second declaration at entry.
+		for _, s := range out {
+			if l, ok := s.(*Let); ok && l.Decl {
+				d.decls[l.Name] = true
+			}
+		}
+		return out
+	}},
 }
 
 // postPasses returns the ordered pipeline. It is the single source of truth

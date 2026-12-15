@@ -16,6 +16,8 @@ func TestPostPassOrder(t *testing.T) {
 		"reduceTemps",
 		"dropDeadLocalStores",
 		"dropNoOpExprs",
+		"recoverArkUIBuilderChains",
+		"hoistEscapingLets",
 	}
 	passes := postPasses()
 	if len(passes) != len(want) {

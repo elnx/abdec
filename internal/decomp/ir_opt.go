@@ -14,6 +14,8 @@ package decomp
 // are never deleted. Branch conditions and Phi incoming lists count as uses, so
 // a value only reachable from control flow survives.
 
+import "slices"
+
 // irOptimize runs the value-IR optimization pass. It is safe to call on any
 // method produced by liftIR and is a no-op for nil or empty IR.
 func irOptimize(meth *irMethod) {
@@ -263,13 +265,7 @@ func irFindPhiMarker(phi *irPhi) *irInsn {
 			if other == nil {
 				continue
 			}
-			found := false
-			for _, u2 := range other.Uses {
-				if u2 == u {
-					found = true
-					break
-				}
-			}
+			found := slices.Contains(other.Uses, u)
 			if !found {
 				ok = false
 				break

@@ -1,5 +1,7 @@
 package decomp
 
+import "maps"
+
 import "github.com/elnx/abdec/internal/isa"
 
 // This file lifts the CFG into the value IR. Blocks are processed in reverse
@@ -20,9 +22,7 @@ type irState struct {
 
 func copyRegState(in map[uint32]*irValue) map[uint32]*irValue {
 	out := make(map[uint32]*irValue, len(in))
-	for r, v := range in {
-		out[r] = v
-	}
+	maps.Copy(out, in)
 	return out
 }
 
