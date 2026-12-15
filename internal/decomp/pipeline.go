@@ -48,6 +48,12 @@ var methodPostPasses = []methodPass{
 		}
 		return out
 	}},
+	// simplifyGotoGuards runs last: it rewrites the final statement tree
+	// after temp/boolean simplification and after hoistEscapingLets has made
+	// escaping block declarations explicit, so wrapping a fallback cannot
+	// hide a later read. Earlier passes still emit or rely on the raw label
+	// and goto shapes.
+	{name: "simplifyGotoGuards", run: func(d *dctx) []Stmt { return simplifyGotoGuards(d.stmts) }},
 }
 
 // postPasses returns the ordered pipeline. It is the single source of truth
