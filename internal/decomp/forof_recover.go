@@ -742,8 +742,99 @@ func newForOfProtocol(lists ...[]Stmt) *forOfProtocol {
 				}
 			})
 		}
+		if p.inferCloseReceivers(lists) {
+			changed = true
+		}
 	}
 	return p
+}
+
+// inferCloseReceivers marks register temporaries that the emitted statements
+// never assign and that are used as the receiver of a zero-argument .return()
+// close call. The compiler spills the iterator object into a register whose
+// setup binding is elided with a protected range, so the name survives only in
+// the close protocol:
+//
+//	let v9: any;                                  // decls, not statements
+//	try { let $t64 = v9.return(); } catch {}
+//
+// Such a name cannot be a user object: user values are parameters (aN) or are
+// assigned by a visible statement, and vN names are compiler registers. A user
+// .return() on an assigned value or on any other name therefore stays intact.
+// Returns true when a new temporary was discovered.
+func (p *forOfProtocol) inferCloseReceivers(lists [][]Stmt) bool {
+	assigned := map[string]bool{}
+	for _, list := range lists {
+		forOfWalkStmts(list, func(s Stmt) {
+			switch x := s.(type) {
+			case *Let:
+				if x.Value != nil {
+					assigned[x.Name] = true
+				}
+			case *Assign:
+				if v, ok := x.Target.(*Var); ok {
+					assigned[v.Name] = true
+				}
+			}
+		})
+	}
+	changed := false
+	for _, list := range lists {
+		forOfWalkStmts(list, func(s Stmt) {
+			forOfWalkStmtExprs(s, func(e Expr) {
+				call, ok := e.(*Call)
+				if !ok || len(call.Args) != 0 {
+					return
+				}
+				prop, ok := call.Callee.(*Prop)
+				if !ok || prop.Name != "return" {
+					return
+				}
+				v, ok := prop.Obj.(*Var)
+				if !ok || assigned[v.Name] || !forLooksLikeTemp(v.Name) || p.tempName(v.Name) {
+					return
+				}
+				p.temps[v.Name] = true
+				changed = true
+			})
+		})
+	}
+	return changed
+}
+
+// forOfWalkStmtExprs visits the expressions owned by one statement. Nested
+// statement lists are already covered by forOfWalkStmts; this only exposes the
+// expressions attached directly to the statement so protocol discovery sees
+// spilled close calls without visiting the same node repeatedly.
+func forOfWalkStmtExprs(s Stmt, visit func(Expr)) {
+	switch x := s.(type) {
+	case *Let:
+		forOfWalkExpr(x.Value, visit)
+	case *Assign:
+		forOfWalkExpr(x.Target, visit)
+		forOfWalkExpr(x.Value, visit)
+	case *ExprStmt:
+		forOfWalkExpr(x.Value, visit)
+	case *Return:
+		forOfWalkExpr(x.Value, visit)
+	case *Throw:
+		forOfWalkExpr(x.Value, visit)
+	case *If:
+		forOfWalkExpr(x.Cond, visit)
+	case *While:
+		forOfWalkExpr(x.Cond, visit)
+	case *DoWhile:
+		forOfWalkExpr(x.Cond, visit)
+	case *For:
+		forOfWalkExpr(x.Cond, visit)
+	case *ForOf:
+		forOfWalkExpr(x.Iterable, visit)
+	case *Switch:
+		forOfWalkExpr(x.Discriminant, visit)
+		for _, c := range x.Cases {
+			forOfWalkExpr(c.Value, visit)
+		}
+	}
 }
 
 // forOfWalkStmts visits every statement in a list and nested lists. Protocol
@@ -1077,34 +1168,33 @@ func (p *forOfProtocol) protocolTry(t *Try) bool {
 // for a compiler iterator-close guard, such as the always-false close flag or
 // the optional return-method existence test on a protocol temporary.
 func (p *forOfProtocol) closeGuardComment(text string) bool {
-	if !strings.Contains(text, "unstructured conditional jump") {
-		return false
-	}
-	_, after, ok := strings.Cut(text, "if (")
+	cond, ok := forOfMarkerGuardCond(text)
 	if !ok {
 		return false
 	}
-	rest := after
-	before0, _, ok0 := strings.Cut(rest, ")")
-	if !ok0 {
-		return false
-	}
-	cond := strings.TrimSpace(before0)
 	if cond == "!!false" {
 		return true
 	}
-	for _, op := range []string{"undefined == ", "undefined === "} {
-		if !strings.HasPrefix(cond, op) {
-			continue
-		}
-		target := strings.TrimSpace(strings.TrimPrefix(cond, op))
-		if !strings.HasSuffix(target, ".return") {
-			return false
-		}
-		recv := strings.TrimSpace(strings.TrimSuffix(target, ".return"))
-		return p.tempName(recv)
+	recv, ok := forOfReturnGuardCond(text)
+	return ok && p.tempName(recv)
+}
+
+// forOfMarkerGuardCond extracts the tested condition from an unstructured
+// conditional jump diagnostic. The condition text is produced by exprString,
+// so nested parentheses may appear; the guard terminator is the last
+// ") goto block " before the target.
+func forOfMarkerGuardCond(text string) (string, bool) {
+	const lead = "unstructured conditional jump: if ("
+	if !strings.HasPrefix(text, lead) {
+		return "", false
 	}
-	return false
+	rest := text[len(lead):]
+	end := strings.LastIndex(rest, ") goto block ")
+	if end < 0 {
+		return "", false
+	}
+	cond := strings.TrimSpace(rest[:end])
+	return cond, cond != ""
 }
 
 func forOfUnstructuredCatchComment(text string) bool {
@@ -1119,13 +1209,162 @@ func (p *forOfProtocol) noisyComment(text string) bool {
 
 // closeProtocolTry reports whether a try consists solely of iterator-close
 // protocol and contains at least one .return() close call on a proven
-// iterator temporary. Requiring close evidence keeps neutral user try/catch
-// and user calls to .return() intact.
+// iterator temporary, or carries the decompiler's own mixin close guard for an
+// unresolved receiver expression. Requiring close evidence keeps neutral user
+// try/catch and user calls to .return() intact.
 func (p *forOfProtocol) closeProtocolTry(t *Try) bool {
-	if t == nil || !p.protocolTry(t) {
+	if t == nil {
 		return false
 	}
-	return p.closeStmt(t)
+	if p.protocolTry(t) && p.closeStmt(t) {
+		return true
+	}
+	return p.guardedCloseTry(t)
+}
+
+// guardedCloseTry recognizes the iterator-close try left for a receiver the
+// decompiler could not resolve to a name, such as a spilled register rendered
+// as an expression:
+//
+//	try {
+//	  // unstructured conditional jump: if (undefined == "".return) goto block 34
+//	  let $t20 = "".return();
+//	} catch ($exception: any) {
+//	}
+//
+// The try must hold exactly one zero-argument .return() close call, carry the
+// decompiler's existence-test diagnostic for that same receiver expression,
+// and have only rethrow/empty handlers. Receiver variables are handled by
+// temporary evidence instead, so an assigned user object never matches here,
+// and a source-level .return() cannot carry the generated diagnostic.
+func (p *forOfProtocol) guardedCloseTry(t *Try) bool {
+	if t == nil || len(t.Catches) == 0 || len(t.Finally) != 0 {
+		return false
+	}
+	nonComment := 0
+	var recv Expr
+	for _, s := range t.Body {
+		if _, ok := s.(*Comment); ok {
+			continue
+		}
+		obj, ok := forOfCloseCallReceiver(s)
+		if !ok {
+			return false
+		}
+		nonComment++
+		recv = obj
+	}
+	if nonComment != 1 || recv == nil {
+		return false
+	}
+	if _, ok := recv.(*Var); ok {
+		return false
+	}
+	// The diagnostic renders the guarded property, so compare against the same
+	// rendering to account for the parentheses exprString adds around receivers.
+	target := exprString(&Prop{Obj: recv, Name: "return"})
+	guarded := false
+	for _, s := range t.Body {
+		c, ok := s.(*Comment)
+		if !ok {
+			continue
+		}
+		if text, ok := forOfReturnGuardTarget(c.Text); ok && text == target {
+			guarded = true
+		}
+	}
+	if !guarded {
+		return false
+	}
+	for _, h := range t.Catches {
+		if h.Type != "" && h.Type != "any" {
+			return false
+		}
+		if h.Param != "" && h.Param != "$exception" {
+			return false
+		}
+		for _, s := range h.Body {
+			switch x := s.(type) {
+			case *Comment:
+			case *Throw:
+				// Close handlers rethrow the exception, either as the catch
+				// parameter or as a constant propagated into the slot.
+				if x.Value == nil {
+					continue
+				}
+				switch x.Value.(type) {
+				case *Var, *Const:
+				default:
+					return false
+				}
+			case *Goto:
+				if !strings.HasPrefix(x.Name, "$L") {
+					return false
+				}
+			default:
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// forOfCloseCallReceiver returns the receiver of a zero-argument .return()
+// close call stored by one statement.
+func forOfCloseCallReceiver(st Stmt) (Expr, bool) {
+	var value Expr
+	switch x := st.(type) {
+	case *Let:
+		value = x.Value
+	case *Assign:
+		value = x.Value
+	case *ExprStmt:
+		value = x.Value
+	default:
+		return nil, false
+	}
+	call, ok := value.(*Call)
+	if !ok || len(call.Args) != 0 {
+		return nil, false
+	}
+	prop, ok := call.Callee.(*Prop)
+	if !ok || prop.Name != "return" {
+		return nil, false
+	}
+	return prop.Obj, true
+}
+
+// forOfReturnGuardTarget extracts the guarded property text of an
+// `undefined == <receiver>.return` close guard diagnostic, including the
+// receiver parentheses exactly as exprString rendered them.
+func forOfReturnGuardTarget(text string) (string, bool) {
+	cond, ok := forOfMarkerGuardCond(text)
+	if !ok {
+		return "", false
+	}
+	for _, op := range []string{"undefined == ", "undefined === "} {
+		rest, ok := strings.CutPrefix(cond, op)
+		if !ok {
+			continue
+		}
+		rest = strings.TrimSpace(rest)
+		if !strings.HasSuffix(rest, ".return") {
+			return "", false
+		}
+		return rest, true
+	}
+	return "", false
+}
+
+// forOfReturnGuardCond extracts the receiver expression text of an
+// `undefined == <receiver>.return` close guard diagnostic.
+func forOfReturnGuardCond(text string) (string, bool) {
+	target, ok := forOfReturnGuardTarget(text)
+	if !ok {
+		return "", false
+	}
+	recv := strings.TrimSpace(strings.TrimSuffix(target, ".return"))
+	return recv, recv != ""
 }
 
 // closeHandler reports whether every statement in a catch clause belongs to
@@ -1302,6 +1541,7 @@ func forOfCleanBody(stmts []Stmt, proto *forOfProtocol) []Stmt {
 			}
 		case *Try:
 			if proto.closeProtocolTry(x) {
+				out = forOfDropCloseMarkerComment(out)
 				continue
 			}
 			if body, ok := proto.unwrapTry(x); ok {
