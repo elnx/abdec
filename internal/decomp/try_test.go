@@ -328,3 +328,50 @@ func TestEmptyTryBodyKeepsExecutableCatch(t *testing.T) {
 		t.Fatalf("normal continuation is missing after the catch:\n%s", src)
 	}
 }
+
+// sharedContinuationHandlerMethod mirrors a compiler try table whose handler
+// entry is the next statement reached by normal control flow after a jump
+// outside the protected range. The handler is shared continuation code, not a
+// distinct catch body.
+func sharedContinuationHandlerMethod() *abc.Method {
+	code := []byte{
+		0x00,       // ldundefined
+		0x61, 0x00, // sta v0
+		0x4d, 0x02, // jmp +2 (to offset 5, outside the protected range)
+		0x61, 0x00, // sta v0 (shared continuation / handler entry)
+		0x65, // returnundefined
+	}
+	return &abc.Method{
+		Name: "shared_continuation",
+		Code: &abc.Code{
+			NumVRegs: 1,
+			CodeSize: uint32(len(code)),
+			Bytes:    code,
+			TryBlocks: []abc.TryBlock{{
+				StartPC: 0,
+				Length:  3,
+				Catches: []abc.CatchBlock{{HandlerPC: 5, CodeSize: 0}},
+			}},
+		},
+	}
+}
+
+func TestSharedContinuationHandlerStructured(t *testing.T) {
+	res, err := Method(&abc.File{}, sharedContinuationHandlerMethod())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := StmtsToString(res.Stmts)
+	if strings.Contains(got, "unstructured catch") {
+		t.Fatalf("shared continuation was emitted as an unstructured catch:\n%s", got)
+	}
+	if !strings.Contains(got, "} catch ($exception: any) {\n}\n") {
+		t.Fatalf("shared handler did not become an empty catch:\n%s", got)
+	}
+	if !strings.Contains(got, "return;") {
+		t.Fatalf("normal continuation after the handler was dropped:\n%s", got)
+	}
+	if strings.Contains(got, "goto $L") {
+		t.Fatalf("shared continuation degraded to a goto:\n%s", got)
+	}
+}

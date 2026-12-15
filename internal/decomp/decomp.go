@@ -13,6 +13,11 @@ import (
 
 const maxLiteralItems = 64
 
+// maxEmitDepth bounds emitRange recursion. Go stacks grow dynamically, and
+// generated code can contain long nested if/else dispatch chains; 1024 keeps
+// those structured while still capping pathological input.
+const maxEmitDepth = 1024
+
 // Result is the decompilation of one method.
 type Result struct {
 	Stmts []Stmt
@@ -47,6 +52,7 @@ type dctx struct {
 	used       map[uint32]bool
 	tempN      int
 	loop       *loop
+	loopStack  []*loop
 	emitted    map[int]bool
 	tryEmitted []bool
 	handled    map[int]bool
@@ -367,7 +373,7 @@ func (d *dctx) emitBlock(b *block, skipLast bool) {
 }
 
 func (d *dctx) emitRange(lo, hi int, lp *loop) {
-	if d.depth > 96 {
+	if d.depth > maxEmitDepth {
 		if lo < len(d.cfg.blocks) {
 			d.emit(&Comment{Text: "control flow too complex; emitting flat block"})
 			d.emitBlock(d.cfg.blocks[lo], false)
@@ -433,9 +439,21 @@ func (d *dctx) emitRange(lo, hi int, lp *loop) {
 				d.emit(&Comment{Text: fmt.Sprintf("bad jump target %d", last.Target)})
 			case lp != nil && t == lp.header:
 				d.emit(&Continue{})
-			case lp != nil && !lp.body.has(t):
-				// The jump leaves the loop body.
-				d.emit(&Break{})
+			case lp != nil:
+				if st, ok := d.ancestorLoopJump(lp, t); ok {
+					d.emit(st)
+				} else if !lp.body.has(t) {
+					// The jump leaves the loop body.
+					d.emit(&Break{})
+				} else if t == i+1 {
+					// Normal fall-through; nothing to emit.
+				} else if t > i && t <= hi {
+					// Blocks between i+1 and t are unreachable via this edge;
+					// emit them later only if another edge reaches them.
+				} else {
+					d.emit(&Comment{Text: fmt.Sprintf("unstructured jump to block %d", t)})
+					d.emit(d.gotoStmt(t))
+				}
 			case t == i+1:
 				// Normal fall-through; nothing to emit.
 			case t > i && t <= hi:
@@ -528,8 +546,7 @@ func (d *dctx) emitConditional(b *block, i, hi int, lp *loop, last isa.Inst) int
 	join := d.cfg.ipdom[i]
 	if join <= i || join > hi || join > len(d.cfg.blocks) {
 		// No usable join: flushPath emits the condition and both successors.
-		d.flushPath(cond, t, f, hi, lp)
-		return -1
+		return d.flushPath(cond, t, f, hi, lp)
 	}
 	if t < i && t != f {
 		// Irreducible backward edge: no structured form exists, but the edge
@@ -614,7 +631,7 @@ func endsTerminal(stmts []Stmt) bool {
 		return false
 	}
 	switch stmts[len(stmts)-1].(type) {
-	case *Return, *Throw, *Break, *Continue, *Goto, *RawStmt:
+	case *Return, *Throw, *Break, *Continue, *labeledBreak, *labeledContinue, *Goto, *RawStmt:
 		return true
 	}
 	return false
@@ -674,11 +691,13 @@ func splitLoopCondition(body []Stmt) (Expr, []Stmt) {
 
 // hasLoopContinue reports whether stmts contain a continue for the loop that
 // owns them. Continuations bound to a nested loop are not part of the owning
-// loop's level, so nested loop bodies are not descended into.
+// loop's level, so nested loop bodies are not descended into, except for
+// labeled continues: those target an enclosing loop and can bypass a trailing
+// guard of the owning loop even from inside a nested loop.
 func hasLoopContinue(stmts []Stmt) bool {
 	for _, s := range stmts {
 		switch x := s.(type) {
-		case *Continue:
+		case *Continue, *labeledContinue:
 			return true
 		case *If:
 			if hasLoopContinue(x.Then) || hasLoopContinue(x.Else) {
@@ -690,6 +709,75 @@ func hasLoopContinue(stmts []Stmt) bool {
 			}
 			for _, c := range x.Catches {
 				if hasLoopContinue(c.Body) {
+					return true
+				}
+			}
+		case *While:
+			if hasLabeledContinue(x.Body) {
+				return true
+			}
+		case *DoWhile:
+			if hasLabeledContinue(x.Body) {
+				return true
+			}
+		case *For:
+			if hasLabeledContinue(x.Init) || hasLabeledContinue(x.Post) || hasLabeledContinue(x.Body) {
+				return true
+			}
+		case *ForOf:
+			if hasLabeledContinue(x.Body) {
+				return true
+			}
+		case *Switch:
+			for _, c := range x.Cases {
+				if hasLabeledContinue(c.Body) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// hasLabeledContinue reports whether stmts contain a labeled continue at any
+// nesting depth.
+func hasLabeledContinue(stmts []Stmt) bool {
+	for _, s := range stmts {
+		switch x := s.(type) {
+		case *labeledContinue:
+			return true
+		case *If:
+			if hasLabeledContinue(x.Then) || hasLabeledContinue(x.Else) {
+				return true
+			}
+		case *While:
+			if hasLabeledContinue(x.Body) {
+				return true
+			}
+		case *DoWhile:
+			if hasLabeledContinue(x.Body) {
+				return true
+			}
+		case *For:
+			if hasLabeledContinue(x.Init) || hasLabeledContinue(x.Post) || hasLabeledContinue(x.Body) {
+				return true
+			}
+		case *ForOf:
+			if hasLabeledContinue(x.Body) {
+				return true
+			}
+		case *Switch:
+			for _, c := range x.Cases {
+				if hasLabeledContinue(c.Body) {
+					return true
+				}
+			}
+		case *Try:
+			if hasLabeledContinue(x.Body) {
+				return true
+			}
+			for _, c := range x.Catches {
+				if hasLabeledContinue(c.Body) {
 					return true
 				}
 			}
@@ -744,20 +832,22 @@ func (d *dctx) emitLoop(l *loop) {
 	regs := d.cfg.writtenRegs(l.header, l.end)
 	d.materialize(regs)
 	// A jump that cannot become a continue lands on the loop header, so the
-	// label belongs before the loop statement, not inside the body.
-	headerLabel := d.needsLabel(l.header)
-	if headerLabel {
-		if d.suppressLabels == nil {
-			d.suppressLabels = map[int]bool{}
-		}
-		d.suppressLabels[l.header] = true
+	// label belongs before the loop statement, not inside the body. An inner
+	// loop can also discover a labeled break/continue targeting this loop while
+	// the body is being emitted, so decide the label after the capture.
+	if d.suppressLabels == nil {
+		d.suppressLabels = map[int]bool{}
 	}
+	d.suppressLabels[l.header] = true
 	old := d.loop
 	d.loop = l
+	d.loopStack = append(d.loopStack, l)
 	body := d.capture(func() {
 		d.emitRange(l.header, l.end, l)
 	})
+	d.loopStack = d.loopStack[:len(d.loopStack)-1]
 	delete(d.suppressLabels, l.header)
+	headerLabel := d.needsLabel(l.header)
 	// Straight-line local writes stay symbolic while a block is emitted.
 	// Materialize them at the loop backedge, before the trailing continue, or
 	// the body would appear empty and the loop would lose its computations.
@@ -804,6 +894,36 @@ func (d *dctx) emitLoop(l *loop) {
 		d.env.reg[r] = varExpr(name)
 	}
 	d.setAcc(undefinedExpr())
+}
+
+// ancestorLoopJump turns a jump that leaves the current loop into a labeled
+// break/continue when its target is an enclosing loop's header or exit. The
+// enclosing loop is labeled with its block-derived name before it is emitted.
+func (d *dctx) ancestorLoopJump(lp *loop, t int) (Stmt, bool) {
+	cur := -1
+	for i, v := range slices.Backward(d.loopStack) {
+		if v == lp {
+			cur = i
+			break
+		}
+	}
+	if cur < 0 {
+		return nil, false
+	}
+	for i := cur - 1; i >= 0; i-- {
+		anc := d.loopStack[i]
+		if t == anc.header {
+			if label := d.markJumpTarget(anc.header); label != "" {
+				return &labeledContinue{Label: label}, true
+			}
+		}
+		if t == anc.end {
+			if label := d.markJumpTarget(anc.header); label != "" {
+				return &labeledBreak{Label: label}, true
+			}
+		}
+	}
+	return nil, false
 }
 
 func scope(regs map[uint32]bool) []uint32 {

@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/elnx/abdec/internal/abc"
+	"github.com/elnx/abdec/internal/isa"
 )
 
 // openAbcFixture loads one of the bytecode fixtures from testdata.
@@ -317,5 +318,164 @@ func TestStructuredFixtureUnchanged(t *testing.T) {
 				t.Fatalf("%s/%s: structured method gained fallback markers:\n%s", c.Name, m.Name, got)
 			}
 		}
+	}
+}
+
+func flowInsn(mnemonic string) *isa.Insn {
+	for _, in := range isa.Table {
+		if in != nil && in.Mnemonic == mnemonic {
+			return in
+		}
+	}
+	panic("unknown test mnemonic " + mnemonic)
+}
+
+// TestForwardConditionalStructuresFallthroughRegion covers the common
+// if-without-join shape: branch to t, fall through a closed region [i+1,t),
+// then continue at t. The branch must become if (!cond) with the region body.
+func TestForwardConditionalStructuresFallthroughRegion(t *testing.T) {
+	jnez := flowInsn("jnez")
+	ldai := flowInsn("ldai")
+	sta := flowInsn("sta")
+	jmp := flowInsn("jmp")
+	ret := flowInsn("return")
+	blocks := []*block{
+		{index: 0, start: 0, insts: []isa.Inst{{Offset: 0, Insn: jnez, Target: 2}}, succ: []int{2, 1}},
+		{index: 1, start: 1, insts: []isa.Inst{
+			{Offset: 1, Insn: ldai, Values: []isa.Value{{Kind: isa.Imm, I: 1}}},
+			{Offset: 2, Insn: sta, Values: []isa.Value{regOperand(0)}},
+			{Offset: 3, Insn: jmp, Target: 2},
+		}, pred: []int{0}, succ: []int{2}},
+		{index: 2, start: 2, insts: []isa.Inst{{Offset: 2, Insn: ret}}, pred: []int{0, 1}},
+	}
+	d := loopTestCtx(blocks)
+	d.cfg.ipdom = []int{-1, -1, -1}
+	d.env.acc = varExpr("c")
+	d.emitRange(0, len(blocks), nil)
+	got := StmtsToString(d.stmts)
+	if strings.Contains(got, "unstructured conditional jump") {
+		t.Fatalf("forward conditional was not structured:\n%s", got)
+	}
+	for _, want := range []string{
+		"if (!c) {\n",
+		"v0 = 1;\n",
+		"$acc0 = 1;\n",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %q in:\n%s", want, got)
+		}
+	}
+	if !d.emitted[1] {
+		t.Fatalf("body block was not emitted:\n%s", got)
+	}
+}
+
+// TestForwardConditionalDeclinesExternalEntry makes sure the structuring is
+// conservative: a region entered from outside keeps the diagnostic fallback.
+func TestForwardConditionalDeclinesExternalEntry(t *testing.T) {
+	jnez := flowInsn("jnez")
+	jmp := flowInsn("jmp")
+	blocks := []*block{
+		{index: 0, start: 0, insts: []isa.Inst{{Offset: 0, Insn: jnez, Target: 2}}, succ: []int{2, 1}},
+		{index: 1, start: 1, insts: []isa.Inst{{Offset: 1, Insn: jmp, Target: 2}}, pred: []int{0, 3}, succ: []int{2}},
+		{index: 2, start: 2, insts: []isa.Inst{{Offset: 2, Insn: jmp, Target: 2}}, pred: []int{0, 1}},
+		{index: 3, start: 3, insts: []isa.Inst{{Offset: 3, Insn: jmp, Target: 1}}, succ: []int{1}},
+	}
+	d := loopTestCtx(blocks)
+	d.cfg.ipdom = []int{-1, -1, -1, -1}
+	d.env.acc = varExpr("c")
+	d.emitted[0] = true
+	if _, ok := d.emitForwardConditional(varExpr("c"), 0, 2, 4, nil); ok {
+		t.Fatalf("external entry was structured:\n%s", StmtsToString(d.stmts))
+	}
+	if strings.Contains(StmtsToString(d.stmts), "if (") {
+		t.Fatalf("declined condition emitted structure:\n%s", StmtsToString(d.stmts))
+	}
+}
+
+// TestAncestorLoopJumpUsesLabeledBreakAndContinue covers jumps from a nested
+// loop that target the enclosing loop header or exit.
+func TestAncestorLoopJumpUsesLabeledBreakAndContinue(t *testing.T) {
+	blocks := []*block{jumpBlock(0, 1), jumpBlock(1, 2), jumpBlock(2, 0), jumpBlock(3, 4), jumpBlock(4, 4)}
+	d, inner := newLoopTestCtx(blocks)
+	outerBody := newBitset(len(blocks))
+	for i := range 4 {
+		outerBody.set(i)
+	}
+	innerBody := newBitset(len(blocks))
+	innerBody.set(1)
+	innerBody.set(2)
+	outer := &loop{header: 0, latch: 3, end: 4, body: outerBody}
+	inner = &loop{header: 1, latch: 2, end: 3, body: innerBody}
+	d.loopStack = []*loop{outer, inner}
+
+	d.emitRange(2, 3, inner)
+	got := StmtsToString(d.stmts)
+	if !strings.Contains(got, "continue $L0;") || !d.jumpLabels[0] {
+		t.Fatalf("outer continue was not labeled:\n%s", got)
+	}
+
+	e, _ := newLoopTestCtx(blocks)
+	e.loopStack = []*loop{outer, inner}
+	e.emitRange(3, 4, inner)
+	got = StmtsToString(e.stmts)
+	if !strings.Contains(got, "break $L0;") || !e.jumpLabels[0] {
+		t.Fatalf("outer break was not labeled:\n%s", got)
+	}
+}
+
+// TestEnclosingLoopGetsLabelForInnerJump exercises emitLoop so the label is
+// emitted before the enclosing loop statement that inner jumps target.
+func TestEnclosingLoopGetsLabelForInnerJump(t *testing.T) {
+	blocks := []*block{
+		jumpBlock(0, 1),
+		jumpBlock(1, 2),
+		jumpBlock(2, 0),
+		jumpBlock(3, 0),
+	}
+	d := loopTestCtx(blocks)
+	outerBody := newBitset(len(blocks))
+	for i := range 4 {
+		outerBody.set(i)
+	}
+	innerBody := newBitset(len(blocks))
+	innerBody.set(1)
+	innerBody.set(2)
+	outer := &loop{header: 0, latch: 3, end: 3, body: outerBody}
+	inner := &loop{header: 1, latch: 2, end: 3, body: innerBody}
+	d.cfg.loops[0] = outer
+	d.cfg.loops[1] = inner
+	d.emitLoop(outer)
+	got := StmtsToString(d.stmts)
+	want := "$L0:\nwhile (true) {\n  while (true) {\n    continue $L0;\n  }\n}\n"
+	if got != want {
+		t.Fatalf("labeled nesting:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// TestLabeledContinueBlocksDoWhileConversion covers the conservative loop
+// shape check: a labeled continue targeting an enclosing loop can bypass the
+// trailing guard even when emitted inside a nested loop.
+func TestLabeledContinueBlocksDoWhileConversion(t *testing.T) {
+	inner := &While{Body: []Stmt{&labeledContinue{Label: "$L0"}}}
+	body := []Stmt{inner, &If{Cond: varExpr("done"), Then: []Stmt{&Break{}}}}
+	if _, ok := loopStatement(body).(*DoWhile); ok {
+		t.Fatalf("nested labeled continue was converted to do-while:\n%s", StmtsToString(body))
+	}
+}
+
+// TestDeepNestedIfRendersAndCleans covers the raised emit recursion bound:
+// cleanup, temp reduction, and rendering must handle deep if/else chains.
+func TestDeepNestedIfRendersAndCleans(t *testing.T) {
+	body := []Stmt{&Return{Value: varExpr("x")}}
+	for range 300 {
+		body = []Stmt{&If{Cond: varExpr("c"), Then: body, Else: []Stmt{&Return{Value: varExpr("y")}}}}
+	}
+	body = cleanup(body)
+	d := newTestDctx()
+	body = d.reduceTemps(body)
+	got := StmtsToString(body)
+	if !strings.Contains(got, "return x;") {
+		t.Fatalf("deep chain lost its body:\n%s", got[:min(len(got), 300)])
 	}
 }

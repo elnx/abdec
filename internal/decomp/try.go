@@ -66,6 +66,16 @@ func (d *dctx) emitTry(start, ti, hi int, lp *loop) int {
 func (d *dctx) buildCatches(reg *tryRegion, base *env) []Catch {
 	catches := make([]Catch, 0, len(reg.catches))
 	for _, h := range reg.catches {
+		if d.handlerSharedWithNormal(h, reg) {
+			// The compiler reused the normal continuation as the exception
+			// handler entry (for example a per-instruction try table whose
+			// handler is the next statement). The handler code belongs to the
+			// normal walk, not to the catch body; an empty catch keeps the
+			// guarded instruction while leaving the continuation once.
+			d.handled[h.start] = true
+			catches = append(catches, Catch{Type: h.typeName, Param: "$exception"})
+			continue
+		}
 		end := d.handlerEnd(h)
 		// Different catch types may share one handler body. Re-emit the body
 		// for each clause so both catch blocks stay visible.
@@ -159,10 +169,19 @@ func (d *dctx) structuredTry(reg *tryRegion, hi int) bool {
 		return false
 	}
 	for _, h := range reg.catches {
-		if h.start < 0 || h.end <= h.start || h.end > n {
+		if h.start < 0 || h.start >= n {
 			return false
 		}
 		if d.emitted[h.start] {
+			return false
+		}
+		if d.handlerSharedWithNormal(h, reg) {
+			if h.start < reg.blockEnd {
+				return false // shared continuation overlaps protected code
+			}
+			continue
+		}
+		if h.end <= h.start || h.end > n {
 			return false
 		}
 		end := d.handlerEnd(h)
@@ -174,6 +193,22 @@ func (d *dctx) structuredTry(reg *tryRegion, hi int) bool {
 		}
 	}
 	return true
+}
+
+// handlerSharedWithNormal reports whether a handler entry block is also
+// reachable from outside the protected range through normal control flow. Such
+// a block is shared continuation code, not a distinct catch body; consuming it
+// as a catch would swallow the statements that follow the protected range.
+func (d *dctx) handlerSharedWithNormal(h tryCatch, reg *tryRegion) bool {
+	if h.start < 0 || h.start >= len(d.cfg.blocks) {
+		return false
+	}
+	for _, p := range d.cfg.blocks[h.start].pred {
+		if p >= 0 && p < len(d.cfg.reachable) && d.cfg.reachable[p] && (reg == nil || p < reg.blockStart || p >= reg.blockEnd) {
+			return true
+		}
+	}
+	return false
 }
 
 // handlerEnd extends a handler's recorded end through blocks that are reached

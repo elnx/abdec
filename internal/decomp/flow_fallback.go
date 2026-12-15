@@ -3,7 +3,29 @@ package decomp
 import (
 	"fmt"
 	"sort"
+	"strings"
 )
+
+// labeledBreak and labeledContinue express a jump that leaves a nested loop for
+// an enclosing loop. They keep structured semantics instead of degrading to a
+// label plus goto when the enclosing loop is already known.
+type labeledBreak struct{ Label string }
+
+func (s *labeledBreak) writeStmt(b *strings.Builder, indent int) {
+	writeIndent(b, indent)
+	b.WriteString("break ")
+	b.WriteString(s.Label)
+	b.WriteString(";\n")
+}
+
+type labeledContinue struct{ Label string }
+
+func (s *labeledContinue) writeStmt(b *strings.Builder, indent int) {
+	writeIndent(b, indent)
+	b.WriteString("continue ")
+	b.WriteString(s.Label)
+	b.WriteString(";\n")
+}
 
 // This file implements the explicit fallback for control flow the structured
 // emitter cannot express: labeled blocks, explicit gotos, and a coverage pass
@@ -188,29 +210,122 @@ func (d *dctx) fixupLabels(missing []int) {
 // tested condition always stays visible.
 //
 // A forward target is emitted later by the linear walk (coverage emits it if
-// no enclosing range reaches it). The fallthrough block is left to the
-// enclosing emitRange, so it too keeps its own structure instead of being
-// flattened into straight-line code. Rewriting a forward edge into a goto
-// would break the recovery passes that consume these statements (for-of and
-// switch), so the condition is recorded in the diagnostic comment instead.
+// no enclosing range reaches it). When the fallthrough blocks [f,t) form a
+// closed, unclaimed region, the conditional has the exact shape
+// if (!cond) { ... } and is emitted structurally; otherwise the fallthrough
+// block is left to the enclosing emitRange so recovery passes keep seeing it.
 //
 // A backward target was already emitted and the walk cannot return to it, so
 // the condition and both successors become explicit gotos. Neither branch can
 // disappear.
-func (d *dctx) flushPath(cond Expr, t, f, hi int, lp *loop) {
-	_ = hi
-	_ = lp
+func (d *dctx) flushPath(cond Expr, t, f, hi int, lp *loop) int {
 	i := f - 1
 	if t < 0 || t >= len(d.cfg.blocks) {
 		d.emit(&Comment{Text: "unstructured conditional jump"})
-		return
+		return -1
 	}
 	if t > i {
+		if next, ok := d.emitForwardConditional(cond, i, t, hi, lp); ok {
+			return next
+		}
 		d.emit(&Comment{Text: fmt.Sprintf("unstructured conditional jump: if (%s) goto block %d", exprString(cond), t)})
-		return
+		return -1
 	}
 	d.emit(&Comment{Text: "unstructured conditional jump"})
 	d.emitExplicitConditional(cond, t, f)
+	return -1
+}
+
+// emitForwardConditional structures "branch to t, else fall through the body"
+// as if (!cond) { body } when [f,t) is a closed region owned by this branch.
+// The body must not be entered from outside, must not contain try handler
+// entries or protected-range starts, must be fully reachable and unemitted,
+// and must only leave to t. Any uncertainty keeps the diagnostic fallback.
+func (d *dctx) emitForwardConditional(cond Expr, i, t, hi int, lp *loop) (int, bool) {
+	f := i + 1
+	if t <= f || t > hi || t >= len(d.cfg.blocks) {
+		return 0, false
+	}
+	if !d.ownedForwardRange(f, t, i) {
+		return 0, false
+	}
+	if !d.cfg.reachable[t] || d.emitted[t] {
+		return 0, false
+	}
+	regs := d.cfg.writtenRegs(f, t)
+	d.materialize(regs)
+	accName := fmt.Sprintf("$acc%d", d.tempN)
+	d.tempN++
+	d.setLet(accName, d.acc())
+	base := d.env.clone()
+	base.acc = varExpr(accName)
+	d.env = base.clone()
+	body := d.capture(func() { d.emitRange(f, t, lp) })
+	if !endsTerminal(body) {
+		for _, rr := range scope(regs) {
+			name := d.regName(rr)
+			cur, ok := d.env.reg[rr]
+			if ok && !isVar(cur, name) {
+				body = append(body, &Assign{Target: varExpr(name), Value: cur})
+				d.env.reg[rr] = varExpr(name)
+			}
+		}
+		if d.env.acc != nil && !isVar(d.env.acc, accName) {
+			body = append(body, &Assign{Target: varExpr(accName), Value: d.env.acc})
+		}
+	}
+	d.emit(&If{Cond: negate(cond), Then: body})
+	for r := range regs {
+		name := d.regName(r)
+		d.declare(name)
+		d.env.reg[r] = varExpr(name)
+	}
+	d.env.acc = varExpr(accName)
+	return t, true
+}
+
+// ownedForwardRange reports whether [lo,hi) is entered only from the branch at
+// from and the branch at from is its only fallthrough entry, contains no
+// handler entries, protected starts, or already-emitted blocks, and only exits
+// to hi. This keeps the rewrite conservative for nested loops and try/catch.
+func (d *dctx) ownedForwardRange(lo, hi, from int) bool {
+	n := len(d.cfg.blocks)
+	if lo < 0 || hi <= lo || hi > n || from < 0 || from >= lo {
+		return false
+	}
+	for b := lo; b < hi; b++ {
+		if !d.cfg.reachable[b] || d.emitted[b] {
+			return false
+		}
+		if _, ok := d.cfg.handlerAt[b]; ok {
+			return false
+		}
+		if _, ok := d.cfg.tryAt[b]; ok {
+			return false
+		}
+		for _, p := range d.cfg.blocks[b].pred {
+			if p < 0 || p >= n || !d.cfg.reachable[p] {
+				continue
+			}
+			if b == lo && p == from {
+				continue
+			}
+			if p >= lo && p < hi {
+				continue
+			}
+			return false
+		}
+		for _, s := range d.cfg.blocks[b].succ {
+			if s == hi {
+				continue
+			}
+			if s >= lo && s < hi {
+				continue
+			}
+			return false
+		}
+	}
+	return true
 }
 
 // emitExplicitConditional renders a conditional whose edges the linear walk
