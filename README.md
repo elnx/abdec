@@ -249,7 +249,7 @@ python3 tools/genisa.py /path/to/arkcompiler/runtime_core/isa/isa.yaml > interna
 6. **分支合并**：在汇合点物化分支内写过的值；两臂对同一变量的纯值赋值合并为 ternary（phi-lite），单次使用的临时变量做保守内联。
 7. **源工程组织**：按 `SOURCE_FILE` 分组，输出类、字段、构造器、方法、模块初始化函数。
 
-直线代码和无环分支方法会先经过 value IR 后端（`ir_lift.go` / `ir_cfg.go` / `ir_emit.go` / `ir_region.go`）：每次寄存器/累加器写入得到独立的 value，汇合点使用 Phi，控制流只按 Region 树生成，调用/属性读取按字节码顺序物化，再进入现有 AST 和后置 pass。循环、异常、词法环境、生成器/异步等仍回退旧 emitter。CLI 输出和 `abdec-report.json` 的 `ir_methods` 记录实际走 IR 的方法数；`ABDEC_IR=0` 可关闭 IR 路径用于对比。
+直线代码、无环分支、自然循环、词法环境和可证明的 try/catch/finally 方法会先经过 value IR 后端（`ir_lift.go` / `ir_cfg.go` / `ir_emit.go` / `ir_region.go` / `ir_loop.go` / `ir_lex.go` / `ir_try.go`）：每次寄存器/累加器写入得到独立的 value，汇合点使用 Phi，控制流只按 Region 树生成，调用/属性读取按字节码顺序物化，再进入现有 AST 和后置 pass。switch/for-of、生成器/异步和无法证明结构的异常形状仍回退旧 emitter。CLI 输出和 `abdec-report.json` 的 `ir_methods` 记录实际走 IR 的方法数；`ABDEC_IR=0` 可关闭 IR 路径用于对比。
 
 已覆盖大部分 ArkTS 应用常见指令，包括：
 
@@ -277,7 +277,7 @@ python3 tools/genisa.py /path/to/arkcompiler/runtime_core/isa/isa.yaml > interna
 - **闭包/装饰器**：`#~@N>#foo`、`$lambda`、`$lex` 等编译器内部命名会保留或清洗为伪变量，不等同于原始源码。
 - **NAPI/native**：只恢复 ArkTS 侧的 import 与调用边界；native 函数体、参数类型和返回值语义在 `.so` 中，不在 ABC 内。
 - **控制流**：不可归约控制流、生成器/异步状态机会输出 `unstructured ...` 注释和保守代码。
-- **变量名与类型**：局部名和类型只在 debug info 的 live range 稳定时采用，类型还会从赋值、字段和 `new` 保守推断；缺失或冲突时回退 `vN`/`any`。旧 emitter 不是完整 SSA；新 value IR 已覆盖直线代码和无环分支（含 Phi、DCE/copy propagation），循环和异常边的 SSA 仍在后续阶段。
+- **变量名与类型**：局部名和类型只在 debug info 的 live range 稳定时采用，类型还会从赋值、字段、`new` 和分支/循环条件保守推断；方法返回类型和参数类型在元数据/返回值一致时标注，缺失或冲突时回退 `vN`/`any`。新 value IR 已覆盖缓存/循环 Phi、copy propagation 和 try 入口状态；异常边的精确 Phi 仍是保守近似。ArkUI 的 `@Component`/`struct` 只在有基类或组件创建调用证据时推断。
 - **不是可编译工程**：类型、可见性、装饰器、泛型、import 关系等元数据在字节码中不完整，输出主要用于阅读、审计和二次分析。
 
 ## 致谢
