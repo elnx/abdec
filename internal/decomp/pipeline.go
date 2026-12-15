@@ -14,7 +14,16 @@ type methodPass struct {
 // protocol text, before cleanup and temp reduction rewrite its operands.
 var methodPostPasses = []methodPass{
 	{name: "finishGenerator", run: func(d *dctx) []Stmt { return d.finishGenerator(d.stmts) }},
-	{name: "recoverForOfStmts", run: func(d *dctx) []Stmt { return d.recoverForOfStmts(d.stmts) }},
+	// recoverForOfStmts is legacy AST recovery for the compiler's iterator
+	// protocol. IR methods emit their own structured loops directly from the
+	// region tree and must not have this pass rewrite them (the recognizer
+	// also inspects legacy emission state in d.stmts).
+	{name: "recoverForOfStmts", run: func(d *dctx) []Stmt {
+		if d.ir {
+			return d.stmts
+		}
+		return d.recoverForOfStmts(d.stmts)
+	}},
 	{name: "cleanup", run: func(d *dctx) []Stmt { return cleanup(d.stmts) }},
 	{name: "recoverShortCircuit", run: func(d *dctx) []Stmt { return d.recoverShortCircuit(d.stmts) }},
 	{name: "foldBranchValues", run: func(d *dctx) []Stmt { return foldBranchValues(d.stmts) }},
