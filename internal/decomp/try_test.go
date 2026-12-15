@@ -132,23 +132,218 @@ func syntheticTryMethod() *abc.Method {
 	}
 }
 
+func probeTryMethod(name string, code []byte, tries []abc.TryBlock) *abc.Method {
+	return &abc.Method{
+		Name: name,
+		Code: &abc.Code{
+			NumVRegs:  2,
+			CodeSize:  uint32(len(code)),
+			Bytes:     code,
+			TryBlocks: tries,
+		},
+	}
+}
+
+func decompileProbeTry(t *testing.T, m *abc.Method) (string, *Result) {
+	t.Helper()
+	res, err := Method(&abc.File{}, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return StmtsToString(res.Stmts), res
+}
+
 func TestSyntheticTryCatchStructuring(t *testing.T) {
 	m := syntheticTryMethod()
 	res, err := Method(&abc.File{}, m)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := strings.Join([]string{
-		"try {",
-		"  throw undefined;",
-		"} catch ($exception: any) {",
-		"  throw $exception;",
-		"}",
-		"",
-	}, "\n")
+	want := "throw undefined;\n"
 	got := StmtsToString(res.Stmts)
 	if got != want {
 		t.Fatalf("synthetic try output:\n%s\nwant:\n%s", got, want)
+	}
+	if strings.Contains(strings.Join(res.Decls, ","), "$exception") {
+		t.Fatalf("elided rethrow handler still declared $exception: %v", res.Decls)
+	}
+}
+
+func TestPureRethrowDegenerateHandlerElided(t *testing.T) {
+	m := probeTryMethod("degenerate_rethrow", []byte{
+		0x4d, 0x02, // jmp to offset 2
+		0x65,       // returnundefined (offset 2)
+		0x61, 0x00, // sta v0 (handler, offset 3)
+		0x60, 0x00, // lda v0
+		0xfe, 0x00, // throw
+	}, []abc.TryBlock{{
+		StartPC: 0,
+		Length:  0,
+		Catches: []abc.CatchBlock{{HandlerPC: 3, CodeSize: 6}},
+	}})
+	got, res := decompileProbeTry(t, m)
+	if got != "return;\n" {
+		t.Fatalf("degenerate rethrow output:\n%s", got)
+	}
+	if strings.Contains(strings.Join(res.Decls, ","), "$exception") {
+		t.Fatalf("elided degenerate handler still declared $exception: %v", res.Decls)
+	}
+}
+
+func TestRealCatchPreserved(t *testing.T) {
+	m := probeTryMethod("real_catch", []byte{
+		0x00,       // ldundefined
+		0xfe, 0x00, // throw
+		0x61, 0x00, // sta v0
+		0x60, 0x00, // lda v0
+		0x64, // return
+	}, []abc.TryBlock{{
+		StartPC: 0,
+		Length:  3,
+		Catches: []abc.CatchBlock{{HandlerPC: 3, CodeSize: 5}},
+	}})
+	got, _ := decompileProbeTry(t, m)
+	for _, want := range []string{
+		"try {",
+		"  throw undefined;",
+		"} catch ($exception: any) {",
+		"  return $exception;",
+		"}",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("real catch lost %q in:\n%s", want, got)
+		}
+	}
+}
+
+func TestHandlerWithExtraInstructionPreserved(t *testing.T) {
+	m := probeTryMethod("extra_handler", []byte{
+		0x00,       // ldundefined
+		0xfe, 0x00, // throw
+		0x61, 0x00, // sta v0
+		0x62, 0x07, 0x00, 0x00, 0x00, // ldai 7
+		0x60, 0x00, // lda v0
+		0xfe, 0x00, // throw
+	}, []abc.TryBlock{{
+		StartPC: 0,
+		Length:  3,
+		Catches: []abc.CatchBlock{{HandlerPC: 3, CodeSize: 11}},
+	}})
+	got, _ := decompileProbeTry(t, m)
+	if !strings.Contains(got, "try {") || !strings.Contains(got, "} catch ($exception: any) {") {
+		t.Fatalf("handler with extra instruction was unwrapped:\n%s", got)
+	}
+	if !strings.Contains(got, "throw $exception;") {
+		t.Fatalf("handler rethrow was dropped:\n%s", got)
+	}
+}
+
+func TestPureRethrowSharedContinuationPreserved(t *testing.T) {
+	m := probeTryMethod("shared_rethrow", []byte{
+		0x02,       // ldtrue
+		0x51, 0x05, // jnez to handler entry at offset 6
+		0x00,       // ldundefined (protected start 3)
+		0xfe, 0x00, // throw
+		0x61, 0x00, // sta v0 (handler at 6)
+		0x60, 0x00, // lda v0
+		0xfe, 0x00, // throw
+	}, []abc.TryBlock{{
+		StartPC: 3,
+		Length:  3,
+		Catches: []abc.CatchBlock{{HandlerPC: 6, CodeSize: 6}},
+	}})
+	got, _ := decompileProbeTry(t, m)
+	if strings.Contains(got, "try {") {
+		t.Fatalf("pure rethrow wrapper was not unwrapped:\n%s", got)
+	}
+	if !strings.Contains(got, "throw undefined;") {
+		t.Fatalf("protected body was dropped:\n%s", got)
+	}
+	if !strings.Contains(got, "throw $exception;") {
+		t.Fatalf("shared handler continuation was dropped:\n%s", got)
+	}
+}
+
+func TestNestedPureRethrowInsideRealCatch(t *testing.T) {
+	m := probeTryMethod("nested_rethrow", []byte{
+		0x00,       // ldundefined (outer/inner protected start 0)
+		0xfe, 0x00, // throw
+		0x61, 0x00, // sta v0 (inner handler at 3)
+		0x60, 0x00, // lda v0
+		0xfe, 0x00, // throw
+		0x65,       // returnundefined (outer protected end 9)
+		0x61, 0x01, // sta v1 (outer handler at 10)
+		0x60, 0x01, // lda v1
+		0x64, // return
+	}, []abc.TryBlock{
+		{
+			StartPC: 0,
+			Length:  3,
+			Catches: []abc.CatchBlock{{HandlerPC: 3, CodeSize: 6}},
+		},
+		{
+			StartPC: 0,
+			Length:  9,
+			Catches: []abc.CatchBlock{{HandlerPC: 10, CodeSize: 5}},
+		},
+	})
+	got, _ := decompileProbeTry(t, m)
+	if strings.Contains(got, "unstructured catch") {
+		t.Fatalf("nested rethrow leaked an unstructured catch:\n%s", got)
+	}
+	if count := strings.Count(got, "} catch ($exception: any) {"); count != 1 {
+		t.Fatalf("nested catch clauses = %d, want 1:\n%s", count, got)
+	}
+	if !strings.Contains(got, "return $exception;") {
+		t.Fatalf("outer real catch was lost:\n%s", got)
+	}
+	if strings.Contains(got, "throw $exception;") {
+		t.Fatalf("inner pure rethrow was kept:\n%s", got)
+	}
+}
+
+func TestUnstructuredCatchElidesEmittedRethrow(t *testing.T) {
+	code := []byte{
+		0x61, 0x00, // sta v0 (handler)
+		0x60, 0x00, // lda v0
+		0xfe, 0x00, // throw
+	}
+	insts := isa.Decode(code)
+	h := tryCatch{start: 1, end: 2, typeName: "any"}
+	c := &cfg{
+		blocks: []*block{
+			{index: 0, start: 0, end: 1, insts: isa.Decode([]byte{0x00})},
+			{index: 1, start: 0, end: len(code), insts: insts},
+		},
+		reachable: []bool{true, true},
+		tries: []tryRegion{{
+			blockStart: 0,
+			blockEnd:   1,
+			catches:    []tryCatch{h},
+		}},
+		handlers:  []tryCatch{h},
+		handlerAt: map[int]int{1: 0},
+		tryAt:     map[int]int{0: 0},
+	}
+	d := &dctx{
+		f:       &abc.File{},
+		m:       &abc.Method{Name: "probe", Code: &abc.Code{NumVRegs: 1}},
+		cfg:     c,
+		env:     &env{reg: map[uint32]Expr{}, lex: [][]Expr{{}}},
+		decls:   map[string]bool{},
+		need:    map[string]bool{},
+		emitted: map[int]bool{0: true},
+		handled: map[int]bool{},
+	}
+	d.emitUnstructuredCatch(h)
+	if got := StmtsToString(d.stmts); got != "" {
+		t.Fatalf("emitted rethrow handler was not elided:\n%s", got)
+	}
+	if !d.handled[1] || !d.emitted[1] {
+		t.Fatalf("handler block was not consumed: handled=%v emitted=%v", d.handled[1], d.emitted[1])
+	}
+	if d.need["$exception"] {
+		t.Fatal("elided handler requested $exception")
 	}
 }
 

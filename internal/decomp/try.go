@@ -1,5 +1,10 @@
 package decomp
 
+import (
+	"maps"
+	"slices"
+)
+
 // emitTry emits a structured try/catch when the exception-table block ranges
 // line up with normal control flow, and falls back to emitting the protected
 // code followed by explicit unstructured catch handlers otherwise. It returns
@@ -15,6 +20,25 @@ func (d *dctx) emitTry(start, ti, hi int, lp *loop) int {
 	}
 	reg := &d.cfg.tries[ti]
 	d.tryEmitted[ti] = true
+	if reg.blockEnd <= reg.blockStart && d.allDeadRethrow(reg) {
+		// Zero-length protected ranges cannot reach their handlers through the
+		// exception table. Consume the dead rethrow handlers and emit the rest
+		// of the enclosing range in one structured walk, matching what the
+		// fallback path does for a degenerate protected range.
+		d.emitRange(reg.blockStart, hi, lp)
+		d.consumeRethrowHandlers(ti)
+		next := reg.blockEnd
+		if next <= start {
+			next = start + 1
+		}
+		if next > hi {
+			next = hi
+		}
+		return next
+	}
+	if d.allRethrow(reg) {
+		return d.emitRethrowTry(start, ti, hi, lp)
+	}
 	if !d.structuredTry(reg, hi) {
 		return d.emitUnstructuredTry(start, reg, hi, lp)
 	}
@@ -34,15 +58,11 @@ func (d *dctx) emitTry(start, ti, hi int, lp *loop) int {
 		// under a comment-only protected body unless every catch just
 		// rethrows the exception, in which case plain propagation is
 		// equivalent and the marker is enough.
-		if d.allRethrow(reg) {
-			d.emitEmptyTryHandlers(reg)
-		} else {
-			catches := d.buildCatches(reg, base)
-			d.emit(&Try{
-				Body:    []Stmt{&Comment{Text: "protected range folded into following statement"}},
-				Catches: catches,
-			})
-		}
+		catches := d.buildCatches(reg, base)
+		d.emit(&Try{
+			Body:    []Stmt{&Comment{Text: "protected range folded into following statement"}},
+			Catches: catches,
+		})
 		d.env = normal
 		next := reg.blockEnd
 		if next <= start {
@@ -277,6 +297,264 @@ func (d *dctx) handlerOnly(b, lo, hi int) bool {
 	return true
 }
 
+// emitSnapshot captures the mutable emission state that probing a protected
+// body can change. Restoring it lets the rethrow wrapper be dropped while the
+// protected range is re-emitted with the enclosing range's bound so forward
+// exits inside the body stay structured.
+type emitSnapshot struct {
+	env               *env
+	decls             map[string]bool
+	need              map[string]bool
+	used              map[uint32]bool
+	tempN             int
+	loop              *loop
+	loopStack         []*loop
+	emitted           map[int]bool
+	tryEmitted        []bool
+	handled           map[int]bool
+	labels            map[int]bool
+	jumpLabels        map[int]bool
+	suppressLabels    map[int]bool
+	definedLabels     map[string]bool
+	depth             int
+	notes             []string
+	forwardExits      []*forwardExitInfo
+	generatorPending  string
+	generatorAwaitN   int
+	generatorVars     map[string]bool
+	generatorModeSave map[uint32]Expr
+	tryAt             map[int]int
+}
+
+func (d *dctx) snapshotEmitState() emitSnapshot {
+	return emitSnapshot{
+		env:               d.env.clone(),
+		decls:             maps.Clone(d.decls),
+		need:              maps.Clone(d.need),
+		used:              maps.Clone(d.used),
+		tempN:             d.tempN,
+		loop:              d.loop,
+		loopStack:         slices.Clone(d.loopStack),
+		emitted:           maps.Clone(d.emitted),
+		tryEmitted:        slices.Clone(d.tryEmitted),
+		handled:           maps.Clone(d.handled),
+		labels:            maps.Clone(d.labels),
+		jumpLabels:        maps.Clone(d.jumpLabels),
+		suppressLabels:    maps.Clone(d.suppressLabels),
+		definedLabels:     maps.Clone(d.definedLabels),
+		depth:             d.depth,
+		notes:             slices.Clone(d.notes),
+		forwardExits:      slices.Clone(d.forwardExits),
+		generatorPending:  d.generatorPending,
+		generatorAwaitN:   d.generatorAwaitN,
+		generatorVars:     maps.Clone(d.generatorVars),
+		generatorModeSave: maps.Clone(d.generatorModeSaved),
+		tryAt:             maps.Clone(d.cfg.tryAt),
+	}
+}
+
+func (d *dctx) restoreEmitState(s emitSnapshot) {
+	d.env = s.env
+	d.decls = s.decls
+	d.need = s.need
+	d.used = s.used
+	d.tempN = s.tempN
+	d.loop = s.loop
+	d.loopStack = s.loopStack
+	d.emitted = s.emitted
+	d.tryEmitted = s.tryEmitted
+	d.handled = s.handled
+	d.labels = s.labels
+	d.jumpLabels = s.jumpLabels
+	d.suppressLabels = s.suppressLabels
+	d.definedLabels = s.definedLabels
+	d.depth = s.depth
+	d.notes = s.notes
+	d.forwardExits = s.forwardExits
+	d.generatorPending = s.generatorPending
+	d.generatorAwaitN = s.generatorAwaitN
+	d.generatorVars = s.generatorVars
+	d.generatorModeSaved = s.generatorModeSave
+	d.cfg.tryAt = s.tryAt
+}
+
+// emitRethrowTry handles a try whose handlers all just rethrow the caught
+// exception. The try wrapper is redundant, so the protected body is emitted
+// normally and the handler blocks are consumed. If the body produces no
+// statements the existing elision marker is kept so the dropped guard remains
+// visible to readers.
+func (d *dctx) emitRethrowTry(start, ti, hi int, lp *loop) int {
+	reg := &d.cfg.tries[ti]
+	snap := d.snapshotEmitState()
+	body := d.capture(func() {
+		d.emitTryBody(reg.blockStart, reg.blockEnd, lp)
+	})
+	normal := d.env.clone()
+	if len(body) == 0 {
+		d.emitEmptyTryHandlers(reg)
+		d.env = normal
+		next := reg.blockEnd
+		if next <= start {
+			next = start + 1
+		}
+		return next
+	}
+	if d.depth >= maxEmitDepth-2 {
+		// Too deep to re-emit the range with the enclosing bound; keep the
+		// captured body and consume the handler blocks instead.
+		for _, st := range body {
+			d.emit(st)
+		}
+		d.consumeRethrowHandlers(ti)
+		d.env = normal
+		next := reg.blockEnd
+		if next <= start {
+			next = start + 1
+		}
+		return next
+	}
+	d.restoreEmitState(snap)
+	d.consumeRethrowHandlers(ti)
+	if d.cfg.tryAt[start] == ti {
+		if next := d.pendingTryAt(start, hi); next >= 0 {
+			d.cfg.tryAt[start] = next
+		} else {
+			delete(d.cfg.tryAt, start)
+		}
+	}
+	d.emitRange(start, hi, lp)
+	return hi
+}
+
+// consumeRethrowHandlers marks the handlers of a rethrow-only try as handled
+// and consumes their blocks so they are not emitted as unconditional code.
+// Continuation blocks shared with normal flow are left for the normal walk,
+// and handlers also used by a real catch region are left to that region.
+func (d *dctx) consumeRethrowHandlers(ti int) {
+	reg := &d.cfg.tries[ti]
+	for _, h := range reg.catches {
+		if h.start < 0 || h.start >= len(d.cfg.blocks) {
+			continue
+		}
+		if d.handlerSharedWithNormal(h, reg) {
+			d.handled[h.start] = true
+			continue
+		}
+		if d.handlerSharedWithRealRegion(h, ti) {
+			continue
+		}
+		d.handled[h.start] = true
+		for b := h.start; b < d.handlerEnd(h) && b < len(d.cfg.blocks); b++ {
+			d.emitted[b] = true
+		}
+	}
+}
+
+// handlerSharedWithRealRegion reports whether the handler block is also used
+// by a region that has a non-rethrow catch which still needs the handler code.
+func (d *dctx) handlerSharedWithRealRegion(h tryCatch, ti int) bool {
+	for tj := range d.cfg.tries {
+		if tj == ti {
+			continue
+		}
+		other := &d.cfg.tries[tj]
+		if !regionOwnsCatch(other, h) {
+			continue
+		}
+		if !d.allRethrow(other) {
+			return true
+		}
+	}
+	return false
+}
+
+func regionOwnsCatch(reg *tryRegion, h tryCatch) bool {
+	for _, c := range reg.catches {
+		if sameCatch(c, h) {
+			return true
+		}
+	}
+	return false
+}
+
+func sameCatch(a, b tryCatch) bool {
+	return a.start == b.start && a.end == b.end && a.typeID == b.typeID && a.typeName == b.typeName
+}
+
+// protectedRangeEmitted reports whether every reachable block of the
+// protected range has already been emitted.
+func (d *dctx) protectedRangeEmitted(reg *tryRegion) bool {
+	if reg.blockEnd <= reg.blockStart {
+		return true
+	}
+	for b := reg.blockStart; b < reg.blockEnd && b < len(d.cfg.blocks); b++ {
+		if d.cfg.reachable[b] && !d.emitted[b] {
+			return false
+		}
+	}
+	return true
+}
+
+// elideUnstructuredRethrow drops a standalone unstructured rethrow handler
+// when every region that owns it is either an all-rethrow try whose protected
+// code is already emitted or a degenerate zero-length range. Real catches and
+// handlers shared with normal continuation are preserved.
+func (d *dctx) elideUnstructuredRethrow(h tryCatch) bool {
+	owners := 0
+	shared := false
+	for ti := range d.cfg.tries {
+		reg := &d.cfg.tries[ti]
+		if !regionOwnsCatch(reg, h) {
+			continue
+		}
+		owners++
+		if reg.blockEnd <= reg.blockStart {
+			if !d.deadRethrow(h) {
+				return false
+			}
+			if d.handlerSharedWithNormal(h, reg) {
+				shared = true
+			}
+			continue
+		}
+		if !d.allRethrow(reg) {
+			return false
+		}
+		if d.handlerSharedWithNormal(h, reg) {
+			shared = true
+		}
+		if !d.protectedRangeEmitted(reg) {
+			return false
+		}
+	}
+	if owners == 0 {
+		return false
+	}
+	d.handled[h.start] = true
+	if shared {
+		// The handler entry is also reachable through normal control flow, so
+		// it is continuation code rather than an exception-only catch. Emit
+		// the block normally under the bound exception and leave no
+		// "unstructured catch" marker for iterator-protocol cleanup to treat
+		// as compiler noise.
+		if d.emitted[h.start] {
+			return true
+		}
+		saved := d.env
+		base := d.env.clone()
+		base.acc = varExpr("$exception")
+		d.need["$exception"] = true
+		d.env = base
+		d.emitRange(h.start, d.handlerEnd(h), nil)
+		d.env = saved
+		return true
+	}
+	for b := h.start; b < d.handlerEnd(h) && b < len(d.cfg.blocks); b++ {
+		d.emitted[b] = true
+	}
+	return true
+}
+
 func (d *dctx) emitUnstructuredTry(start int, reg *tryRegion, hi int, lp *loop) int {
 	end := reg.blockEnd
 	if end <= start || end > hi {
@@ -301,34 +579,106 @@ func (d *dctx) emitUnstructuredTry(start int, reg *tryRegion, hi int, lp *loop) 
 // allRethrow reports whether every handler of a region merely rethrows the
 // caught exception and therefore needs no protected body to be meaningful.
 func (d *dctx) allRethrow(reg *tryRegion) bool {
+	if len(reg.catches) == 0 {
+		return false
+	}
 	for _, h := range reg.catches {
 		if !d.rethrowOnly(h) {
 			return false
 		}
 	}
-	return len(reg.catches) > 0
+	return true
+}
+
+// allDeadRethrow reports whether every handler of a degenerate region merely
+// rethrows the caught exception (possibly with dead register shuffling).
+func (d *dctx) allDeadRethrow(reg *tryRegion) bool {
+	if len(reg.catches) == 0 {
+		return false
+	}
+	for _, h := range reg.catches {
+		if !d.deadRethrow(h) {
+			return false
+		}
+	}
+	return true
 }
 
 // rethrowOnly reports whether a handler merely binds the caught exception and
-// rethrows it, with no other side effect.
+// rethrows it, with no other side effect. The thrown value must trace back to
+// the exception delivered to the handler; a handler that throws some other
+// saved value or restores unrelated registers is a real cleanup path and must
+// stay visible.
 func (d *dctx) rethrowOnly(h tryCatch) bool {
-	if h.start < 0 || h.end <= h.start || h.end > len(d.cfg.blocks) {
+	return pureRethrowHandler(d.cfg, h, false)
+}
+
+// deadRethrow is the relaxed form used for handlers of zero-length protected
+// ranges. Such handlers are unreachable through the exception table, so the
+// compiler's register shuffling around the rethrow does not need to survive;
+// the throw value must still trace to the caught exception.
+func (d *dctx) deadRethrow(h tryCatch) bool {
+	return pureRethrowHandler(d.cfg, h, true)
+}
+
+func pureRethrowHandler(c *cfg, h tryCatch, allowMoves bool) bool {
+	if c == nil || h.start < 0 || h.end <= h.start || h.end > len(c.blocks) {
 		return false
 	}
+	accEx := true
+	regEx := map[uint32]bool{}
 	sawThrow := false
+	staCount := 0
+	loaded := false
 	for b := h.start; b < h.end; b++ {
-		for _, in := range d.cfg.blocks[b].insts {
-			if in.Unknown || in.Insn == nil {
-				return false
-			}
+		for _, in := range c.blocks[b].insts {
 			if sawThrow {
 				return false
 			}
-			switch in.Insn.Mnemonic {
+			if in.Unknown || in.Insn == nil || in.Insn.Jump {
+				return false
+			}
+			m := baseMnemonic(in.Insn.Mnemonic)
+			switch m {
+			case "poplexenv":
+			case "sta":
+				if len(in.Values) < 1 {
+					return false
+				}
+				v := in.Values[0].Reg
+				if allowMoves {
+					regEx[v] = accEx
+					continue
+				}
+				if !accEx || staCount > 0 || loaded {
+					return false
+				}
+				staCount++
+				regEx[v] = true
+			case "lda":
+				if len(in.Values) < 1 {
+					return false
+				}
+				v := in.Values[0].Reg
+				if allowMoves {
+					accEx = regEx[v]
+					continue
+				}
+				if loaded || !regEx[v] {
+					return false
+				}
+				loaded = true
+				accEx = true
+			case "mov":
+				if !allowMoves || len(in.Values) < 2 {
+					return false
+				}
+				regEx[in.Values[0].Reg] = regEx[in.Values[1].Reg]
 			case "throw":
+				if !accEx {
+					return false
+				}
 				sawThrow = true
-			case "sta", "mov", "lda", "ldai", "ldundefined", "ldhole", "ldnull",
-				"lda.str", "poplexenv", "newlexenv", "stlexvar", "ldlexvar":
 			default:
 				return false
 			}
@@ -374,10 +724,14 @@ func (d *dctx) emitUnstructuredCatch(h tryCatch) {
 	if d.handled[h.start] {
 		return
 	}
-	d.handled[h.start] = true
-	if d.emitted[h.start] {
+	if d.elideUnstructuredRethrow(h) {
 		return
 	}
+	if d.emitted[h.start] {
+		d.handled[h.start] = true
+		return
+	}
+	d.handled[h.start] = true
 	d.need["$exception"] = true
 	d.emit(&Comment{Text: "unstructured catch"})
 	if h.typeName != "" && h.typeName != "any" {
