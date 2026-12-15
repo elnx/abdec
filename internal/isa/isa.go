@@ -2,6 +2,30 @@ package isa
 
 // decoding helpers shared by the disassembler and decompiler.
 
+// OpDir is the access direction of one instruction operand. The ISA table only
+// annotates operands whose direction cannot be derived from the mnemonic, so
+// DirNone is common and means "not specified" rather than "no access".
+type OpDir uint8
+
+const (
+	// DirNone marks an operand without a direction annotation. Analyses must
+	// treat it as both read and written so an unknown direction can never make
+	// a value look dead.
+	DirNone OpDir = iota
+	// DirIn marks an operand the instruction only reads.
+	DirIn
+	// DirOut marks an operand the instruction only writes.
+	DirOut
+	// DirInOut marks an operand the instruction reads and writes.
+	DirInOut
+)
+
+// Reads reports whether the operand is read. DirNone reports true.
+func (d OpDir) Reads() bool { return d != DirOut }
+
+// Writes reports whether the operand is written. DirNone reports true.
+func (d OpDir) Writes() bool { return d != DirIn }
+
 // Value is a decoded operand.
 type Value struct {
 	Kind   OperandKind

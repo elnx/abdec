@@ -17,14 +17,26 @@ KIND_IMM = 1
 KIND_ID = 2
 
 
+DIRS = {"in": "DirIn", "out": "DirOut", "inout": "DirInOut"}
+
+
 def parse_operand(text):
-    """Parse `imm:u8`, `v1:in:top`, `string_id`, ... into (name, type)."""
+    """Parse `imm:u8`, `v1:in:top`, `string_id`, ... into (name, type, dir).
+
+    The optional middle token of a three-part operand is its access direction;
+    isa.yaml only annotates directions where the pseudo code cannot be inferred
+    from the mnemonic, so an unannotated operand becomes DirNone.
+    """
     parts = text.split(":")
     if len(parts) == 1:
-        return parts[0], "none"
+        return parts[0], "none", "DirNone"
     if len(parts) == 2:
-        return parts[0], parts[1]
-    return parts[0], parts[2]
+        return parts[0], parts[1], "DirNone"
+    if len(parts) != 3:
+        raise ValueError("bad operand %r" % text)
+    if parts[1] not in DIRS:
+        raise ValueError("bad operand direction in %r" % text)
+    return parts[0], parts[2], DIRS[parts[1]]
 
 
 def field_name(op_name, id_count, id_pos):
@@ -92,16 +104,16 @@ def main():
             sig_ops = []
             if " " in sig:
                 for token in sig.split(" ", 1)[1].split(", "):
-                    name, typ = parse_operand(token)
-                    sig_ops.append((name, typ))
-            id_count = sum(1 for n, _ in sig_ops if n.endswith("id"))
+                    name, typ, dir = parse_operand(token)
+                    sig_ops.append((name, typ, dir))
+            id_count = sum(1 for n, _, _ in sig_ops if n.endswith("id"))
             id_pos = 0
 
             for opcode, fmt in zip(opcodes, formats):
                 prefixed, size, fields = parse_format(fmt)
                 ops = []
                 id_pos = 0
-                for name, typ in sig_ops:
+                for name, typ, dir in sig_ops:
                     if name.endswith("id"):
                         id_pos += 1
                         fname = field_name(name, id_count, id_pos)
@@ -120,10 +132,10 @@ def main():
                     idkind = ""
                     if name.endswith("id"):
                         idkind = name[:-3] if name != "id" else ""
-                    ops.append((kind, typ, off, width, name, idkind))
+                    ops.append((kind, typ, off, width, name, idkind, dir))
 
                 used = set()
-                for name, _ in sig_ops:
+                for name, _, _ in sig_ops:
                     used.add(field_name(name, id_count, 0))
                 # Verify all encoded fields were assigned to an operand.
                 for fname in fields:
@@ -188,6 +200,7 @@ def main():
     out.append("\tType   string")
     out.append("\tName   string")
     out.append("\tIDKind string // string, method, literalarray, or empty")
+    out.append("\tDir    OpDir  // in/out direction; DirNone means unspecified")
     out.append("\tOffset uint8")
     out.append("\tWidth  uint8")
     out.append("}")
@@ -230,11 +243,19 @@ def main():
             else:
                 raise ValueError("unknown acc %r" % r["acc"])
         ops = []
-        for kind, typ, off, width, name, idkind in r["ops"]:
+        for kind, typ, off, width, name, idkind, dir in r["ops"]:
             k = {KIND_REG: "Reg", KIND_IMM: "Imm", KIND_ID: "ID"}[kind]
             ops.append(
-                "{Kind:%s,Type:%s,Name:%s,IDKind:%s,Offset:%d,Width:%d}"
-                % (k, json.dumps(typ), json.dumps(name), json.dumps(idkind), off, width)
+                "{Kind:%s,Type:%s,Name:%s,IDKind:%s,Dir:%s,Offset:%d,Width:%d}"
+                % (
+                    k,
+                    json.dumps(typ),
+                    json.dumps(name),
+                    json.dumps(idkind),
+                    dir,
+                    off,
+                    width,
+                )
             )
         out.append(
             "\t0x%04x: &Insn{Key:0x%04x,Mnemonic:%s,Format:%s,Acc:%s,Size:%d,Operands:[]Operand{%s},Jump:%s,Cond:%s,Return:%s},"
