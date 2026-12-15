@@ -238,6 +238,9 @@ func buildGroup(f *abc.File, g *sourceGroup, abcName string, sem chan struct{}, 
 				name = fmt.Sprintf("$moduleMain%d", mainCount)
 			}
 			st.methods++
+			if e := cache.get(f, m); e.res != nil && e.res.IR {
+				st.irMethods++
+			}
 			async := ""
 			if methodHasAwait(f, m, cache) {
 				async = "async "
