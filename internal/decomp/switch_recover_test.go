@@ -431,3 +431,53 @@ func TestSwitchRecoveryDeclinesResumeGuardInLoop(t *testing.T) {
 		})
 	}
 }
+
+func TestRecoverSwitchMultiBlockCasesOutsideLoop(t *testing.T) {
+	// switch (x) { case 1: v2 = 11; v2 = 12; break; case 2: v2 = 21; break;
+	//             default: v2 = 31; break; } return v2;
+	blocks := []*block{
+		syntheticSwitchTestBlock(0, 30, 1),
+		syntheticSwitchTestBlock(10, 50, 2),
+		syntheticSwitchJumpBlock(20, 60),
+		{start: 30, insts: []isa.Inst{
+			{Offset: 30, Insn: isa.Table[0x62], Values: []isa.Value{{Kind: isa.Imm, Type: "i32", I: 11}}},
+			{Offset: 32, Insn: isa.Table[0x61], Values: []isa.Value{{Kind: isa.Reg, Reg: 2}}},
+		}},
+		{start: 40, insts: []isa.Inst{
+			{Offset: 40, Insn: isa.Table[0x62], Values: []isa.Value{{Kind: isa.Imm, Type: "i32", I: 12}}},
+			{Offset: 42, Insn: isa.Table[0x61], Values: []isa.Value{{Kind: isa.Reg, Reg: 2}}},
+			{Offset: 44, Insn: isa.Table[0x4d], Target: 100},
+		}},
+		syntheticCaseBlock(50, 100, 21, 2),
+		syntheticCaseBlock(60, 100, 31, 2),
+		{start: 100, insts: []isa.Inst{
+			{Offset: 100, Insn: isa.Table[0x60], Values: []isa.Value{{Kind: isa.Reg, Reg: 2}}},
+			{Offset: 102, Insn: isa.Table[0x64]},
+		}},
+	}
+	succ := [][]int{{3, 1}, {5, 2}, {6}, {4}, {7}, {7}, {7}, nil}
+	c := buildSyntheticSwitchCFG(blocks, succ)
+	c.computeDominators()
+	c.computePostDominators()
+	d := newTestDctx()
+	d.cfg = c
+	d.env.reg[1] = varExpr("x")
+	next, ok := d.recoverSwitch(0, len(blocks), nil)
+	if !ok {
+		t.Fatal("multi-block switch outside loop was declined")
+	}
+	if next != 7 {
+		t.Fatalf("resume = %d, want 7", next)
+	}
+	got := StmtsToString(d.stmts)
+	for _, want := range []string{"switch (v1)", "case 1:", "v2 = 12;", "break;", "case 2:", "v2 = 21;", "default:", "v2 = 31;"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("switch output missing %q:\n%s", want, got)
+		}
+	}
+	for _, bad := range []string{"goto", "unstructured", "$L"} {
+		if strings.Contains(got, bad) {
+			t.Fatalf("switch output left fallback %q:\n%s", bad, got)
+		}
+	}
+}

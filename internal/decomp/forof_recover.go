@@ -1464,6 +1464,60 @@ func (p *forOfProtocol) closeExpr(e Expr) bool {
 	return found
 }
 
+// forOfNeutralRethrowTry reports a compiler-generated try wrapper whose catch
+// clauses only rethrow the caught exception. Unwrapping keeps the protected
+// body and drops no behavior; an empty catch (which swallows) or a handler with
+// user statements is never matched.
+func forOfNeutralRethrowTry(t *Try) bool {
+	if t == nil || len(t.Catches) == 0 || len(t.Finally) != 0 {
+		return false
+	}
+	for _, h := range t.Catches {
+		if h.Type != "" && h.Type != "any" {
+			return false
+		}
+		param := h.Param
+		if param == "" {
+			param = "$exception"
+		}
+		throws := 0
+		for _, s := range h.Body {
+			switch x := s.(type) {
+			case *Comment:
+			case *Throw:
+				v, ok := x.Value.(*Var)
+				if !ok || v.Name != param {
+					return false
+				}
+				throws++
+			default:
+				return false
+			}
+		}
+		// The compiler's neutral rethrow wrapper emits the rethrow twice; a
+		// single user catch that rethrows the exception stays visible.
+		if throws < 2 {
+			return false
+		}
+	}
+	return true
+}
+
+// forOfDeadFalseIf reports an if guarded only by the compiler's literal false
+// close flag, regardless of whether its body is a break, goto, or close call.
+// The condition never holds, so dropping the statement cannot change behavior.
+func forOfDeadFalseIf(x *If) bool {
+	if x == nil || len(x.Else) != 0 {
+		return false
+	}
+	e := x.Cond
+	if u, ok := e.(*Un); ok && u.Op == "!!" {
+		e = u.X
+	}
+	c, ok := e.(*Const)
+	return ok && c.Text == "false"
+}
+
 // forOfCloseAlwaysFalseBreak reports `if (!!false) { break; }`, a dead close
 // guard emitted by the compiler.
 func forOfCloseAlwaysFalseBreak(x *If) bool {
@@ -1547,6 +1601,10 @@ func forOfCleanBody(stmts []Stmt, proto *forOfProtocol) []Stmt {
 				out = append(out, forOfCleanBody(body, proto)...)
 				continue
 			}
+			if forOfNeutralRethrowTry(x) {
+				out = append(out, forOfCleanBody(x.Body, proto)...)
+				continue
+			}
 			out = append(out, s)
 			continue
 		case *Let:
@@ -1575,7 +1633,7 @@ func forOfCleanBody(stmts []Stmt, proto *forOfProtocol) []Stmt {
 				continue
 			}
 		case *If:
-			if forOfCloseAlwaysFalseBreak(x) {
+			if forOfCloseAlwaysFalseBreak(x) || forOfDeadFalseIf(x) {
 				continue
 			}
 			cp := *x

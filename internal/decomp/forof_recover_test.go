@@ -824,3 +824,87 @@ func TestForOfUnwrapsStructuredCloseGuards(t *testing.T) {
 		}
 	}
 }
+
+func TestForOfStmtsRecoversLabeledLoopWithTryAndBreak(t *testing.T) {
+	// Flat labeled iterator loop with an explicit exit goto, a materialized
+	// debug-name binding, a nested try, and a break path.
+	stmts := []Stmt{
+		&Let{Name: "$t0", Value: &Raw{Text: "getIterator(names)"}, Decl: true},
+		&Label{Name: "$L1"},
+		&Let{Name: "$t1", Value: &Call{Callee: &Prop{Obj: varExpr("$t0"), Name: "next"}}, Decl: true},
+		&If{
+			Cond: &Un{Op: "!!", X: &Prop{Obj: varExpr("$t1"), Name: "done"}},
+			Then: []Stmt{&Goto{Name: "$L2"}},
+		},
+		&Try{
+			Body: []Stmt{
+				&Let{Name: "n", Value: &Prop{Obj: varExpr("$t1"), Name: "value"}, Decl: true},
+				&If{
+					Cond: &Bin{Op: ">=", L: varExpr("shown"), R: intExpr(4)},
+					Then: []Stmt{&Goto{Name: "$L2"}},
+				},
+				&Assign{
+					Target: varExpr("acc"),
+					Value:  &Bin{Op: "+", L: varExpr("n"), R: varExpr("acc")},
+				},
+			},
+			Catches: []Catch{{
+				Type:  "any",
+				Param: "$exception",
+				Body:  []Stmt{&Throw{Value: varExpr("$exception")}, &Throw{Value: varExpr("$exception")}},
+			}},
+		},
+		&Comment{Text: "unstructured jump to block 1"},
+		&Goto{Name: "$L1"},
+		&Label{Name: "$L2"},
+		&Return{Value: varExpr("acc")},
+	}
+	d := &dctx{stmts: stmts}
+	out := d.recoverForOfStmts(stmts)
+	got := StmtsToString(out)
+	if !strings.Contains(got, "for (const n of names) {") {
+		t.Fatalf("labeled for-of not recovered:\n%s", got)
+	}
+	for _, want := range []string{"if (shown >= 4) {", "break;", "acc = n + acc;"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("recovered body missing %q:\n%s", want, got)
+		}
+	}
+	for _, bad := range []string{"$L1", "$L2", "goto", "unstructured", "$t0", "$t1"} {
+		if strings.Contains(got, bad) {
+			t.Fatalf("protocol leftover %q:\n%s", bad, got)
+		}
+	}
+}
+
+func TestForOfStmtsKeepsLabeledLoopWhenExitLabelNotAdjacent(t *testing.T) {
+	// The exit goto would skip real statements between the loop and its label,
+	// so converting it to break would change control flow. Recovery must fail
+	// closed and keep the original statements.
+	stmts := []Stmt{
+		&Let{Name: "$t0", Value: &Raw{Text: "getIterator(xs)"}, Decl: true},
+		&Label{Name: "$L1"},
+		&Let{Name: "$t1", Value: &Call{Callee: &Prop{Obj: varExpr("$t0"), Name: "next"}}, Decl: true},
+		&If{
+			Cond: &Un{Op: "!!", X: &Prop{Obj: varExpr("$t1"), Name: "done"}},
+			Then: []Stmt{&Goto{Name: "$L9"}},
+		},
+		&Assign{
+			Target: varExpr("acc"),
+			Value:  &Bin{Op: "+", L: &Prop{Obj: varExpr("$t1"), Name: "value"}, R: varExpr("acc")},
+		},
+		&Goto{Name: "$L1"},
+		&Assign{Target: varExpr("after"), Value: varExpr("work")},
+		&Label{Name: "$L9"},
+		&Return{Value: varExpr("acc")},
+	}
+	d := &dctx{stmts: stmts}
+	out := d.recoverForOfStmts(stmts)
+	got := StmtsToString(out)
+	if strings.Contains(got, "for (const") {
+		t.Fatalf("label with intervening code was recovered:\n%s", got)
+	}
+	if !strings.Contains(got, "$L9:") || !strings.Contains(got, "after = work;") {
+		t.Fatalf("failed-closed loop lost statements:\n%s", got)
+	}
+}

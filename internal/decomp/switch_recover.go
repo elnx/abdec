@@ -85,11 +85,19 @@ func (d *dctx) emitSwitchPlan(plan *switchPlan, i int, lp *loop) (int, bool) {
 		d.env = base.clone()
 		var body []Stmt
 		continues := loopJoin || c.continueLoop
-		if continues {
+		switch {
+		case continues:
 			// Emitting the whole case range with the enclosing loop turns the
 			// trailing back-edge to the loop header into a continue.
 			body = d.capture(func() { d.emitRange(c.entry, c.end, lp) })
-		} else {
+		case c.end > c.entry+1:
+			// Multi-block case body: emit the complete CFG range so returns,
+			// throws, and nested conditionals keep their structure. Jumps to the
+			// switch join are the case break; rewrite them so the case does not
+			// fall through into the next clause.
+			body = d.capture(func() { d.emitRange(c.entry, c.end, lp) })
+			body = switchCaseJoinBreak(body, plan.join)
+		default:
 			entry := d.cfg.blocks[c.entry]
 			skipLast := switchBlockJumpsTo(entry)
 			body = d.capture(func() { d.emitBlock(entry, skipLast) })
@@ -123,6 +131,13 @@ func (d *dctx) emitSwitchPlan(plan *switchPlan, i int, lp *loop) (int, bool) {
 			// without it the emitted case would fall through into the next
 			// clause.
 			body = append(body, &Break{})
+		} else if n := len(body); n > 0 && len(writes) > 0 {
+			// A multi-block case ending in a jump to the join was rewritten to
+			// a trailing break; the merged-register writes still have to run
+			// before leaving the clause.
+			if _, ok := body[n-1].(*Break); ok {
+				body = append(body[:n-1], append(writes, body[n-1])...)
+			}
 		}
 		for k := c.entry; k < c.end; k++ {
 			d.emitted[k] = true
@@ -328,7 +343,14 @@ func (d *dctx) planSwitchRegion(i, hi int, lp *loop, scope *region) (plan *switc
 			return nil, false
 		}
 	} else {
-		if len(tests) == 0 || (len(tests) < 2 && lp == nil) {
+		if len(tests) == 0 {
+			return nil, false
+		}
+		// A lone non-inverted equality test is indistinguishable from an
+		// ordinary if/else (or if-without-else) and must stay on the
+		// conditional path. Inverted single-test decode loops are handled by
+		// the branch above; real switches have at least two case constants.
+		if len(tests) < 2 {
 			return nil, false
 		}
 		if cursor >= hi {
@@ -540,6 +562,14 @@ func (d *dctx) planSwitchRegion(i, hi int, lp *loop, scope *region) (plan *switc
 		clauseContinue[e] = hasHeader || (hasJoin && lp != nil && join == lp.header)
 	}
 
+	// A lone inverted equality test in loop context is a source switch only
+	// when its mismatch path is the loop default/continue (decode-loop shape).
+	// A plain if/else or if-without-else inside a loop produces the same
+	// inverted test but joins inside the loop after both arms, so it must stay
+	// a conditional.
+	if inverted && len(tests) == 1 && !tailHeader && !(lp != nil && join == lp.header) {
+		return nil, false
+	}
 	loopJoin := lp != nil && join == lp.header && join <= i
 	if loopJoin {
 		if i >= hi || lp.end <= i {
@@ -548,17 +578,6 @@ func (d *dctx) planSwitchRegion(i, hi int, lp *loop, scope *region) (plan *switc
 	} else if join <= i || join > hi || baseConsumed[join] || owned[join] > 0 {
 		return nil, false
 	}
-	// Multi-block case ranges are emitted with the enclosing loop so loop
-	// back-edges become continues. Outside that shape keep the conservative
-	// single-block contract.
-	if !loopJoin {
-		for _, e := range entries {
-			if ranges[e].end > e+1 && !clauseContinue[e] {
-				return nil, false
-			}
-		}
-	}
-
 	consumed := maps.Clone(baseConsumed)
 	for k := range owned {
 		consumed[k] = true
@@ -981,6 +1000,53 @@ func (d *dctx) switchCaseRange(entry, limit int, stops map[int]bool, i, hi int) 
 		}
 	}
 	return &switchRange{blocks: blocks, end: end, exits: exits}, true
+}
+
+// switchCaseJoinBreak replaces jumps to the switch join with a break. It only
+// descends through statements that share the switch's break target: nested
+// loops and switches bind their own break, and a break inside finally would
+// override exceptional completion, so those stay untouched and make the caller
+// keep the original goto for later validation.
+func switchCaseJoinBreak(stmts []Stmt, join int) []Stmt {
+	if len(stmts) == 0 {
+		return stmts
+	}
+	label := blockLabel(join)
+	out := make([]Stmt, 0, len(stmts))
+	for i, s := range stmts {
+		switch x := s.(type) {
+		case *Goto:
+			if x.Name == label {
+				// Drop the "unstructured jump" note that described this exit.
+				if n := len(out); n > 0 {
+					if c, ok := out[n-1].(*Comment); ok &&
+						strings.HasPrefix(c.Text, "unstructured jump to block ") {
+						out = out[:n-1]
+					}
+				}
+				out = append(out, &Break{})
+				continue
+			}
+		case *If:
+			cp := *x
+			cp.Then = switchCaseJoinBreak(x.Then, join)
+			cp.Else = switchCaseJoinBreak(x.Else, join)
+			out = append(out, &cp)
+			continue
+		case *Try:
+			cp := *x
+			cp.Body = switchCaseJoinBreak(x.Body, join)
+			cp.Catches = make([]Catch, len(x.Catches))
+			for k, h := range x.Catches {
+				cp.Catches[k] = Catch{Type: h.Type, Param: h.Param, Body: switchCaseJoinBreak(h.Body, join)}
+			}
+			out = append(out, &cp)
+			continue
+		}
+		_ = i
+		out = append(out, s)
+	}
+	return out
 }
 
 // switchBlockJumpsTo reports whether a case body block ends with an
