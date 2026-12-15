@@ -197,6 +197,12 @@ func (d *dctx) planSwitch(i, hi int, lp *loop) (plan *switchPlan, ok bool) {
 		if cond == nil {
 			return nil, false
 		}
+		// Generator resume guards compare $resumeMode and throw/return the
+		// resumed value. Leave them to emitConditional/tryGeneratorResumeGuard
+		// so the guard body is consumed instead of leaking into a switch.
+		if switchExprHasResumeState(cond) || switchStmtsHaveResumeState(probe.stmts[before:]) {
+			return nil, false
+		}
 		value, discr, ok := switchCaseCond(cond)
 		if !ok {
 			if len(tests) != 0 || lp == nil {
@@ -637,6 +643,66 @@ func (d *dctx) switchProbe() *dctx {
 		localNames:  d.localNames,
 		exportNames: d.exportNames,
 	}
+}
+
+// switchExprHasResumeState reports whether e mentions the synthetic generator
+// resume state. Resume guards must stay on the conditional emitter path so
+// tryGeneratorResumeGuard can consume the guard body.
+func switchExprHasResumeState(e Expr) bool {
+	if e == nil {
+		return false
+	}
+	found := false
+	forOfWalkExpr(e, func(x Expr) {
+		if found {
+			return
+		}
+		switch v := x.(type) {
+		case *Var:
+			if isResumeModeExpr(v) || v.Name == generatorResumeValue {
+				found = true
+			}
+		case *Raw:
+			if switchTextMentionsResume(v.Text) {
+				found = true
+			}
+		}
+	})
+	return found
+}
+
+// switchStmtsHaveResumeState reports whether emitted probe statements mention
+// the generator resume state, which can happen when a test block materializes
+// the marker into a temporary before comparing it.
+func switchStmtsHaveResumeState(stmts []Stmt) bool {
+	if len(stmts) == 0 {
+		return false
+	}
+	found := false
+	walkBody(stmts, func(e Expr) {
+		if found {
+			return
+		}
+		switch v := e.(type) {
+		case *Var:
+			if isResumeModeExpr(v) || v.Name == generatorResumeValue {
+				found = true
+			}
+		case *Raw:
+			if switchTextMentionsResume(v.Text) {
+				found = true
+			}
+		}
+	}, func(text string) {
+		if switchTextMentionsResume(text) {
+			found = true
+		}
+	})
+	return found
+}
+
+func switchTextMentionsResume(text string) bool {
+	return mentionsIdent(text, generatorResumeMode) || mentionsIdent(text, generatorResumeValue)
 }
 
 // switchCaseCond splits an equality condition into its constant case value and

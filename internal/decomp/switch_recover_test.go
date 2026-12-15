@@ -316,3 +316,115 @@ func TestRecoverSwitchInvertedSingleCaseInLoop(t *testing.T) {
 		t.Fatalf("unexpected inverted loop switch:\n%s\nwant:\n%s", got, want)
 	}
 }
+
+func TestSwitchResumeStateDetection(t *testing.T) {
+	cases := []struct {
+		name string
+		expr Expr
+		want bool
+	}{
+		{"resume mode left", &Bin{Op: "==", L: varExpr("$resumeMode"), R: intExpr(1)}, true},
+		{"resume mode right", &Bin{Op: "!=", L: intExpr(1), R: varExpr("$resumeMode")}, true},
+		{"negated guard", &Un{Op: "!", X: &Bin{Op: "===", L: intExpr(0), R: varExpr("$resumeMode")}}, true},
+		{"resume value", &Bin{Op: "===", L: varExpr("$resume"), R: nullExpr()}, true},
+		{"raw mention", &Raw{Text: "check($resumeMode)"}, true},
+		{"similar name", &Bin{Op: "==", L: varExpr("$resumeModeX"), R: intExpr(1)}, false},
+		{"user variable", &Bin{Op: "==", L: varExpr("mode"), R: intExpr(1)}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := switchExprHasResumeState(tc.expr); got != tc.want {
+				t.Fatalf("switchExprHasResumeState(%s) = %v, want %v", exprString(tc.expr), got, tc.want)
+			}
+		})
+	}
+}
+
+// syntheticResumeGuardLoopCFG builds a loop whose body starts with a compiler
+// resume guard:
+//
+//	getresumemode; sta v1; ldai mode; eq v1; jeqz normal
+//	guard: lda v2; throw/return
+//	normal: ldai 2; sta v3; jmp loop
+//
+// The guard branch is inverted from switch recovery's point of view, so the
+// single-test loop-switch path used to intercept it before emitConditional.
+func syntheticResumeGuardLoopCFG(mode int64, terminal uint16) *cfg {
+	blocks := []*block{
+		{start: 0, insts: []isa.Inst{
+			{Offset: 0, Insn: isa.Table[0x0060], Values: []isa.Value{regOperand(0)}},
+			{Offset: 2, Insn: isa.Table[0x0051], Target: 60},
+		}},
+		{start: 10, insts: []isa.Inst{
+			{Offset: 10, Insn: isa.Table[0x00c0]},
+			{Offset: 11, Insn: isa.Table[0x0061], Values: []isa.Value{regOperand(1)}},
+			{Offset: 13, Insn: isa.Table[0x0062], Values: []isa.Value{{Kind: isa.Imm, Type: "i32", I: mode}}},
+			{Offset: 18, Insn: isa.Table[0x000f], Values: []isa.Value{immOperand(0), regOperand(1)}},
+			{Offset: 21, Insn: isa.Table[0x004f], Target: 40},
+		}},
+		{start: 20, insts: []isa.Inst{
+			{Offset: 20, Insn: isa.Table[0x0060], Values: []isa.Value{regOperand(2)}},
+			{Offset: 22, Insn: isa.Table[terminal]},
+		}},
+		{start: 40, insts: []isa.Inst{
+			{Offset: 40, Insn: isa.Table[0x0062], Values: []isa.Value{{Kind: isa.Imm, Type: "i32", I: 2}}},
+			{Offset: 45, Insn: isa.Table[0x0061], Values: []isa.Value{regOperand(3)}},
+			{Offset: 47, Insn: isa.Table[0x004d], Target: 0},
+		}},
+		{start: 60, insts: []isa.Inst{
+			{Offset: 60, Insn: isa.Table[0x0064]},
+		}},
+	}
+	succ := [][]int{{4, 1}, {3, 2}, nil, {0}, nil}
+	c := buildSyntheticSwitchCFG(blocks, succ)
+	c.computeDominators()
+	c.computePostDominators()
+	c.computeLoops()
+	return c
+}
+
+func TestSwitchRecoveryDeclinesResumeGuardInLoop(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		mode     int64
+		terminal uint16
+	}{
+		{"async throw await", 1, 0xfe00},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := syntheticResumeGuardLoopCFG(tc.mode, tc.terminal)
+			lp := c.loops[0]
+			if lp == nil {
+				t.Fatal("synthetic loop was not detected")
+			}
+			probe := newTestDctx()
+			probe.cfg = c
+			probe.env.reg[2] = varExpr("$await0")
+			if _, ok := probe.recoverSwitch(1, len(c.blocks), lp); ok {
+				t.Fatal("switch recovery accepted a generator resume guard")
+			}
+
+			d := newTestDctx()
+			d.cfg = syntheticResumeGuardLoopCFG(tc.mode, tc.terminal)
+			d.features.Async = true
+			d.env.reg[2] = varExpr("$await0")
+			d.emitAll()
+			d.stmts = d.finishGenerator(d.stmts)
+			if !d.emitted[2] {
+				t.Fatal("resume guard body block was not consumed")
+			}
+			text := StmtsToString(d.stmts)
+			for _, bad := range []string{"switch", "$resume", "generator.throw()", "generator.return()", "throw $await0"} {
+				if strings.Contains(text, bad) {
+					t.Fatalf("async resume guard leaked %q:\n%s", bad, text)
+				}
+			}
+			if !strings.Contains(text, "v3 = 2;") {
+				t.Fatalf("normal path after resume guard was lost:\n%s", text)
+			}
+			if d.need[generatorResumeMode] {
+				t.Fatal("dangling $resumeMode declaration")
+			}
+		})
+	}
+}
