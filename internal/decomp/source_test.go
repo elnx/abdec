@@ -217,7 +217,7 @@ func TestClassMethodNamesShareDefinitionAndReference(t *testing.T) {
 	var b strings.Builder
 	renderClass(&b, f, c, map[string]int{}, cache, &groupBuild{})
 	out := b.String()
-	wantNames := []string{"$lambda", "$lambda_2", "nickname", "nickname_2"}
+	wantNames := []string{"run", "makeAdder", "nickname", "nickname_2"}
 	for _, n := range wantNames {
 		decl := "  " + n + "(...args: any[]): any {"
 		if !strings.Contains(out, decl) {
@@ -240,10 +240,11 @@ func TestClassMethodNamesShareDefinitionAndReference(t *testing.T) {
 	}
 }
 
-// TestLambdaReferenceMatchesDefinition renders a fixture whose module
-// initializer exposes a compiler-generated lambda. The reference used to be
-// sanitizeMember("#*#run") = "run", while the class defines "$lambda".
-func TestLambdaReferenceMatchesDefinition(t *testing.T) {
+// TestMethodReferenceMatchesDefinition renders a fixture whose module
+// initializer exposes named compiler functions. The definition and reference
+// must both preserve the source-level suffix (#*#run -> run), not collapse the
+// function to $lambda.
+func TestMethodReferenceMatchesDefinition(t *testing.T) {
 	data, err := os.ReadFile("../../testdata/closure.abc")
 	if err != nil {
 		t.Fatal(err)
@@ -260,14 +261,14 @@ func TestLambdaReferenceMatchesDefinition(t *testing.T) {
 		t.Fatalf("files = %d, want 1", len(files))
 	}
 	src := string(files[0].Content)
-	if !strings.Contains(src, "  $lambda(...args: any[]): any {") {
-		t.Fatalf("lambda definition missing:\n%s", src)
+	if !strings.Contains(src, "  run(...args: any[]): any {") {
+		t.Fatalf("named function definition missing:\n%s", src)
 	}
-	if !strings.Contains(src, "exports.run = $lambda;") {
-		t.Fatalf("lambda reference does not match its definition:\n%s", src)
+	if !strings.Contains(src, "exports.run = run;") {
+		t.Fatalf("reference does not match its definition:\n%s", src)
 	}
-	if strings.Contains(src, "exports.run = run;") {
-		t.Fatalf("reference kept the undefined sanitized name:\n%s", src)
+	if strings.Contains(src, "$lambda") {
+		t.Fatalf("named function collapsed to a synthetic lambda name:\n%s", src)
 	}
 }
 

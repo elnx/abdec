@@ -104,18 +104,18 @@ func TestGeneratorAsyncMethodKeepsAwait(t *testing.T) {
 
 func TestGeneratorAsyncSignature(t *testing.T) {
 	got := buildGeneratorFixture(t)
-	if !strings.Contains(got, "  async $lambda_2(...args: any[]): any {\n") {
+	if !strings.Contains(got, "  async af(...args: any[]): any {\n") {
 		t.Fatalf("async modifier missing from awaited method:\n%s", got)
 	}
-	if !strings.Contains(got, "  $lambda(...args: any[]): any {\n") {
+	if !strings.Contains(got, "  f(...args: any[]): any {\n") {
 		t.Fatalf("ordinary method gained a modifier:\n%s", got)
 	}
-	if strings.Contains(got, "async $lambda_3") {
+	if strings.Contains(got, "async gen") {
 		t.Fatalf("generator without await was marked async:\n%s", got)
 	}
 	// Do not guess generator `*` syntax: yields are lowered in the body, but
 	// the signature stays a plain method signature to avoid invalid output.
-	if strings.Contains(got, "function*") || strings.Contains(got, " *$lambda_3") {
+	if strings.Contains(got, "function*") || strings.Contains(got, " *gen") {
 		t.Fatalf("unexpected generator signature guess:\n%s", got)
 	}
 }

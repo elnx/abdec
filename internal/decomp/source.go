@@ -926,6 +926,18 @@ func methodNameSkipped(m *abc.Method) bool {
 	return m.Name == "func_main_0" || strings.Contains(m.Name, "static_initializer")
 }
 
+// hasIdentRune reports whether s contains a character that can start a
+// source-level identifier. Purely numeric or empty compiler suffixes (for
+// example "^1" on an anonymous lambda) do not qualify.
+func hasIdentRune(s string) bool {
+	for _, c := range s {
+		if c == '_' || c == '$' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' {
+			return true
+		}
+	}
+	return false
+}
+
 func methodDisplayName(m *abc.Method, used map[string]int) string {
 	n := m.Name
 	if n == "" {
@@ -934,13 +946,21 @@ func methodDisplayName(m *abc.Method, used map[string]int) string {
 	if strings.Contains(n, "=#") || n == "<ctor>" {
 		return "constructor"
 	}
-	// Strip compiler-generated accessor/lambda prefixes.
-	if i := strings.LastIndex(n, ">#"); i >= 0 {
-		n = n[i+2:]
-	} else if i := strings.LastIndex(n, "<#"); i >= 0 {
-		n = n[i+2:]
-	} else if strings.Contains(n, "=@") || strings.Contains(n, ">@") || strings.Contains(n, "#*#") {
-		n = "$lambda"
+	// Strip compiler-generated accessor/lambda prefixes. Compiler names encode
+	// the source name after the last '#': "#*#repeatA", "#~@0>#log" and
+	// "#~@0>@1*#restart" all end with a usable source identifier. Keep that
+	// suffix so definitions and references match the original declaration.
+	// Anonymous lambdas end with an empty or purely numeric/^ suffix and get
+	// the synthetic $lambda name instead.
+	if i := strings.LastIndexByte(n, '#'); i >= 0 {
+		suffix := strings.TrimLeft(n[i+1:], "^")
+		if hasIdentRune(suffix) {
+			n = n[i+1:]
+		} else if strings.Contains(n, "=@") || strings.Contains(n, ">@") || strings.Contains(n, "#*#") {
+			n = "$lambda"
+		} else {
+			n = suffix
+		}
 	}
 	n = strings.ReplaceAll(n, "^", "_")
 	n = sanitizeMember(n)
