@@ -226,3 +226,187 @@ func TestRegionIfFixturesStayStructured(t *testing.T) {
 		})
 	}
 }
+
+// TestRegionIfEmitsHandlerDiamond pins that a conditional wholly inside one
+// catch handler is structured by the region emitter. buildCatches walks the
+// handler range and the region hook may claim the node because it neither
+// crosses the handler end nor touches a foreign entry.
+func TestRegionIfEmitsHandlerDiamond(t *testing.T) {
+	blocks := regionHandlerDiamondBlocks()
+	d := regionTryTestCtx(blocks, handlerTry(1, 5))
+	d.env.acc = varExpr("c")
+
+	r := d.regionAt(1)
+	if r == nil || r.kind != regionIf {
+		t.Fatalf("block 1 is not an if region: %s", regionDebugString(d.regions))
+	}
+	next, ok := d.emitRegionIfAt(1, 5, nil)
+	if !ok {
+		t.Fatalf("region emitter declined a handler-contained diamond:\n%s", StmtsToString(d.stmts))
+	}
+	if next != 4 {
+		t.Fatalf("emitRegionIfAt returned %d, want handler join 4", next)
+	}
+	got := StmtsToString(d.stmts)
+	if strings.Contains(got, "unstructured conditional jump") {
+		t.Fatalf("handler diamond kept a fallback marker:\n%s", got)
+	}
+	for _, want := range []string{"if (c) {", "} else {", "v2 = 3;", "v1 = 2;"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %q in:\n%s", want, got)
+		}
+	}
+}
+
+// TestRegionIfEmitsHandlerEarlyExit covers the terminal fallthrough guard
+// inside a catch handler. parseEarlyExit now accepts a guard contained in one
+// owner, and emission keeps the compact if (!cond) shape.
+func TestRegionIfEmitsHandlerEarlyExit(t *testing.T) {
+	jnez := flowInsn("jnez")
+	ldai := flowInsn("ldai")
+	ret := flowInsn("return")
+	retUndef := flowInsn("returnundefined")
+	blocks := []*block{
+		{index: 0, start: 0, insts: []isa.Inst{{Offset: 0, Insn: ret}}},
+		{index: 1, start: 1, insts: []isa.Inst{{Offset: 1, Insn: jnez, Target: 3}}, succ: []int{3, 2}},
+		{index: 2, start: 2, insts: []isa.Inst{{Offset: 2, Insn: retUndef}}, pred: []int{1}},
+		{index: 3, start: 3, insts: []isa.Inst{
+			{Offset: 3, Insn: ldai, Values: []isa.Value{{Kind: isa.Imm, I: 1}}},
+			{Offset: 4, Insn: ret},
+		}, pred: []int{1}},
+	}
+	d := regionTryTestCtx(blocks, handlerTry(1, 4))
+	d.env.acc = varExpr("c")
+
+	r := d.regionAt(1)
+	if r == nil || r.kind != regionIf || r.then != nil {
+		t.Fatalf("handler early-exit guard was not parsed as a single-arm if: %s", regionDebugString(d.regions))
+	}
+	next, ok := d.emitRegionIfAt(1, 4, nil)
+	if !ok {
+		t.Fatalf("region emitter declined a handler-contained early exit:\n%s", StmtsToString(d.stmts))
+	}
+	if next != 3 {
+		t.Fatalf("emitRegionIfAt returned %d, want target 3", next)
+	}
+	got := StmtsToString(d.stmts)
+	if strings.Contains(got, "unstructured conditional jump") {
+		t.Fatalf("handler early exit kept a fallback marker:\n%s", got)
+	}
+	for _, want := range []string{"if (!c) {", "return;"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %q in:\n%s", want, got)
+		}
+	}
+}
+
+// TestRegionIfDeclinesHandlerContinuation keeps a node that starts inside a
+// handler but joins after its end out of the region emitter: moving the normal
+// continuation inside the catch would change the flow.
+func TestRegionIfDeclinesHandlerContinuation(t *testing.T) {
+	blocks := regionIfDiamondBlocks()
+	// Block 4 enters the else arm from outside the handler, so the recorded
+	// handler end is authoritative and the node's join falls beyond it.
+	blocks = append(blocks, &block{index: 4, start: 4, insts: []isa.Inst{{Offset: 8, Insn: flowInsn("jmp"), Target: 2}}, succ: []int{2}})
+	c := regionTestCFG(blocks)
+	h := tryCatch{start: 0, end: 2}
+	c.handlers = []tryCatch{h}
+	c.handlerAt = map[int]int{0: 0}
+	d := loopTestCtx(blocks)
+	d.cfg = c
+	d.regions = buildRegionTree(c)
+	d.regionByStart = indexRegionStarts(d.regions)
+	d.env.acc = varExpr("c")
+
+	if r := d.regionAt(0); r == nil || r.kind != regionIf {
+		t.Fatalf("block 0 is not an if region: %s", regionDebugString(d.regions))
+	}
+	if _, ok := d.emitRegionIfAt(0, len(blocks), nil); ok {
+		t.Fatalf("region emitter claimed a handler continuation:\n%s", StmtsToString(d.stmts))
+	}
+	if len(d.stmts) != 0 {
+		t.Fatalf("declined handler continuation emitted statements:\n%s", StmtsToString(d.stmts))
+	}
+}
+
+// TestRegionIfDeclinesForeignHandlerEntry rejects a node contained in one
+// handler that also swallows the entry of a second handler.
+func TestRegionIfDeclinesForeignHandlerEntry(t *testing.T) {
+	blocks := regionIfDiamondBlocks()
+	c := regionTestCFG(blocks)
+	outer := tryCatch{start: 0, end: 4}
+	inner := tryCatch{start: 1, end: 3}
+	c.handlers = []tryCatch{outer, inner}
+	c.handlerAt = map[int]int{0: 0, 1: 1}
+	d := loopTestCtx(blocks)
+	d.cfg = c
+	d.regions = buildRegionTree(c)
+	d.regionByStart = indexRegionStarts(d.regions)
+	d.env.acc = varExpr("c")
+
+	if r := d.regionAt(0); r == nil || r.kind != regionIf {
+		t.Fatalf("block 0 is not an if region: %s", regionDebugString(d.regions))
+	}
+	if _, ok := d.emitRegionIfAt(0, len(blocks), nil); ok {
+		t.Fatalf("region emitter claimed a node with a foreign handler entry:\n%s", StmtsToString(d.stmts))
+	}
+	if len(d.stmts) != 0 {
+		t.Fatalf("declined foreign handler node emitted statements:\n%s", StmtsToString(d.stmts))
+	}
+}
+
+// TestRegionIfEmitsProtectedDiamond pins that a conditional wholly inside one
+// try protected range is structured locally. The try wrapper keeps ownership of
+// the range; only the inner diamond is claimed by the region if emitter.
+func TestRegionIfEmitsProtectedDiamond(t *testing.T) {
+	jnez := flowInsn("jnez")
+	jmp := flowInsn("jmp")
+	ldai := flowInsn("ldai")
+	sta := flowInsn("sta")
+	ret := flowInsn("return")
+	blocks := []*block{
+		{index: 0, start: 0, insts: []isa.Inst{{Offset: 0, Insn: ldai, Values: []isa.Value{{Kind: isa.Imm, I: 0}}}}, succ: []int{1}},
+		{index: 1, start: 1, insts: []isa.Inst{{Offset: 1, Insn: jnez, Target: 3}}, pred: []int{0}, succ: []int{3, 2}},
+		{index: 2, start: 2, insts: []isa.Inst{
+			{Offset: 2, Insn: ldai, Values: []isa.Value{{Kind: isa.Imm, I: 2}}},
+			{Offset: 3, Insn: sta, Values: []isa.Value{regOperand(1)}},
+			{Offset: 4, Insn: jmp, Target: 4},
+		}, pred: []int{1}, succ: []int{4}},
+		{index: 3, start: 3, insts: []isa.Inst{
+			{Offset: 5, Insn: ldai, Values: []isa.Value{{Kind: isa.Imm, I: 3}}},
+			{Offset: 6, Insn: sta, Values: []isa.Value{regOperand(2)}},
+			{Offset: 7, Insn: jmp, Target: 4},
+		}, pred: []int{1}, succ: []int{4}},
+		{index: 4, start: 4, insts: []isa.Inst{{Offset: 8, Insn: ret}}, pred: []int{2, 3}},
+		{index: 5, start: 5, insts: []isa.Inst{{Offset: 9, Insn: ldai, Values: []isa.Value{{Kind: isa.Imm, I: 9}}}, {Offset: 10, Insn: ret}}},
+	}
+	d := regionTryTestCtx(blocks, func(c *cfg) {
+		h := tryCatch{tryIndex: 0, typeName: "any", start: 5, end: 6}
+		c.tries = []tryRegion{{blockStart: 0, blockEnd: 5, catches: []tryCatch{h}}}
+		c.tryAt = map[int]int{0: 0}
+		c.handlers = []tryCatch{h}
+		c.handlerAt = map[int]int{5: 0}
+	})
+	d.env.acc = varExpr("c")
+
+	r := d.regionAt(1)
+	if r == nil || r.kind != regionIf {
+		t.Fatalf("block 1 is not an if region: %s", regionDebugString(d.regions))
+	}
+	next, ok := d.emitRegionIfAt(1, 5, nil)
+	if !ok {
+		t.Fatalf("region emitter declined a protected diamond:\n%s", StmtsToString(d.stmts))
+	}
+	if next != 4 {
+		t.Fatalf("emitRegionIfAt returned %d, want protected join 4", next)
+	}
+	got := StmtsToString(d.stmts)
+	if strings.Contains(got, "unstructured conditional jump") {
+		t.Fatalf("protected diamond kept a fallback marker:\n%s", got)
+	}
+	for _, want := range []string{"if (c) {", "} else {", "v2 = 3;", "v1 = 2;"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %q in:\n%s", want, got)
+		}
+	}
+}

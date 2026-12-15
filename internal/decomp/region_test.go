@@ -95,6 +95,7 @@ func TestRegionTreeStructuredShapes(t *testing.T) {
 		{"control_flow.abc", "#*#keys", []regionKind{regionTry, regionLoop, regionIf}},
 		{"try_nested.abc", "#*#cont", []regionKind{regionTry}},
 		{"try_nested.abc", "#*#nested", []regionKind{regionTry}},
+		{"try_nested.abc", "#*#risky", []regionKind{regionTry, regionIf}},
 		{"flow_fallback.abc", "#*#labeled", []regionKind{regionLoop, regionIf}},
 	}
 	for _, tc := range cases {
@@ -151,7 +152,6 @@ func TestRegionTreeOpaqueFallback(t *testing.T) {
 	}{
 		{"flow_fallback.abc", "#*#switchLoop", []regionKind{regionLoop, regionOpaque}},
 		{"control_flow.abc", "#*#pick", []regionKind{regionOpaque}},
-		{"try_nested.abc", "#*#risky", []regionKind{regionTry, regionOpaque}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.fixture+"/"+tc.method, func(t *testing.T) {

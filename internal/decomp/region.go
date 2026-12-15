@@ -199,6 +199,75 @@ func (c *cfg) blockEndsTerminal(i int) bool {
 	return isTerminator(b.insts[len(b.insts)-1])
 }
 
+// regionOwnerKind identifies the try construct that contains a block range.
+type regionOwnerKind uint8
+
+const (
+	regionOwnerNone regionOwnerKind = iota
+	regionOwnerTry
+	regionOwnerHandler
+)
+
+// regionOwner is the single try protected range or catch handler that contains
+// a block range. index is the slot in cfg.tries or cfg.handlers; lo and hi are
+// the owner's half-open bounds, so a caller can require a conditional node to
+// end at or before the owner end.
+type regionOwner struct {
+	kind  regionOwnerKind
+	index int
+	lo    int
+	hi    int
+}
+
+// regionRangeOwner returns the innermost try protected range or catch handler
+// that contains all of [lo,hi). Nested constructs resolve to the tightest
+// owner; equal-span owners with different identities are ambiguous and resolve
+// to regionOwnerNone. A range that only partially overlaps any protected range
+// or handler crosses a try boundary and also resolves to regionOwnerNone, so a
+// node can never span a handler plus its normal continuation. Recorded handler
+// spans are used deliberately: a handler tail that try.go extends through
+// private continuation blocks is not marked as protected here, so a node
+// crossing the recorded end still declines.
+func (c *cfg) regionRangeOwner(lo, hi int) regionOwner {
+	if c == nil || lo < 0 || hi < lo {
+		return regionOwner{}
+	}
+	best := regionOwner{}
+	bestSpan := 0
+	ambiguous := false
+	crossing := false
+	consider := func(o regionOwner) {
+		if o.hi <= o.lo || o.hi <= lo || o.lo >= hi {
+			return
+		}
+		if lo < o.lo || hi > o.hi {
+			crossing = true
+			return
+		}
+		span := o.hi - o.lo
+		switch {
+		case bestSpan == 0 && !ambiguous:
+			best, bestSpan = o, span
+		case span < bestSpan:
+			best, bestSpan, ambiguous = o, span, false
+		case span == bestSpan && (o.kind != best.kind || o.index != best.index):
+			ambiguous = true
+		}
+	}
+	for ti := range c.tries {
+		tr := &c.tries[ti]
+		consider(regionOwner{kind: regionOwnerTry, index: ti, lo: tr.blockStart, hi: tr.blockEnd})
+	}
+	for hi2 := range c.handlers {
+		h := c.handlers[hi2]
+		consider(regionOwner{kind: regionOwnerHandler, index: hi2, lo: h.start, hi: h.end})
+	}
+	if ambiguous || crossing {
+		return regionOwner{}
+	}
+	return best
+}
+
 // inProtectedRange reports whether block i belongs to a try-protected range or
 // a handler body. Those blocks are emitted through the try/catch machinery, so
 // the region rebuild must not structure conditionals that cross them.
@@ -276,8 +345,14 @@ func (b *regionBuilder) parseEarlyExit(i, f, t, hi int) *region {
 	if t != f+1 || f >= hi || !b.c.blockEndsTerminal(f) {
 		return nil
 	}
+	// A guard entirely inside one protected range or catch handler can be
+	// structured by the region emitter. A guard that touches protected code
+	// but is not contained in a single owner would cross the try boundary and
+	// must stay with the try/catch recovery.
 	if b.c.inProtectedRange(i) || b.c.inProtectedRange(f) {
-		return nil
+		if b.c.regionRangeOwner(i, t).kind == regionOwnerNone {
+			return nil
+		}
 	}
 	elsR := b.parse(f, t)
 	b.claim(i)
@@ -423,7 +498,7 @@ func indexRegionStarts(root *region) map[int]*region {
 
 func (d *dctx) emitRegionTryAt(i, hi int, lp *loop) (int, bool) {
 	r := d.regionAt(i)
-	if r == nil || r.kind != regionTry || r.tryIndex < 0 || r.tryIndex >= len(d.cfg.tries) || r.lo != i || r.try.blockEnd > hi {
+	if r == nil || r.kind != regionTry || r.try == nil || r.tryIndex < 0 || r.tryIndex >= len(d.cfg.tries) || r.lo != i || r.try.blockEnd > hi {
 		return 0, false
 	}
 	return d.emitRegionTry(r, i, hi, lp)

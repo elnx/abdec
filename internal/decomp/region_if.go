@@ -162,22 +162,32 @@ func (d *dctx) regionIfEmittable(r *region, i, hi int, lp *loop) bool {
 	}
 	// Try-protected starts, handler entries, and nested construct starts have
 	// their own emitters; claiming any of them inside a plain if would bypass
-	// the try/switch recovery.
+	// the try/switch recovery. A node wholly contained in one catch handler or
+	// one protected range may still be structured locally: buildCatches and
+	// emitTryBody already walk those ranges, so the ownership check only has to
+	// keep the node inside its single owner and away from foreign entries.
+	owner := regionOwner{}
+	ownerKnown := false
 	for blk := i; blk < r.join; blk++ {
 		if blk < 0 || blk >= len(d.cfg.blocks) || !d.cfg.reachable[blk] {
 			continue
 		}
-		// Try-protected blocks, handler entries, and nested protected starts
-		// have their own emitters; claiming any of them inside a plain if
-		// would bypass the try/switch recovery.
-		if d.cfg.inProtectedRange(blk) {
-			return false
+		if !ownerKnown && d.cfg.inProtectedRange(blk) {
+			owner = d.cfg.regionRangeOwner(i, r.join)
+			ownerKnown = true
+			if owner.kind == regionOwnerNone {
+				return false
+			}
 		}
 		if _, ok := d.cfg.tryAt[blk]; ok {
 			return false
 		}
-		if _, ok := d.cfg.handlerAt[blk]; ok {
-			return false
+		if hidx, ok := d.cfg.handlerAt[blk]; ok {
+			// Only the owning handler's own entry may start the node; a
+			// second handler inside the node belongs to another catch.
+			if owner.kind != regionOwnerHandler || owner.index != hidx || blk != owner.lo {
+				return false
+			}
 		}
 		// Every block the node owns must still be unclaimed and its normal
 		// predecessors must come from inside the node. An externally entered
