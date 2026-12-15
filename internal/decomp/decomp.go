@@ -86,6 +86,16 @@ type dctx struct {
 	// Bindings saved before storing $resumeMode into a register; restored
 	// after the guard branch is emitted. See generator_state.go.
 	generatorModeSaved map[uint32]Expr
+	// ranges stacks the active emitRange spans. A forward jump out of a
+	// nested range to a block still inside an enclosing range is leaving to a
+	// join that the enclosing walk or an exception region owns. See
+	// ownedByEnclosingRange.
+	ranges []emitRangeSpan
+}
+
+// emitRangeSpan records one active emitRange span [lo,hi).
+type emitRangeSpan struct {
+	lo, hi int
 }
 
 // Method decompiles one method body.
@@ -387,7 +397,11 @@ func (d *dctx) emitRange(lo, hi int, lp *loop) {
 		return
 	}
 	d.depth++
-	defer func() { d.depth-- }()
+	d.ranges = append(d.ranges, emitRangeSpan{lo: lo, hi: hi})
+	defer func() {
+		d.depth--
+		d.ranges = d.ranges[:len(d.ranges)-1]
+	}()
 	for i := lo; i < hi; {
 		if i < 0 || i >= len(d.cfg.blocks) {
 			break
@@ -464,6 +478,8 @@ func (d *dctx) emitRange(lo, hi int, lp *loop) {
 					for _, st := range d.forwardExitStmts(t) {
 						d.emit(st)
 					}
+				} else if t > i && d.normalOuterTarget(t) && d.ownedByEnclosingRange(t) {
+					d.emit(d.gotoStmt(t))
 				} else {
 					d.emit(&Comment{Text: fmt.Sprintf("unstructured jump to block %d", t)})
 					d.emit(d.gotoStmt(t))
@@ -477,6 +493,8 @@ func (d *dctx) emitRange(lo, hi int, lp *loop) {
 				for _, st := range d.forwardExitStmts(t) {
 					d.emit(st)
 				}
+			case t > i && d.normalOuterTarget(t) && d.ownedByEnclosingRange(t):
+				d.emit(d.gotoStmt(t))
 			default:
 				d.emit(&Comment{Text: fmt.Sprintf("unstructured jump to block %d", t)})
 				d.emit(d.gotoStmt(t))
@@ -561,11 +579,20 @@ func (d *dctx) emitConditional(b *block, i, hi int, lp *loop, last isa.Inst) int
 		d.setAcc(undefinedExpr())
 		return f
 	}
-	// A branch out of the enclosing forward-conditional body to its outer
-	// target keeps the condition visible without falling back to an
-	// unstructured marker.
-	if d.forwardExitFor(t) != nil && t > hi && f == i+1 {
-		d.emit(&If{Cond: cond, Then: d.forwardExitStmts(t)})
+	// A forward branch that leaves the current emission range to a normal
+	// outer target keeps the condition visible as an explicit guard. The
+	// fallthrough stays in this range and the target is emitted by the
+	// enclosing walk or the coverage pass. An enclosing forward-conditional
+	// region also supplies the target's merged register/accumulator state.
+	if t > hi && f == i+1 && !isIteratorCloseGuard(cond) && (d.forwardExitFor(t) != nil || d.conditionalExitTarget(t) && d.ownedByEnclosingRange(t)) {
+		var then []Stmt
+		if d.forwardExitFor(t) != nil {
+			then = d.forwardExitStmts(t)
+		} else {
+			d.materializeExitRegs(i)
+			then = []Stmt{d.gotoStmt(t)}
+		}
+		d.emit(&If{Cond: cond, Then: then})
 		return f
 	}
 	join := d.cfg.ipdom[i]

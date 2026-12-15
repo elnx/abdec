@@ -2,6 +2,7 @@ package decomp
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -244,6 +245,73 @@ type forwardExitInfo struct {
 	acc     string
 }
 
+// ownedByEnclosingRange reports whether target is already emitted or lies in
+// an enclosing (outer) emission range, so the enclosing walk or its exception
+// handling owns the target block instead of an unrelated coverage entry.
+func (d *dctx) ownedByEnclosingRange(target int) bool {
+	if target < 0 || target >= len(d.cfg.blocks) {
+		return false
+	}
+	if d.emitted[target] {
+		return true
+	}
+	for _, r := range slices.Backward(d.ranges) {
+		if target >= r.lo && target <= r.hi {
+			return true
+		}
+	}
+	return false
+}
+
+// normalOuterTarget reports whether target is a reachable normal block that a
+// forward branch may leave the current emission range to. Handler entries are
+// exception-table roots, not normal joins, so they are excluded.
+func (d *dctx) normalOuterTarget(target int) bool {
+	if target < 0 || target >= len(d.cfg.blocks) || !d.cfg.reachable[target] {
+		return false
+	}
+	if _, ok := d.cfg.handlerAt[target]; ok {
+		return false
+	}
+	return true
+}
+
+// conditionalExitTarget reports whether a conditional may leave the current
+// emission range to target as an explicit guard. A target that is itself a
+// bare throw/return is an exception-prone tail join (often an iterator-close
+// or rethrow wrapper) and stays on the conservative diagnostic path so
+// recovery passes keep seeing the original conditional.
+func (d *dctx) conditionalExitTarget(target int) bool {
+	return d.normalOuterTarget(target) && !d.immediateTerminal(target)
+}
+
+// isIteratorCloseGuard reports whether cond is the compiler's iterator-close
+// test (`undefined == iter.return`). The surrounding try body must keep its
+// diagnostic comment so iterator-for-of recovery still recognizes the close
+// protocol as noise.
+func isIteratorCloseGuard(cond Expr) bool {
+	return strings.Contains(exprString(cond), ".return")
+}
+
+// materializeExitRegs commits registers written by the conditional block into
+// their canonical variables. A forward guard leaves before the fallthrough
+// walk; keeping the writeback local to the branch block preserves its register
+// state without inventing copies of unrelated live temporaries that recovery
+// passes still need to recognize.
+func (d *dctx) materializeExitRegs(i int) {
+	written := d.cfg.writtenRegs(i, i+1)
+	regs := map[uint32]bool{}
+	for r := range written {
+		cur, ok := d.env.reg[r]
+		if ok && !isVar(cur, d.regName(r)) {
+			regs[r] = true
+		}
+	}
+	if len(regs) > 0 {
+		d.materialize(regs)
+	}
+}
+
 // forwardExitFor returns the outermost active forward-conditional region that
 // can leave to target. Outer regions cover all registers of nested ones, so
 // committing the outer region's state is sufficient for the jump.
@@ -289,7 +357,7 @@ func (d *dctx) emitForwardConditional(cond Expr, i, t, hi int, lp *loop) (int, b
 	if t <= f || t > hi || t >= len(d.cfg.blocks) {
 		return 0, false
 	}
-	outers, ok := d.ownedForwardRange(f, t, i, hi, lp)
+	outers, ok := d.ownedForwardRange(f, t, i, lp)
 	if !ok {
 		return 0, false
 	}
@@ -336,12 +404,12 @@ func (d *dctx) emitForwardConditional(cond Expr, i, t, hi int, lp *loop) (int, b
 // ownedForwardRange reports whether [lo,hi) is entered only from the branch at
 // from and the branch at from is its only fallthrough entry, contains no
 // handler entries, protected starts, or already-emitted blocks, and only exits
-// to hi, to the enclosing loop's continue/break targets, or to forward targets
-// beyond hi within limit (or to a target already claimed by an enclosing
-// forward region). The returned set holds those outer targets; it is empty
-// when every exit goes to hi or the loop. This keeps the rewrite conservative
-// for nested loops and try/catch.
-func (d *dctx) ownedForwardRange(lo, hi, from, limit int, lp *loop) (map[int]bool, bool) {
+// to hi, to the enclosing loop's continue/break targets, or forward to normal
+// unemitted targets outside the region. The returned set holds those outer
+// targets; it is empty when every exit goes to hi or the loop. This keeps the
+// rewrite conservative for nested loops and try/catch while allowing bodies
+// that leave a nested range to an enclosing join.
+func (d *dctx) ownedForwardRange(lo, hi, from int, lp *loop) (map[int]bool, bool) {
 	n := len(d.cfg.blocks)
 	if lo < 0 || hi <= lo || hi > n || from < 0 || from >= lo {
 		return nil, false
@@ -379,17 +447,12 @@ func (d *dctx) ownedForwardRange(lo, hi, from, limit int, lp *loop) (map[int]boo
 			if lp != nil && (s == lp.header || s == lp.end) {
 				continue
 			}
-			if s > hi && s < n && d.cfg.reachable[s] && !d.emitted[s] {
-				if _, ok := d.cfg.handlerAt[s]; ok {
-					return nil, false
+			if s > hi && d.normalOuterTarget(s) && !d.emitted[s] {
+				if outers == nil {
+					outers = map[int]bool{}
 				}
-				if s <= limit || d.forwardExitFor(s) != nil {
-					if outers == nil {
-						outers = map[int]bool{}
-					}
-					outers[s] = true
-					continue
-				}
+				outers[s] = true
+				continue
 			}
 			return nil, false
 		}

@@ -670,3 +670,208 @@ func TestEarlyExitGuardDoesNotConsumeBoundaryBlock(t *testing.T) {
 		t.Fatalf("early-exit guard consumed block 1 outside its range:\n%s", StmtsToString(d.stmts))
 	}
 }
+
+// TestForwardGuardExitsNestedRange covers a conditional inside a split range
+// whose taken target lies beyond the current range but inside an enclosing
+// range. The condition becomes an explicit guarded goto, the register state is
+// written back, and the target keeps its label for coverage.
+func TestForwardGuardExitsNestedRange(t *testing.T) {
+	jnez := flowInsn("jnez")
+	ldai := flowInsn("ldai")
+	sta := flowInsn("sta")
+	blocks := []*block{
+		{index: 0, start: 0, insts: []isa.Inst{
+			{Offset: 0, Insn: sta, Values: []isa.Value{regOperand(0)}},
+			{Offset: 1, Insn: jnez, Target: 3},
+		}, succ: []int{3, 1}},
+		{index: 1, start: 1, insts: []isa.Inst{{Offset: 1, Insn: ldai, Values: []isa.Value{{Kind: isa.Imm, I: 1}}}, {Offset: 2, Insn: ldai, Values: []isa.Value{{Kind: isa.Imm, I: 2}}}}, pred: []int{0}, succ: []int{2}},
+		{index: 2, start: 2, insts: []isa.Inst{{Offset: 2, Insn: ldai, Values: []isa.Value{{Kind: isa.Imm, I: 3}}}}, pred: []int{1}, succ: []int{3}},
+		{index: 3, start: 3, insts: []isa.Inst{{Offset: 3, Insn: ldai, Values: []isa.Value{{Kind: isa.Imm, I: 4}}}}, pred: []int{0, 2}},
+	}
+	d := loopTestCtx(blocks)
+	d.cfg.ipdom = negIPDom(len(blocks))
+	d.env.acc = varExpr("c")
+	d.ranges = []emitRangeSpan{{lo: 0, hi: len(blocks)}}
+	d.emitConditional(blocks[0], 0, 2, nil, blocks[0].insts[len(blocks[0].insts)-1])
+	got := StmtsToString(d.stmts)
+	if strings.Contains(got, "unstructured conditional jump") {
+		t.Fatalf("nested-range guard stayed unstructured:\n%s", got)
+	}
+	for _, want := range []string{"if (c) {", "v0 = c;", "goto $L3;"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %q in:\n%s", want, got)
+		}
+	}
+	if assign := strings.Index(got, "v0 = c;"); assign > strings.Index(got, "goto $L3;") {
+		t.Fatalf("register writeback came after the guard goto:\n%s", got)
+	}
+	d.emitCoverage()
+	if labels := stmtTreeLabelNames(d.stmts); !labels["$L3"] {
+		t.Fatalf("guard target label missing:\n%s", StmtsToString(d.stmts))
+	}
+}
+
+// TestForwardGuardDeclinesUnownedTarget keeps the conservative fallback when
+// the forward target is not owned by any enclosing range. Coverage, not the
+// guard, would otherwise be the only path to the target block.
+func TestForwardGuardDeclinesUnownedTarget(t *testing.T) {
+	jnez := flowInsn("jnez")
+	ldai := flowInsn("ldai")
+	blocks := []*block{
+		{index: 0, start: 0, insts: []isa.Inst{{Offset: 0, Insn: jnez, Target: 3}}, succ: []int{3, 1}},
+		{index: 1, start: 1, insts: []isa.Inst{{Offset: 1, Insn: ldai, Values: []isa.Value{{Kind: isa.Imm, I: 1}}}}, pred: []int{0}, succ: []int{2}},
+		{index: 2, start: 2, insts: []isa.Inst{{Offset: 2, Insn: ldai, Values: []isa.Value{{Kind: isa.Imm, I: 2}}}}, pred: []int{1}, succ: []int{3}},
+		{index: 3, start: 3, insts: []isa.Inst{{Offset: 3, Insn: ldai, Values: []isa.Value{{Kind: isa.Imm, I: 3}}}}, pred: []int{0, 2}},
+	}
+	d := loopTestCtx(blocks)
+	d.cfg.ipdom = negIPDom(len(blocks))
+	d.env.acc = varExpr("c")
+	d.emitConditional(blocks[0], 0, 2, nil, blocks[0].insts[0])
+	got := StmtsToString(d.stmts)
+	if !strings.Contains(got, "// unstructured conditional jump: if (c) goto block 3") {
+		t.Fatalf("unowned target guard was not declined:\n%s", got)
+	}
+	if strings.Contains(got, "if (c) {") {
+		t.Fatalf("unowned target guard emitted structure:\n%s", got)
+	}
+}
+
+// TestForwardGuardDeclinesTerminalTarget keeps bare throw/return tail joins
+// on the diagnostic path so iterator-close and rethrow recovery can still see
+// the original condition.
+func TestForwardGuardDeclinesTerminalTarget(t *testing.T) {
+	jnez := flowInsn("jnez")
+	ret := flowInsn("return")
+	blocks := []*block{
+		{index: 0, start: 0, insts: []isa.Inst{{Offset: 0, Insn: jnez, Target: 2}}, succ: []int{2, 1}},
+		{index: 1, start: 1, insts: []isa.Inst{{Offset: 1, Insn: ret}}, pred: []int{0}},
+		{index: 2, start: 2, insts: []isa.Inst{{Offset: 2, Insn: ret}}, pred: []int{0}},
+	}
+	d := loopTestCtx(blocks)
+	d.cfg.ipdom = negIPDom(len(blocks))
+	d.env.acc = varExpr("c")
+	d.ranges = []emitRangeSpan{{lo: 0, hi: len(blocks)}}
+	d.emitConditional(blocks[0], 0, 1, nil, blocks[0].insts[0])
+	got := StmtsToString(d.stmts)
+	if !strings.Contains(got, "// unstructured conditional jump: if (c) goto block 2") {
+		t.Fatalf("terminal guard target was structured:\n%s", got)
+	}
+}
+
+// TestForwardConditionalAllowsOuterTargetBeyondRange covers a closed
+// fallthrough region whose exit goes to a normal outer target beyond the
+// current range end. The target is registered as a forward exit so the body
+// commits its state before the explicit goto.
+func TestForwardConditionalAllowsOuterTargetBeyondRange(t *testing.T) {
+	jnez := flowInsn("jnez")
+	ret := flowInsn("return")
+	blocks := []*block{
+		{index: 0, start: 0, insts: []isa.Inst{{Offset: 0, Insn: jnez, Target: 2}}, succ: []int{2, 1}},
+		{index: 1, start: 1, insts: []isa.Inst{{Offset: 1, Insn: jnez, Target: 5}}, pred: []int{0}, succ: []int{5, 2}},
+		{index: 2, start: 2, insts: []isa.Inst{{Offset: 2, Insn: ret}}, pred: []int{0, 1}},
+		{index: 3, start: 3, insts: []isa.Inst{{Offset: 3, Insn: ret}}},
+		{index: 4, start: 4, insts: []isa.Inst{{Offset: 4, Insn: ret}}},
+		{index: 5, start: 5, insts: []isa.Inst{{Offset: 5, Insn: ret}}, pred: []int{1}},
+	}
+	d := loopTestCtx(blocks)
+	d.cfg.ipdom = negIPDom(len(blocks))
+	d.env.acc = varExpr("c")
+	if next, ok := d.emitForwardConditional(varExpr("c"), 0, 2, 3, nil); !ok || next != 2 {
+		t.Fatalf("emitForwardConditional = %d,%v, want 2,true:\n%s", next, ok, StmtsToString(d.stmts))
+	}
+	got := StmtsToString(d.stmts)
+	if strings.Contains(got, "unstructured") {
+		t.Fatalf("outer target beyond range stayed unstructured:\n%s", got)
+	}
+	if !strings.Contains(got, "goto $L5;") {
+		t.Fatalf("outer target goto missing:\n%s", got)
+	}
+	d.emitCoverage()
+	if labels := stmtTreeLabelNames(d.stmts); !labels["$L5"] {
+		t.Fatalf("outer target label missing:\n%s", StmtsToString(d.stmts))
+	}
+}
+
+// TestUnconditionalForwardJumpToOwnedOuterTarget suppresses the diagnostic
+// comment only when the forward target is a normal block owned by an
+// enclosing range. Handler entries and coverage-only targets keep it.
+func TestUnconditionalForwardJumpToOwnedOuterTarget(t *testing.T) {
+	jmp := flowInsn("jmp")
+	ret := flowInsn("return")
+	blocks := []*block{
+		{index: 0, start: 0, insts: []isa.Inst{{Offset: 0, Insn: jmp, Target: 3}}, succ: []int{3}},
+		{index: 1, start: 1, insts: []isa.Inst{{Offset: 1, Insn: ret}}, succ: []int{2}},
+		{index: 2, start: 2, insts: []isa.Inst{{Offset: 2, Insn: ret}}},
+		{index: 3, start: 3, insts: []isa.Inst{{Offset: 3, Insn: ret}}, pred: []int{0}},
+	}
+	d := loopTestCtx(blocks)
+	d.cfg.ipdom = negIPDom(len(blocks))
+	d.env.acc = varExpr("c")
+	d.ranges = []emitRangeSpan{{lo: 0, hi: len(blocks)}}
+	d.emitRange(0, 1, nil)
+	got := StmtsToString(d.stmts)
+	if strings.Contains(got, "unstructured jump to block 3") {
+		t.Fatalf("owned outer jump kept its diagnostic:\n%s", got)
+	}
+	if !strings.Contains(got, "goto $L3;") {
+		t.Fatalf("owned outer jump lost its goto:\n%s", got)
+	}
+
+	e := loopTestCtx(blocks)
+	e.cfg.ipdom = negIPDom(len(blocks))
+	e.cfg.handlerAt = map[int]int{3: 0}
+	e.env.acc = varExpr("c")
+	e.ranges = []emitRangeSpan{{lo: 0, hi: len(blocks)}}
+	e.emitRange(0, 1, nil)
+	got = StmtsToString(e.stmts)
+	if !strings.Contains(got, "// unstructured jump to block 3") {
+		t.Fatalf("handler-entry jump lost its diagnostic:\n%s", got)
+	}
+}
+
+// TestForwardGuardDeclinesHandlerTarget keeps a conditional edge that targets
+// an exception handler entry on the diagnostic path; handler entries are
+// exception-table roots, not normal outer joins.
+func TestForwardGuardDeclinesHandlerTarget(t *testing.T) {
+	jnez := flowInsn("jnez")
+	ldai := flowInsn("ldai")
+	blocks := []*block{
+		{index: 0, start: 0, insts: []isa.Inst{{Offset: 0, Insn: jnez, Target: 3}}, succ: []int{3, 1}},
+		{index: 1, start: 1, insts: []isa.Inst{{Offset: 1, Insn: ldai, Values: []isa.Value{{Kind: isa.Imm, I: 1}}}}, pred: []int{0}, succ: []int{2}},
+		{index: 2, start: 2, insts: []isa.Inst{{Offset: 2, Insn: ldai, Values: []isa.Value{{Kind: isa.Imm, I: 2}}}}, pred: []int{1}, succ: []int{3}},
+		{index: 3, start: 3, insts: []isa.Inst{{Offset: 3, Insn: ldai, Values: []isa.Value{{Kind: isa.Imm, I: 3}}}}, pred: []int{0, 2}},
+	}
+	d := loopTestCtx(blocks)
+	d.cfg.ipdom = negIPDom(len(blocks))
+	d.cfg.handlerAt = map[int]int{3: 0}
+	d.env.acc = varExpr("c")
+	d.ranges = []emitRangeSpan{{lo: 0, hi: len(blocks)}}
+	d.emitConditional(blocks[0], 0, 2, nil, blocks[0].insts[0])
+	got := StmtsToString(d.stmts)
+	if !strings.Contains(got, "// unstructured conditional jump: if (c) goto block 3") {
+		t.Fatalf("handler target guard was structured:\n%s", got)
+	}
+}
+
+// TestForwardGuardKeepsIteratorCloseCondition keeps the iterator-close
+// condition on the diagnostic path in a forwarded range; the for-of recovery
+// pass still needs the comment to recognize the surrounding close protocol.
+func TestForwardGuardKeepsIteratorCloseCondition(t *testing.T) {
+	jnez := flowInsn("jnez")
+	ldai := flowInsn("ldai")
+	blocks := []*block{
+		{index: 0, start: 0, insts: []isa.Inst{{Offset: 0, Insn: jnez, Target: 3}}, succ: []int{3, 1}},
+		{index: 1, start: 1, insts: []isa.Inst{{Offset: 1, Insn: ldai, Values: []isa.Value{{Kind: isa.Imm, I: 1}}}}, pred: []int{0}, succ: []int{2}},
+		{index: 2, start: 2, insts: []isa.Inst{{Offset: 2, Insn: ldai, Values: []isa.Value{{Kind: isa.Imm, I: 2}}}}, pred: []int{1}, succ: []int{3}},
+		{index: 3, start: 3, insts: []isa.Inst{{Offset: 3, Insn: ldai, Values: []isa.Value{{Kind: isa.Imm, I: 3}}}}, pred: []int{0, 2}},
+	}
+	d := loopTestCtx(blocks)
+	d.cfg.ipdom = negIPDom(len(blocks))
+	d.env.acc = &Bin{Op: "==", L: varExpr("undefined"), R: &Prop{Obj: varExpr("$t0"), Name: "return"}}
+	d.ranges = []emitRangeSpan{{lo: 0, hi: len(blocks)}}
+	d.emitConditional(blocks[0], 0, 2, nil, blocks[0].insts[0])
+	got := StmtsToString(d.stmts)
+	if !strings.Contains(got, "// unstructured conditional jump:") {
+		t.Fatalf("iterator-close guard was structured:\n%s", got)
+	}
+}
