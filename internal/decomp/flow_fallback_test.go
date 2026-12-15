@@ -160,9 +160,10 @@ func TestFixtureBlockCoverage(t *testing.T) {
 	}
 }
 
-// TestUnstructuredUnconditionalJumpKeepsEdge covers requirement 4: a backward
-// jump that cannot become a continue is emitted as label plus goto.
-func TestUnstructuredUnconditionalJumpKeepsEdge(t *testing.T) {
+// TestStructuredLoopKeepsContinueAndBreak covers the loop fixture: the
+// labeled outer-loop exits are structured as continue/break instead of a
+// backward jump with label plus goto, while both guards stay visible.
+func TestStructuredLoopKeepsContinueAndBreak(t *testing.T) {
 	f := openAbcFixture(t, "flow_fallback.abc")
 	m := fixtureMethod(t, f, "#*#labeled")
 	res, err := Method(f, m)
@@ -170,23 +171,27 @@ func TestUnstructuredUnconditionalJumpKeepsEdge(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := StmtsToString(res.Stmts)
-	if !strings.Contains(got, "// unstructured jump to block") {
-		t.Fatalf("missing diagnostic:\n%s", got)
+	for _, want := range []string{
+		"while (true) {",
+		"if (a3) {",
+		"continue;",
+		"if (a4) {",
+		"break;",
+		"v0 = Number(v0) - 1;",
+		"return v0;",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %q in:\n%s", want, got)
+		}
 	}
-	at := strings.Index(got, "goto $L1;")
-	if at < 0 {
-		t.Fatalf("backward jump was dropped:\n%s", got)
-	}
-	label := strings.Index(got, "$L1:")
-	if label < 0 || label > at {
-		t.Fatalf("jump target has no label before the goto:\n%s", got)
+	if strings.Contains(got, "unstructured") || strings.Contains(got, "goto $L") {
+		t.Fatalf("loop exits were not structured:\n%s", got)
 	}
 }
 
-// TestUnstructuredConditionalKeepsBothBranches covers requirement 2: a
-// conditional without a usable join keeps its tested condition, the taken edge
-// as a goto, and the fallthrough path in the emitted source.
-func TestUnstructuredConditionalKeepsBothBranches(t *testing.T) {
+// TestSwitchLoopStructured covers the switch fixture: the dispatched cases
+// keep their bodies and exits, and the trailing guard remains visible.
+func TestSwitchLoopStructured(t *testing.T) {
 	f := openAbcFixture(t, "flow_fallback.abc")
 	m := fixtureMethod(t, f, "#*#switchLoop")
 	res, err := Method(f, m)
@@ -194,26 +199,25 @@ func TestUnstructuredConditionalKeepsBothBranches(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := StmtsToString(res.Stmts)
-	if !strings.Contains(got, "unstructured conditional jump: if (") {
-		t.Fatalf("tested condition is not visible:\n%s", got)
+	for _, want := range []string{
+		"switch (v7) {",
+		"case 0:",
+		"v6 = Number(v6) + 1;",
+		"continue;",
+		"case 1:",
+		"v6 = 2 + v6;",
+		"default:",
+		"v6 = 3 + v6;",
+		"if (v6 > 15) {",
+		"break;",
+		"return v6;",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %q in:\n%s", want, got)
+		}
 	}
-	_, after, ok := strings.Cut(got, "// backward conditional jump\n")
-	if !ok {
-		t.Fatalf("missing diagnostic:\n%s", got)
-	}
-	rest := after
-	if !strings.HasPrefix(rest, "if (") {
-		t.Fatalf("tested condition is not visible:\n%s", got)
-	}
-	if !strings.Contains(rest, "goto $L1;") {
-		t.Fatalf("taken edge was dropped:\n%s", got)
-	}
-	if !strings.Contains(rest, "return ") {
-		t.Fatalf("fallthrough path was dropped:\n%s", got)
-	}
-	labels := stmtTreeLabelNames(res.Stmts)
-	if !labels["$L1"] {
-		t.Fatalf("backward edge has no label:\n%s", got)
+	if strings.Contains(got, "unstructured") || strings.Contains(got, "goto $L") {
+		t.Fatalf("switch or loop guard was not structured:\n%s", got)
 	}
 }
 
@@ -390,6 +394,13 @@ func TestForwardConditionalDeclinesExternalEntry(t *testing.T) {
 	}
 	if strings.Contains(StmtsToString(d.stmts), "if (") {
 		t.Fatalf("declined condition emitted structure:\n%s", StmtsToString(d.stmts))
+	}
+	if next := d.flushPath(varExpr("c"), 2, 1, 4, nil); next != -1 {
+		t.Fatalf("flushPath returned %d, want -1", next)
+	}
+	got := StmtsToString(d.stmts)
+	if !strings.Contains(got, "// unstructured conditional jump: if (c) goto block 2") {
+		t.Fatalf("fallback diagnostic lost its condition:\n%s", got)
 	}
 }
 
