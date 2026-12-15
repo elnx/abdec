@@ -508,3 +508,317 @@ func TestForInUnwrapsPureCloseTry(t *testing.T) {
 		t.Fatalf("close try kept in for-in body:\n%s", got)
 	}
 }
+
+func TestForOfProtocolDiscoversNestedTempAliases(t *testing.T) {
+	stmts := []Stmt{
+		&If{
+			Cond: varExpr("flag"),
+			Then: []Stmt{
+				&Try{
+					Body: []Stmt{
+						&Let{Name: "$it", Value: &Raw{Text: "getIterator(xs)"}},
+						&Assign{Target: varExpr("v10"), Value: varExpr("$it")},
+					},
+					Catches: []Catch{{
+						Param: "$exception",
+						Body: []Stmt{
+							&Assign{Target: varExpr("v11"), Value: varExpr("v10")},
+						},
+					}},
+				},
+				&Let{Name: "v12", Value: &Raw{Text: "getIterator(xs)"}},
+			},
+		},
+		&Let{Name: "user", Value: &Call{Callee: varExpr("compute")}},
+		&Assign{Target: varExpr("v99"), Value: varExpr("user")},
+	}
+	proto := newForOfProtocol(stmts)
+	for _, name := range []string{"$it", "v10", "v11", "v12"} {
+		if !proto.tempName(name) {
+			t.Fatalf("%s was not discovered as a protocol temporary", name)
+		}
+	}
+	for _, name := range []string{"user", "v99"} {
+		if proto.tempName(name) {
+			t.Fatalf("user variable %s was mistaken for a protocol temporary", name)
+		}
+	}
+}
+
+func TestForOfUnwrapsNestedCloseHandlerWithShadowedCatch(t *testing.T) {
+	d := &dctx{stmts: []Stmt{
+		&Let{Name: "$it", Value: &Raw{Text: "getIterator(xs)"}, Decl: true},
+	}}
+	call := &Call{Callee: &Prop{Obj: varExpr("$it"), Name: "next"}}
+	userTry := &Try{
+		Body: []Stmt{
+			&Try{
+				Body: []Stmt{&Let{Name: "$v", Value: &Call{Callee: &Prop{Obj: varExpr("x"), Name: "get"}}}},
+				Catches: []Catch{{
+					Param: "$exception",
+					Body:  []Stmt{&Throw{Value: varExpr("$exception")}},
+				}},
+			},
+			&Assign{
+				Target: varExpr("acc"),
+				Value:  &Bin{Op: "+", L: &Prop{Obj: varExpr("$r"), Name: "value"}, R: varExpr("acc")},
+			},
+		},
+		Catches: []Catch{{
+			Type:  "any",
+			Param: "$exception",
+			Body:  forOfCloseHandlerBody("$it"),
+		}},
+	}
+	body := append(forOfDirectNextBody(call, "$r"), userTry)
+	out := d.recoverForOf(&While{Body: body})
+	loop, ok := out.(*ForOf)
+	if !ok {
+		t.Fatalf("for-of not recovered: %T", out)
+	}
+	got := StmtsToString(loop.Body)
+	if !strings.Contains(got, "acc = v + acc;") {
+		t.Fatalf("body lost:\n%s", got)
+	}
+	if !strings.Contains(got, "try {") || !strings.Contains(got, "throw $exception;") {
+		t.Fatalf("user try/catch was dropped:\n%s", got)
+	}
+	for _, bad := range []string{"unstructured", "$it", "$close", "getIterator", ".return()"} {
+		if strings.Contains(got, bad) {
+			t.Fatalf("close protocol leftover %q in:\n%s", bad, got)
+		}
+	}
+}
+
+func TestForOfFlatLabeledContinueLoopRecovered(t *testing.T) {
+	stmts := []Stmt{
+		&ForOf{
+			Decl:     "v",
+			Iterable: varExpr("outer"),
+			Body: []Stmt{
+				&Let{Name: "$it", Value: &Raw{Text: "getIterator(xs)"}, Decl: true},
+				&Label{Name: "$L10"},
+				&Let{
+					Name:  "$r",
+					Value: &Call{Callee: &Prop{Obj: &Raw{Text: "getIterator(xs)"}, Name: "next"}},
+					Decl:  true,
+				},
+				&If{
+					Cond: &Un{Op: "!!", X: &Prop{Obj: varExpr("$r"), Name: "done"}},
+					Then: []Stmt{&Continue{}},
+				},
+				&Assign{
+					Target: varExpr("acc"),
+					Value:  &Bin{Op: "+", L: &Prop{Obj: varExpr("$r"), Name: "value"}, R: varExpr("acc")},
+				},
+				&Comment{Text: "unstructured jump to block 10"},
+				&Goto{Name: "$L10"},
+			},
+		},
+	}
+	d := &dctx{stmts: stmts}
+	out := d.recoverForOfStmts(stmts)
+	outer, ok := out[0].(*ForOf)
+	if !ok || outer.Decl != "v" {
+		t.Fatalf("outer loop changed: %T", out[0])
+	}
+	if len(outer.Body) != 1 {
+		t.Fatalf("inner loop not isolated:\n%s", StmtsToString(outer.Body))
+	}
+	inner, ok := outer.Body[0].(*ForOf)
+	if !ok {
+		t.Fatalf("inner flat loop not recovered: %T\n%s", outer.Body[0], StmtsToString(outer.Body))
+	}
+	if got := exprString(inner.Iterable); got != "xs" {
+		t.Fatalf("inner iterable = %s, want xs", got)
+	}
+	if inner.Decl != "v1" {
+		t.Fatalf("inner element = %s, want non-colliding v1", inner.Decl)
+	}
+	body := StmtsToString(inner.Body)
+	if !strings.Contains(body, "acc = v1 + acc;") {
+		t.Fatalf("inner body lost:\n%s", body)
+	}
+	for _, bad := range []string{"$L10", "goto", "continue;", "$r", "$it", "unstructured"} {
+		if strings.Contains(body, bad) || strings.Contains(StmtsToString(out), bad) {
+			t.Fatalf("flat loop leftover %q in:\n%s", bad, StmtsToString(out))
+		}
+	}
+}
+
+func TestForOfStmtsDropsAfterLoopCloseProtocol(t *testing.T) {
+	d := &dctx{stmts: []Stmt{
+		&ForOf{
+			Decl:     "v",
+			Iterable: varExpr("xs"),
+			Body: []Stmt{&Assign{
+				Target: varExpr("acc"),
+				Value:  &Bin{Op: "+", L: varExpr("v"), R: varExpr("acc")},
+			}},
+		},
+		&Comment{Text: "unstructured conditional jump: if (!!false) goto block 18"},
+		&Try{
+			Body: []Stmt{
+				&Comment{Text: "unstructured conditional jump: if (undefined == $it.return) goto block 18"},
+				&Let{Name: "$c", Value: &Call{Callee: &Prop{Obj: varExpr("$it"), Name: "return"}}},
+			},
+			Catches: []Catch{{
+				Type:  "any",
+				Param: "$exception",
+				Body: []Stmt{
+					&If{
+						Cond: &Bin{Op: "!=", L: varExpr("$exception"), R: &Const{Text: "undefined"}},
+						Then: []Stmt{&Throw{Value: varExpr("$exception")}},
+					},
+				},
+			}},
+		},
+		&Return{Value: varExpr("acc")},
+	}}
+	out := d.recoverForOfStmts(d.stmts)
+	got := StmtsToString(out)
+	if !strings.Contains(got, "for (const v of xs) {") || !strings.Contains(got, "return acc;") {
+		t.Fatalf("recovered loop/later statement lost:\n%s", got)
+	}
+	for _, bad := range []string{"unstructured", "$it", "$exception", ".return()", "try {"} {
+		if strings.Contains(got, bad) {
+			t.Fatalf("after-loop close leftover %q in:\n%s", bad, got)
+		}
+	}
+}
+
+func TestForOfStmtsDropsCloseCatchWithContinuationGoto(t *testing.T) {
+	d := &dctx{stmts: []Stmt{
+		&Comment{Text: "unstructured conditional jump: if (!!false) goto block 10"},
+		&Try{
+			Body: []Stmt{&Let{Name: "$c", Value: &Call{Callee: &Prop{Obj: varExpr("$it"), Name: "return"}}}},
+			Catches: []Catch{{
+				Type:  "any",
+				Param: "$exception",
+				Body: []Stmt{
+					&If{
+						Cond: &Bin{Op: "!=", L: varExpr("$exception"), R: &Const{Text: "undefined"}},
+						Then: []Stmt{&Throw{Value: varExpr("$exception")}},
+					},
+					&Goto{Name: "$L20"},
+				},
+			}},
+		},
+		&Return{Value: &Const{Text: "1"}},
+	}}
+	out := d.recoverForOfStmts(d.stmts)
+	got := StmtsToString(out)
+	if got != "return 1;\n" {
+		t.Fatalf("close protocol with continuation goto not fully removed:\n%s", got)
+	}
+}
+
+func TestForOfStmtsPreservesUserTryCatch(t *testing.T) {
+	d := &dctx{stmts: []Stmt{
+		&Try{
+			Body: []Stmt{&ExprStmt{Value: &Call{Callee: &Prop{Obj: varExpr("obj"), Name: "return"}}}},
+			Catches: []Catch{{
+				Param: "$exception",
+				Body: []Stmt{
+					&ExprStmt{Value: &Call{Callee: &Prop{Obj: varExpr("log"), Name: "warn"}}},
+					&Throw{Value: varExpr("$exception")},
+				},
+			}},
+		},
+	}}
+	out := d.recoverForOfStmts(d.stmts)
+	got := StmtsToString(out)
+	for _, want := range []string{"try {", "obj.return();", "} catch ($exception: any) {", "log.warn();", "throw $exception;"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("user try/catch missing %q:\n%s", want, got)
+		}
+	}
+}
+
+func TestForOfDirectNextGuardRecovery(t *testing.T) {
+	d := &dctx{stmts: []Stmt{
+		&Let{Name: "$it", Value: &Raw{Text: "getIterator(xs)"}, Decl: true},
+	}}
+	guard := &If{
+		Cond: &Un{Op: "!!", X: &Prop{
+			Obj:  &Call{Callee: &Prop{Obj: &Raw{Text: "getIterator(xs)"}, Name: "next"}},
+			Name: "done",
+		}},
+		Then: []Stmt{&Break{}},
+	}
+	userTry := &Try{
+		Body: []Stmt{&Assign{Target: varExpr("acc"), Value: &Bin{Op: "+", L: &Const{Text: "1"}, R: varExpr("acc")}}},
+		Catches: []Catch{{
+			Type:  "any",
+			Param: "$exception",
+			Body: []Stmt{
+				&Let{Name: "$c", Value: &Call{Callee: &Prop{Obj: varExpr("$it"), Name: "return"}}},
+				&Throw{Value: varExpr("$exception")},
+			},
+		}},
+	}
+	out := d.recoverForOf(&While{Body: []Stmt{guard, userTry}})
+	loop, ok := out.(*ForOf)
+	if !ok {
+		t.Fatalf("direct-next guard not recovered: %T", out)
+	}
+	if got := exprString(loop.Iterable); got != "xs" {
+		t.Fatalf("iterable = %s, want xs", got)
+	}
+	got := StmtsToString(loop.Body)
+	if !strings.Contains(got, "acc = 1 + acc;") {
+		t.Fatalf("body lost:\n%s", got)
+	}
+	if len(d.stmts) != 0 {
+		t.Fatalf("setup not removed:\n%s", StmtsToString(d.stmts))
+	}
+}
+
+func TestForOfUnwrapsStructuredCloseGuards(t *testing.T) {
+	d := &dctx{stmts: []Stmt{
+		&Let{Name: "$it", Value: &Raw{Text: "getIterator(xs)"}, Decl: true},
+	}}
+	call := &Call{Callee: &Prop{Obj: varExpr("$it"), Name: "next"}}
+	closeTry := &Try{
+		Body: []Stmt{
+			&If{
+				Cond: &Un{Op: "!!", X: &Const{Text: "false"}},
+				Then: []Stmt{&Break{}},
+			},
+			&If{
+				Cond: &Bin{
+					Op: "==",
+					L:  &Const{Text: "undefined"},
+					R:  &Prop{Obj: varExpr("$it"), Name: "return"},
+				},
+				Then: []Stmt{&Break{}},
+			},
+			&Let{Name: "$c", Value: &Call{Callee: &Prop{Obj: varExpr("$it"), Name: "return"}}},
+		},
+		Catches: []Catch{{
+			Type:  "any",
+			Param: "$exception",
+			Body: []Stmt{
+				&If{
+					Cond: &Bin{Op: "!=", L: varExpr("$exception"), R: &Const{Text: "undefined"}},
+					Then: []Stmt{&Throw{Value: varExpr("$exception")}},
+				},
+			},
+		}},
+	}
+	body := append(forOfDirectNextBody(call, "$r"), closeTry)
+	out := d.recoverForOf(&While{Body: body})
+	loop, ok := out.(*ForOf)
+	if !ok {
+		t.Fatalf("for-of not recovered: %T", out)
+	}
+	got := StmtsToString(loop.Body)
+	if !strings.Contains(got, "acc = v + acc;") {
+		t.Fatalf("body lost:\n%s", got)
+	}
+	for _, bad := range []string{"try {", "!!false", ".return", "$it", "$exception", "break;"} {
+		if strings.Contains(got, bad) {
+			t.Fatalf("structured close guard leftover %q in:\n%s", bad, got)
+		}
+	}
+}

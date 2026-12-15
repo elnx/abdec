@@ -74,6 +74,7 @@ func (d *dctx) recoverForOfIterator(lp *While) (Stmt, bool) {
 	for _, s := range forOfCleanBody(body, proto) {
 		newBody = append(newBody, forOfSubstValueStmt(s, shape.resultName, elem))
 	}
+	newBody = forOfRecoverFlatList(d, newBody, proto, true, newBody)
 	newBody = forOfPruneDeadStores(d, newBody)
 	// Every reference to the protocol temporaries must be gone before the
 	// setup statements are removed, otherwise the output would name undefined
@@ -180,42 +181,56 @@ func forOfParseIterBody(body []Stmt, proto *forOfProtocol) (forOfIterShape, []St
 	if i >= len(body) {
 		return sh, nil, false
 	}
-	res, ok := forOfResultCall(body[i])
-	if !ok {
-		return sh, nil, false
-	}
-	if res.iterName != "" {
-		if sh.iterName != "" && sh.iterName != res.iterName {
+	if res, ok := forOfResultCall(body[i]); ok {
+		if res.iterName != "" {
+			if sh.iterName != "" && sh.iterName != res.iterName {
+				return sh, nil, false
+			}
+			sh.iterName = res.iterName
+		}
+		if res.nextName != "" {
+			if sh.nextName != "" && sh.nextName != res.nextName {
+				return sh, nil, false
+			}
+			sh.nextName = res.nextName
+		}
+		if res.iterable != nil {
+			if sh.iterable != nil && !forOfSameIterable(sh.iterable, res.iterable) {
+				return sh, nil, false
+			}
+			if sh.iterable == nil {
+				sh.iterable = res.iterable
+			}
+		}
+		sh.resultName = res.name
+		i++
+		if i >= len(body) || !forOfDoneGuard(body[i], sh.resultName) {
 			return sh, nil, false
 		}
-		sh.iterName = res.iterName
-	}
-	if res.nextName != "" {
-		if sh.nextName != "" && sh.nextName != res.nextName {
-			return sh, nil, false
-		}
-		sh.nextName = res.nextName
-	}
-	if res.iterable != nil {
-		if sh.iterable != nil && !forOfSameIterable(sh.iterable, res.iterable) {
+		i++
+	} else if iterable, ok := forOfDirectDoneGuard(body[i]); ok {
+		if sh.iterable != nil && !forOfSameIterable(sh.iterable, iterable) {
 			return sh, nil, false
 		}
 		if sh.iterable == nil {
-			sh.iterable = res.iterable
+			sh.iterable = iterable
 		}
-	}
-	sh.resultName = res.name
-	i++
-	if i >= len(body) || !forOfDoneGuard(body[i], sh.resultName) {
+		i++
+	} else {
 		return sh, nil, false
 	}
-	i++
 	for i < len(body) {
-		if c, ok := body[i].(*Comment); ok && forOfNoiseComment(c.Text) {
-			i++
-			continue
+		if c, ok := body[i].(*Comment); ok {
+			if proto.noisyComment(c.Text) {
+				i++
+				continue
+			}
+			if forOfUnstructuredCatchComment(c.Text) && forOfStartsWithCloseNoise(body[i+1:], proto) {
+				i++
+				continue
+			}
 		}
-		if t, ok := body[i].(*Try); ok && proto.protocolTry(t) {
+		if t, ok := body[i].(*Try); ok && proto.closeProtocolTry(t) {
 			i++
 			continue
 		}
@@ -305,11 +320,17 @@ func forOfParseKeysBody(body []Stmt, proto *forOfProtocol) (forOfIterShape, stri
 	}
 	i++
 	for i < len(body) {
-		if c, ok := body[i].(*Comment); ok && forOfNoiseComment(c.Text) {
-			i++
-			continue
+		if c, ok := body[i].(*Comment); ok {
+			if proto.noisyComment(c.Text) {
+				i++
+				continue
+			}
+			if forOfUnstructuredCatchComment(c.Text) && forOfStartsWithCloseNoise(body[i+1:], proto) {
+				i++
+				continue
+			}
 		}
-		if t, ok := body[i].(*Try); ok && proto.protocolTry(t) {
+		if t, ok := body[i].(*Try); ok && proto.closeProtocolTry(t) {
 			i++
 			continue
 		}
@@ -371,6 +392,76 @@ func forOfResultCall(st Stmt) (forOfCallInfo, bool) {
 		return forOfCallInfo{name: name, nextName: next.Name, iterName: iter.Name}, true
 	}
 	return forOfCallInfo{}, false
+}
+
+// forOfDirectDoneGuard recognizes a done guard that calls
+// getiterator(x).next() directly instead of binding the result first.
+func forOfDirectDoneGuard(st Stmt) (Expr, bool) {
+	guard, ok := st.(*If)
+	if !ok || len(guard.Else) != 0 || len(guard.Then) != 1 {
+		return nil, false
+	}
+	if _, ok := guard.Then[0].(*Break); !ok {
+		return nil, false
+	}
+	e := guard.Cond
+	if u, ok := e.(*Un); ok && u.Op == "!!" {
+		e = u.X
+	}
+	p, ok := e.(*Prop)
+	if !ok || p.Name != "done" {
+		return nil, false
+	}
+	switch obj := p.Obj.(type) {
+	case *Call:
+		callee, ok := obj.Callee.(*Prop)
+		if !ok || callee.Name != "next" || len(obj.Args) != 0 {
+			return nil, false
+		}
+		raw, ok := callee.Obj.(*Raw)
+		if !ok {
+			return nil, false
+		}
+		arg, ok := forOfIterRawArg(raw)
+		if !ok || arg == "" {
+			return nil, false
+		}
+		return &Raw{Text: arg}, true
+	case *Raw:
+		text := strings.TrimSpace(obj.Text)
+		base, ok := strings.CutSuffix(text, ".next()")
+		if !ok {
+			return nil, false
+		}
+		arg, ok := forOfIterRawArg(&Raw{Text: strings.TrimSpace(base)})
+		if !ok || arg == "" {
+			return nil, false
+		}
+		return &Raw{Text: arg}, true
+	}
+	return nil, false
+}
+
+// forOfStartsWithCloseNoise reports whether a statement tail begins with
+// compiler iterator-close diagnostics. It is used only to drop the
+// "unstructured catch" marker that precedes such diagnostics.
+func forOfStartsWithCloseNoise(stmts []Stmt, proto *forOfProtocol) bool {
+	for _, s := range stmts {
+		switch x := s.(type) {
+		case *Comment:
+			if forOfUnstructuredCatchComment(x.Text) {
+				continue
+			}
+			return proto.noisyComment(x.Text)
+		case *Try:
+			return proto.closeProtocolTry(x)
+		case *Throw:
+			return proto.protocolStmt(x, "")
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 // forOfDoneGuard recognizes `if (result.done) break;` and its `!!` form.
@@ -640,19 +731,59 @@ func newForOfProtocol(lists ...[]Stmt) *forOfProtocol {
 	for changed := true; changed; {
 		changed = false
 		for _, list := range lists {
-			for _, s := range list {
+			forOfWalkStmts(list, func(s Stmt) {
 				name, value, ok := forOfBindStmt(s)
 				if !ok || value == nil || p.tempName(name) {
-					continue
+					return
 				}
 				if p.protocolSource(value) {
 					p.temps[name] = true
 					changed = true
 				}
-			}
+			})
 		}
 	}
 	return p
+}
+
+// forOfWalkStmts visits every statement in a list and nested lists. Protocol
+// temporaries are spilled inside nested try/if/loop bodies, so discovery has to
+// follow the same structure as cleanup and binding resolution.
+func forOfWalkStmts(stmts []Stmt, visit func(Stmt)) {
+	for _, s := range stmts {
+		forOfWalkStmt(s, visit)
+	}
+}
+
+func forOfWalkStmt(s Stmt, visit func(Stmt)) {
+	if s == nil {
+		return
+	}
+	visit(s)
+	switch x := s.(type) {
+	case *If:
+		forOfWalkStmts(x.Then, visit)
+		forOfWalkStmts(x.Else, visit)
+	case *While:
+		forOfWalkStmts(x.Body, visit)
+	case *DoWhile:
+		forOfWalkStmts(x.Body, visit)
+	case *For:
+		forOfWalkStmts(x.Init, visit)
+		forOfWalkStmts(x.Post, visit)
+		forOfWalkStmts(x.Body, visit)
+	case *ForOf:
+		forOfWalkStmts(x.Body, visit)
+	case *Switch:
+		for _, c := range x.Cases {
+			forOfWalkStmts(c.Body, visit)
+		}
+	case *Try:
+		forOfWalkStmts(x.Body, visit)
+		for _, h := range x.Catches {
+			forOfWalkStmts(h.Body, visit)
+		}
+	}
 }
 
 func (p *forOfProtocol) tempName(name string) bool {
@@ -694,7 +825,47 @@ func (p *forOfProtocol) protocolStmt(st Stmt, param string) bool {
 	case *ExprStmt:
 		return p.protocolValue(x.Value)
 	case *If:
-		return p.protocolRethrowIf(x, param)
+		return p.protocolRethrowIf(x, param) || p.closeGuardIf(x)
+	}
+	return false
+}
+
+// closeGuardIf recognizes the structured spelling of compiler iterator-close
+// guards: a single break branch guarded by an always-false flag or by the
+// absence of .return on a compiler iterator temporary.
+func (p *forOfProtocol) closeGuardIf(x *If) bool {
+	if len(x.Else) != 0 || len(x.Then) != 1 {
+		return false
+	}
+	if _, ok := x.Then[0].(*Break); !ok {
+		return false
+	}
+	if u, ok := x.Cond.(*Un); ok && u.Op == "!!" {
+		if c, ok := u.X.(*Const); ok && c.Text == "false" {
+			return true
+		}
+	}
+	b, ok := x.Cond.(*Bin)
+	if !ok || (b.Op != "==" && b.Op != "===") {
+		return false
+	}
+	leftUndef, rightUndef := forOfIsUndefined(b.L), forOfIsUndefined(b.R)
+	if leftUndef == rightUndef {
+		return false
+	}
+	other := b.R
+	if rightUndef {
+		other = b.L
+	}
+	prop, ok := other.(*Prop)
+	if !ok || prop.Name != "return" {
+		return false
+	}
+	switch obj := prop.Obj.(type) {
+	case *Var:
+		return p.tempName(obj.Name)
+	case *Raw:
+		return forOfIsInventoryRaw(obj)
 	}
 	return false
 }
@@ -706,6 +877,11 @@ func (p *forOfProtocol) protocolStmt(st Stmt, param string) bool {
 func (p *forOfProtocol) protocolHandlerStmt(st Stmt, param string) bool {
 	if p.protocolStmt(st, param) {
 		return true
+	}
+	if x, ok := st.(*Goto); ok {
+		// Close protocol handlers branch to the protected-range continuation
+		// block after the close call; the jump is fallback decoration.
+		return strings.HasPrefix(x.Name, "$L")
 	}
 	if x, ok := st.(*Throw); ok {
 		if x.Value == nil {
@@ -896,6 +1072,61 @@ func (p *forOfProtocol) protocolTry(t *Try) bool {
 	return true
 }
 
+// closeGuardComment reports a decompiler diagnostic comment that stands in
+// for a compiler iterator-close guard, such as the always-false close flag or
+// the optional return-method existence test on a protocol temporary.
+func (p *forOfProtocol) closeGuardComment(text string) bool {
+	if !strings.Contains(text, "unstructured conditional jump") {
+		return false
+	}
+	_, after, ok := strings.Cut(text, "if (")
+	if !ok {
+		return false
+	}
+	rest := after
+	before0, _, ok0 := strings.Cut(rest, ")")
+	if !ok0 {
+		return false
+	}
+	cond := strings.TrimSpace(before0)
+	if cond == "!!false" {
+		return true
+	}
+	for _, op := range []string{"undefined == ", "undefined === "} {
+		if !strings.HasPrefix(cond, op) {
+			continue
+		}
+		target := strings.TrimSpace(strings.TrimPrefix(cond, op))
+		if !strings.HasSuffix(target, ".return") {
+			return false
+		}
+		recv := strings.TrimSpace(strings.TrimSuffix(target, ".return"))
+		return p.tempName(recv)
+	}
+	return false
+}
+
+func forOfUnstructuredCatchComment(text string) bool {
+	return strings.TrimSpace(text) == "unstructured catch"
+}
+
+// noisyComment reports diagnostic comments that only describe the compiler's
+// iterator protocol and carry no source-level statement.
+func (p *forOfProtocol) noisyComment(text string) bool {
+	return forOfNoiseComment(text) || p.closeGuardComment(text)
+}
+
+// closeProtocolTry reports whether a try consists solely of iterator-close
+// protocol and contains at least one .return() close call on a proven
+// iterator temporary. Requiring close evidence keeps neutral user try/catch
+// and user calls to .return() intact.
+func (p *forOfProtocol) closeProtocolTry(t *Try) bool {
+	if t == nil || !p.protocolTry(t) {
+		return false
+	}
+	return p.closeStmt(t)
+}
+
 // closeHandler reports whether every statement in a catch clause belongs to
 // the iterator-close/rethrow protocol and whether the clause performs a close
 // call. closeHandler alone is not enough to drop a user try; unwrapTry also
@@ -933,7 +1164,7 @@ func (p *forOfProtocol) unwrapTry(t *Try) ([]Stmt, bool) {
 			return nil, false
 		}
 		hasClose = hasClose || hc
-		if h.Param != "" && forOfMentionsStmts(t.Body, h.Param) {
+		if h.Param != "" && forOfMentionsParam(t.Body, h.Param, p) {
 			return nil, false
 		}
 	}
@@ -991,36 +1222,154 @@ func (p *forOfProtocol) closeExpr(e Expr) bool {
 	return found
 }
 
+// forOfCloseAlwaysFalseBreak reports `if (!!false) { break; }`, a dead close
+// guard emitted by the compiler.
+func forOfCloseAlwaysFalseBreak(x *If) bool {
+	if len(x.Else) != 0 || len(x.Then) != 1 {
+		return false
+	}
+	if _, ok := x.Then[0].(*Break); !ok {
+		return false
+	}
+	u, ok := x.Cond.(*Un)
+	if !ok || u.Op != "!!" {
+		return false
+	}
+	c, ok := u.X.(*Const)
+	return ok && c.Text == "false"
+}
+
+// forOfIteratorBindingValue reports a getiterator setup, next binding, or
+// next result binding. These look like protocol values but may belong to a
+// nested iterator loop, so body cleaning must leave them for nested recovery.
+func forOfIteratorBindingValue(e Expr) bool {
+	if e == nil {
+		return false
+	}
+	if _, ok := forOfIterRawArg(e); ok {
+		return true
+	}
+	switch x := e.(type) {
+	case *Raw:
+		text := strings.TrimSpace(x.Text)
+		for _, suffix := range []string{".next()", ".next"} {
+			if base, ok := strings.CutSuffix(text, suffix); ok {
+				if _, ok := forOfIterRawArg(&Raw{Text: strings.TrimSpace(base)}); ok {
+					return true
+				}
+			}
+		}
+	case *Prop:
+		if x.Name == "next" {
+			if _, ok := forOfIterRawArg(x.Obj); ok {
+				return true
+			}
+		}
+	case *Call:
+		prop, ok := x.Callee.(*Prop)
+		if !ok || prop.Name != "next" || len(x.Args) != 0 {
+			return false
+		}
+		if _, ok := forOfIterRawArg(prop.Obj); ok {
+			return true
+		}
+		if v, ok := prop.Obj.(*Var); ok && (strings.HasPrefix(v.Name, "$") || forLooksLikeTemp(v.Name)) {
+			return true
+		}
+	}
+	return false
+}
+
 // forOfCleanBody removes protocol-only statements that carry no source-level
-// behavior. User statements are always preserved.
+// behavior. User statements are always preserved. Nested statement lists are
+// cleaned recursively so close handlers and comments emitted inside try,
+// branch, and inner-loop bodies do not survive recovery. User try/catch
+// statements keep their catch clauses untouched.
 func forOfCleanBody(stmts []Stmt, proto *forOfProtocol) []Stmt {
 	out := make([]Stmt, 0, len(stmts))
-	for _, s := range stmts {
+	for i, s := range stmts {
 		switch x := s.(type) {
 		case *Comment:
-			if forOfNoiseComment(x.Text) {
+			if proto.noisyComment(x.Text) {
+				continue
+			}
+			if forOfUnstructuredCatchComment(x.Text) && forOfStartsWithCloseNoise(stmts[i+1:], proto) {
 				continue
 			}
 		case *Try:
-			if proto.protocolTry(x) {
+			if proto.closeProtocolTry(x) {
 				continue
 			}
 			if body, ok := proto.unwrapTry(x); ok {
 				out = append(out, forOfCleanBody(body, proto)...)
 				continue
 			}
+			out = append(out, s)
+			continue
 		case *Let:
 			if x.Value == nil {
+				out = append(out, s)
+				continue
+			}
+			if forOfIteratorBindingValue(x.Value) && forOfMentionsStmts(stmts[i+1:], x.Name) {
 				out = append(out, s)
 				continue
 			}
 			if proto.protocolStmt(x, "") {
 				continue
 			}
-		case *Assign, *ExprStmt, *Throw:
+		case *Assign:
+			if v, ok := x.Target.(*Var); ok && forOfIteratorBindingValue(x.Value) &&
+				forOfMentionsStmts(stmts[i+1:], v.Name) {
+				out = append(out, s)
+				continue
+			}
 			if proto.protocolStmt(s, "") {
 				continue
 			}
+		case *ExprStmt, *Throw:
+			if proto.protocolStmt(s, "") {
+				continue
+			}
+		case *If:
+			if forOfCloseAlwaysFalseBreak(x) {
+				continue
+			}
+			cp := *x
+			cp.Then = forOfCleanBody(x.Then, proto)
+			cp.Else = forOfCleanBody(x.Else, proto)
+			out = append(out, &cp)
+			continue
+		case *While:
+			cp := *x
+			cp.Body = forOfCleanBody(x.Body, proto)
+			out = append(out, &cp)
+			continue
+		case *DoWhile:
+			cp := *x
+			cp.Body = forOfCleanBody(x.Body, proto)
+			out = append(out, &cp)
+			continue
+		case *For:
+			cp := *x
+			cp.Init = forOfCleanBody(x.Init, proto)
+			cp.Post = forOfCleanBody(x.Post, proto)
+			cp.Body = forOfCleanBody(x.Body, proto)
+			out = append(out, &cp)
+			continue
+		case *ForOf:
+			cp := *x
+			cp.Body = forOfCleanBody(x.Body, proto)
+			out = append(out, &cp)
+			continue
+		case *Switch:
+			cp := *x
+			cp.Cases = make([]SwitchCase, len(x.Cases))
+			for j, c := range x.Cases {
+				cp.Cases[j] = SwitchCase{Value: c.Value, Body: forOfCleanBody(c.Body, proto)}
+			}
+			out = append(out, &cp)
+			continue
 		}
 		out = append(out, s)
 	}
@@ -1546,6 +1895,72 @@ func forOfMentionsStmt(st Stmt, name string) bool {
 	return false
 }
 
+// forOfMentionsParam reports whether the outer exception parameter name is
+// used outside a nested catch clause that shadows it with the same name. The
+// decompiler names every catch parameter $exception, so nested structured
+// user catches must not block unwrapping of an enclosing close handler.
+func forOfMentionsParam(stmts []Stmt, name string, p *forOfProtocol) bool {
+	for _, s := range stmts {
+		if forOfMentionsParamStmt(s, name, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func forOfMentionsParamStmt(st Stmt, name string, p *forOfProtocol) bool {
+	if p != nil && p.protocolStmt(st, name) {
+		return false
+	}
+	switch x := st.(type) {
+	case *Let:
+		return forOfMentionsExpr(x.Value, name)
+	case *Assign:
+		return forOfMentionsExpr(x.Target, name) || forOfMentionsExpr(x.Value, name)
+	case *ExprStmt:
+		return forOfMentionsExpr(x.Value, name)
+	case *Return:
+		return forOfMentionsExpr(x.Value, name)
+	case *Throw:
+		return forOfMentionsExpr(x.Value, name)
+	case *If:
+		return forOfMentionsExpr(x.Cond, name) || forOfMentionsParam(x.Then, name, p) || forOfMentionsParam(x.Else, name, p)
+	case *While:
+		return forOfMentionsExpr(x.Cond, name) || forOfMentionsParam(x.Body, name, p)
+	case *DoWhile:
+		return forOfMentionsExpr(x.Cond, name) || forOfMentionsParam(x.Body, name, p)
+	case *For:
+		return forOfMentionsParam(x.Init, name, p) || forOfMentionsExpr(x.Cond, name) ||
+			forOfMentionsParam(x.Post, name, p) || forOfMentionsParam(x.Body, name, p)
+	case *ForOf:
+		return forOfMentionsExpr(x.Iterable, name) || forOfMentionsParam(x.Body, name, p)
+	case *Switch:
+		if forOfMentionsExpr(x.Discriminant, name) {
+			return true
+		}
+		for _, c := range x.Cases {
+			if forOfMentionsExpr(c.Value, name) || forOfMentionsParam(c.Body, name, p) {
+				return true
+			}
+		}
+	case *Try:
+		if forOfMentionsParam(x.Body, name, p) {
+			return true
+		}
+		for _, h := range x.Catches {
+			if h.Param == name {
+				continue
+			}
+			if forOfMentionsParam(h.Body, name, p) {
+				return true
+			}
+		}
+	case *RawStmt:
+		return forOfTokenIn(x.Text, name)
+	}
+	return false
+}
+
 func forOfMentionsExpr(e Expr, name string) bool {
 	found := false
 	forOfWalkExpr(e, func(x Expr) {
@@ -1636,15 +2051,46 @@ func forOfIdentByte(c byte) bool {
 // forOfFreshName picks an element variable that does not collide with any name
 // already visible in the surrounding statements or in the loop body.
 func forOfFreshName(d *dctx, body []Stmt, base string) string {
+	return forOfFreshNameAvoid(d, body, nil, base)
+}
+
+func forOfFreshNameAvoid(d *dctx, body, avoid []Stmt, base string) string {
 	for i := range 100 {
 		name := base
 		if i > 0 {
 			name = base + strconv.Itoa(i)
 		}
-		if forOfMentionsStmts(d.stmts, name) || forOfMentionsStmts(body, name) {
+		if forOfMentionsStmts(d.stmts, name) || forOfMentionsStmts(body, name) ||
+			forOfMentionsStmts(avoid, name) || forOfDeclaresName(d.stmts, name) ||
+			forOfDeclaresName(body, name) || forOfDeclaresName(avoid, name) {
 			continue
 		}
 		return name
 	}
 	return base
+}
+
+// forOfDeclaresName reports whether a statement list declares or binds name as
+// a loop element, local, or catch parameter.
+func forOfDeclaresName(stmts []Stmt, name string) bool {
+	found := false
+	forOfWalkStmts(stmts, func(s Stmt) {
+		switch x := s.(type) {
+		case *Let:
+			if x.Name == name {
+				found = true
+			}
+		case *ForOf:
+			if x.Decl == name {
+				found = true
+			}
+		case *Try:
+			for _, h := range x.Catches {
+				if h.Param == name {
+					found = true
+				}
+			}
+		}
+	})
+	return found
 }

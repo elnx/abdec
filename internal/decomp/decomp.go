@@ -111,6 +111,7 @@ func Method(f *abc.File, m *abc.Method) (res *Result, err error) {
 	}
 	d := decompileMethod(f, m)
 	d.stmts = d.finishGenerator(d.stmts)
+	d.stmts = d.recoverForOfStmts(d.stmts)
 	d.stmts = cleanup(d.stmts)
 	d.stmts = d.recoverShortCircuit(d.stmts)
 	d.stmts = d.reduceTemps(d.stmts)
