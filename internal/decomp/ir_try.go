@@ -1,6 +1,9 @@
 package decomp
 
-import "slices"
+import (
+	"slices"
+	"strings"
+)
 
 // This file owns try/catch/finally support in the value IR: the IR-specific
 // region tree (which can represent nested protected ranges sharing a start
@@ -418,6 +421,39 @@ func irIgnorableUnreachable(c *cfg, i int, finSpans map[int]int, seen map[int]bo
 	return true
 }
 
+// irTryGuardOnly reports whether every protected block only loads values or
+// executes compiler throw-guards. Such a try wraps no source statement (for
+// example the constructor super-call guard) and the legacy emitter elides it;
+// reject it so the method stays on the legacy backend instead of emitting an
+// empty try/catch.
+func irTryGuardOnly(c *cfg, tr *tryRegion) bool {
+	if c == nil || tr == nil {
+		return false
+	}
+	for b := tr.blockStart; b < tr.blockEnd; b++ {
+		blk := c.blocks[b]
+		if blk == nil {
+			return false
+		}
+		for _, in := range blk.insts {
+			if in.Insn == nil || in.Unknown {
+				return false
+			}
+			m := baseMnemonic(in.Insn.Mnemonic)
+			if strings.HasPrefix(m, "throw.") || m == "nop" || m == "lda" || m == "ldai" ||
+				m == "ldnull" || m == "ldundefined" || m == "ldtrue" || m == "ldfalse" ||
+				m == "ldthis" || m == "ldhole" {
+				continue
+			}
+			if in.Insn.Jump && !in.Insn.Cond {
+				continue
+			}
+			return false
+		}
+	}
+	return true
+}
+
 // irValidateTries checks the exception-table shapes the value IR accepts:
 // unique handlers, disjoint/nested ranges, no handler shared with normal flow,
 // a recognized compiler finalizer bridge, and no loops crossing try ranges.
@@ -472,6 +508,9 @@ func irValidateTries(c *cfg, regions *region) (string, bool) {
 		}
 		if tr.blockStart < 0 || tr.blockEnd <= tr.blockStart || tr.blockEnd > len(c.blocks) {
 			return "try span", false
+		}
+		if irTryGuardOnly(c, tr) {
+			return "guard-only try", false
 		}
 		spans = append(spans, span{kind: "try", ti: ti, lo: tr.blockStart, hi: tr.blockEnd})
 		hs := make([]tryCatch, len(tr.catches))
@@ -707,10 +746,8 @@ func (e *irEmitter) blockNoop(i int) bool {
 	if b == nil || b.Cond != nil {
 		return false
 	}
-	for _, in := range b.Insns {
-		if e.insnNeedsStmt(in) {
-			return false
-		}
+	if slices.ContainsFunc(b.Insns, e.insnNeedsStmt) {
+		return false
 	}
 	for _, phi := range b.Phis {
 		if phi == nil || phi.Result == nil || !phi.Result.hasName {
