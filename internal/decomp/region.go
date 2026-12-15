@@ -1,5 +1,7 @@
 package decomp
 
+import "slices"
+
 // regionKind identifies the structured shape represented by a region node.
 // The region tree is an explicit, CFG-derived view of a method: sequence,
 // basic block, conditional, loop, try/catch, or an opaque fallback subtree.
@@ -29,6 +31,13 @@ type region struct {
 	// children is used by sequence regions.
 	children []*region
 
+	// head is the leaf covering the construct's own block: the condition block
+	// of an if region. Loop and try entry blocks are part of their body.
+	head *region
+
+	// body is the protected body of a try region or the body of a loop.
+	body *region
+
 	// If region fields. cond is the block ending in the conditional jump;
 	// then/els may be nil for an empty arm.
 	cond int
@@ -52,20 +61,254 @@ func buildRegionTree(c *cfg) *region {
 	if c == nil || len(c.blocks) == 0 {
 		return &region{kind: regionSeq}
 	}
-	return buildRegionRange(c, 0, len(c.blocks), map[int]bool{})
+	return enforceRegionCoverage(c, buildRegionRange(c, 0, len(c.blocks), map[int]bool{}))
 }
 
-// buildRegionRange is the recursive region parser. The initial implementation
-// is conservative: it is filled in by the region builder so the emitter and
-// fallback have a shared, tested representation.
+// buildRegionRange parses [lo,hi) into a structured region. active seeds the
+// recursion guards so a caller resuming a construct (for example a loop body
+// that starts at its own header) does not recreate the same node.
 func buildRegionRange(c *cfg, lo, hi int, active map[int]bool) *region {
-	blocks := make([]int, 0, hi-lo)
-	for i := lo; i < hi; i++ {
-		if i >= 0 && i < len(c.blocks) && c.reachable[i] {
-			blocks = append(blocks, i)
+	if c == nil {
+		return &region{kind: regionSeq, lo: lo, hi: hi}
+	}
+	if lo < 0 {
+		lo = 0
+	}
+	if hi > len(c.blocks) {
+		hi = len(c.blocks)
+	}
+	if lo >= hi {
+		return &region{kind: regionSeq, lo: lo, hi: hi}
+	}
+	b := newRegionBuilder(c)
+	for i := range active {
+		b.activeTry[i] = true
+		b.activeLoop[i] = true
+	}
+	return b.parse(lo, hi)
+}
+
+// regionBuilder carries the recursion guards and block ownership for one parse.
+// Ownership is global to the parse so a catch handler claimed by its try node
+// is not emitted a second time when the enclosing sequence reaches it.
+type regionBuilder struct {
+	c          *cfg
+	activeTry  map[int]bool
+	activeLoop map[int]bool
+	claimed    []bool
+}
+
+func newRegionBuilder(c *cfg) *regionBuilder {
+	return &regionBuilder{
+		c:          c,
+		activeTry:  map[int]bool{},
+		activeLoop: map[int]bool{},
+		claimed:    make([]bool, len(c.blocks)),
+	}
+}
+
+func (b *regionBuilder) claim(i int) { b.claimed[i] = true }
+
+// parse returns the region covering [lo,hi). Every reachable, still unclaimed
+// block in the range ends up owned exactly once: either by a structured child
+// or by an opaque fallback child.
+func (b *regionBuilder) parse(lo, hi int) *region {
+	children := make([]*region, 0, 4)
+	for i := lo; i < hi; {
+		// Unreachable blocks own no statements, and blocks claimed by a
+		// handler emitted with an earlier try are already covered.
+		if !b.c.reachable[i] || b.claimed[i] {
+			i++
+			continue
+		}
+		r := b.parseOne(i, hi)
+		if r == nil {
+			r = b.opaque(i, hi)
+		}
+		children = append(children, r)
+		i = r.hi
+	}
+	switch len(children) {
+	case 0:
+		return &region{kind: regionSeq, lo: lo, hi: hi}
+	case 1:
+		return children[0]
+	}
+	return &region{kind: regionSeq, lo: lo, hi: hi, children: children}
+}
+
+// parseOne recognises the structured construct starting at block i and
+// returns nil when the shape is not provably structured. A nil result makes
+// the caller emit an opaque fallback for the rest of the range, so a construct
+// that leaves its range or contradicts its metadata never produces overlapping
+// children.
+func (b *regionBuilder) parseOne(i, hi int) *region {
+	if ti, ok := b.c.tryAt[i]; ok && !b.activeTry[i] {
+		return b.parseTry(i, ti, hi)
+	}
+	if l := b.c.loops[i]; l != nil && l.header == i && !b.activeLoop[i] && l.end > i && l.end <= hi {
+		return b.parseLoop(l)
+	}
+	blk := b.c.blocks[i]
+	if len(blk.insts) > 0 {
+		last := blk.insts[len(blk.insts)-1]
+		if last.Insn != nil && last.Insn.Jump && last.Insn.Cond {
+			return b.parseIf(i, hi)
 		}
 	}
+	b.claim(i)
+	return &region{kind: regionBlock, lo: i, hi: i + 1}
+}
+
+// parseLoop builds a loop node whose body covers [header,loop.end). The body
+// is parsed as one child region, so nested constructs inside the loop keep
+// their own nodes instead of being flattened into the same block list.
+func (b *regionBuilder) parseLoop(l *loop) *region {
+	b.activeLoop[l.header] = true
+	body := b.parse(l.header, l.end)
+	delete(b.activeLoop, l.header)
+	return &region{kind: regionLoop, lo: l.header, hi: l.end, loop: l, body: body}
+}
+
+// parseIf builds a conditional node. The target successor is `then` and the
+// fallthrough successor is `els`; whichever edge lands on the join has no arm.
+// The join is the immediate postdominator, and it may equal hi: a loop exit is
+// a legal join for the guard that ends the loop range. Anything else (a
+// successor outside the range, a backward conditional edge, an unusable join)
+// is not provably structured and falls back to an opaque region.
+func (b *regionBuilder) parseIf(i, hi int) *region {
+	blk := b.c.blocks[i]
+	last := blk.insts[len(blk.insts)-1]
+	if last.Insn == nil || !last.Insn.Jump || !last.Insn.Cond {
+		return nil
+	}
+	t := b.c.blockAtOffset(last.Target)
+	f := i + 1
+	if t <= i || t == f || t > hi {
+		return nil
+	}
+	join := b.c.ipdom[i]
+	if join <= i || join > hi {
+		return nil
+	}
+	if t > join {
+		return nil
+	}
+	var thenR, elsR *region
+	switch {
+	case t == join && f == join:
+		// Both edges merge immediately: there is no conditional structure to
+		// represent, so the caller keeps the range opaque.
+		return nil
+	case t == join:
+		elsR = b.parse(f, join)
+	default:
+		// A forward two-way branch: the fallthrough arm runs until the target
+		// block, and the target arm runs until the join. The split keeps the
+		// two child ranges disjoint even when one arm falls into the other's
+		// entry block.
+		elsR = b.parse(f, t)
+		thenR = b.parse(t, join)
+	}
+	b.claim(i)
+	head := &region{kind: regionBlock, lo: i, hi: i + 1}
+	return &region{kind: regionIf, lo: i, hi: join, head: head, cond: i, then: thenR, els: elsR, join: join}
+}
+
+// parseTry builds a try node from the exception table. The protected body is
+// the child covering [blockStart,blockEnd); every handler becomes a catch
+// child. Handlers must lie after the protected range, inside the current
+// range, and must not overlap one another; otherwise the shape is opaque.
+//
+// The CFG carries no finalizer marker: try.go recovers the "finally" shape at
+// emission time from a catch-all handler that rethrows. Until that metadata is
+// available here, handlers stay in catches and finally is left empty.
+func (b *regionBuilder) parseTry(i, ti, hi int) *region {
+	if ti < 0 || ti >= len(b.c.tries) {
+		return nil
+	}
+	tr := &b.c.tries[ti]
+	if tr.blockStart != i || tr.blockEnd <= i || tr.blockEnd > hi || len(tr.catches) == 0 {
+		return nil
+	}
+	handlers := make([]tryCatch, len(tr.catches))
+	copy(handlers, tr.catches)
+	sortTryCatches(handlers)
+	for k, h := range handlers {
+		if h.start < tr.blockEnd || h.start >= hi || h.end <= h.start || h.end > hi {
+			return nil
+		}
+		if k > 0 && handlers[k-1].end > h.start {
+			return nil
+		}
+		for blk := h.start; blk < h.end; blk++ {
+			if blk >= 0 && blk < len(b.claimed) && b.claimed[blk] {
+				return nil
+			}
+		}
+	}
+	b.activeTry[i] = true
+	body := b.parse(tr.blockStart, tr.blockEnd)
+	delete(b.activeTry, i)
+	catches := make([]*region, 0, len(handlers))
+	for _, h := range handlers {
+		catches = append(catches, b.parse(h.start, h.end))
+	}
+	return &region{kind: regionTry, lo: tr.blockStart, hi: tr.blockEnd, try: tr, body: body, catches: catches}
+}
+
+// sortTryCatches orders handlers by source position. Stacked catch clauses
+// normally already arrive in order; sorting keeps the overlap check and the
+// emitted catch order deterministic when a writer stores them out of order.
+func sortTryCatches(handlers []tryCatch) {
+	slices.SortFunc(handlers, func(a, b tryCatch) int { return a.start - b.start })
+}
+
+// opaque builds the explicit fallback for the still-unclaimed part of
+// [lo,hi). Its block list is in source order and excludes blocks already owned
+// by a sibling, so the builder never assigns a block to two leaves.
+func (b *regionBuilder) opaque(lo, hi int) *region {
+	blocks := make([]int, 0, hi-lo)
+	for i := lo; i < hi; i++ {
+		if !b.c.reachable[i] || b.claimed[i] {
+			continue
+		}
+		blocks = append(blocks, i)
+		b.claim(i)
+	}
 	return &region{kind: regionOpaque, lo: lo, hi: hi, blocks: blocks}
+}
+
+// enforceRegionCoverage verifies the ownership invariant independently of the
+// builder: every reachable block is a leaf exactly once and no unreachable
+// block is a leaf. A violation means the structured parse cannot be trusted,
+// so the whole method degrades to one opaque region that still covers every
+// reachable block.
+func enforceRegionCoverage(c *cfg, root *region) *region {
+	n := len(c.blocks)
+	counts := make([]int, n)
+	root.walk(func(r *region) {
+		switch r.kind {
+		case regionBlock:
+			counts[r.lo]++
+		case regionOpaque:
+			for _, i := range r.blocks {
+				counts[i]++
+			}
+		}
+	})
+	for i := range n {
+		if c.reachable[i] != (counts[i] == 1) {
+			blocks := make([]int, 0, n)
+			for j := range n {
+				if c.reachable[j] {
+					blocks = append(blocks, j)
+				}
+			}
+			return &region{kind: regionOpaque, lo: 0, hi: n, blocks: blocks}
+		}
+	}
+	return root
 }
 
 // walk visits r and all descendant regions in source order.
@@ -74,21 +317,17 @@ func (r *region) walk(fn func(*region)) {
 		return
 	}
 	fn(r)
+	r.head.walk(fn)
+	r.body.walk(fn)
 	for _, c := range r.children {
 		c.walk(fn)
 	}
-	if r.then != nil {
-		r.then.walk(fn)
-	}
-	if r.els != nil {
-		r.els.walk(fn)
-	}
+	r.then.walk(fn)
+	r.els.walk(fn)
 	for _, c := range r.catches {
 		c.walk(fn)
 	}
-	if r.finally != nil {
-		r.finally.walk(fn)
-	}
+	r.finally.walk(fn)
 }
 
 // covers reports whether the tree owns block i in a non-overlapping leaf.
@@ -96,11 +335,15 @@ func (r *region) covers(i int) bool {
 	if r == nil {
 		return false
 	}
-	if i < r.lo || i >= r.hi {
-		return false
-	}
-	if r.kind == regionOpaque {
-		return true
+	switch r.kind {
+	case regionBlock:
+		return r.lo == i
+	case regionOpaque:
+		for _, b := range r.blocks {
+			if b == i {
+				return true
+			}
+		}
 	}
 	return false
 }
