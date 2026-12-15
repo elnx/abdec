@@ -1,0 +1,262 @@
+package decomp
+
+import "slices"
+
+// recoverExceptionLoops augments cfg.loops with natural loops whose latch is
+// only dominated when exception-table edges are part of the flow graph. A try
+// inside a loop whose catch/finally path continues the loop (or whose
+// protected body contains the loop's only return/throw exits) otherwise looks
+// irreducible: handler entry blocks are reachability roots with no normal
+// predecessor, so the loop header does not appear to dominate its own latch.
+//
+// Recovery is deliberately conservative. The candidate must be a natural loop
+// under the augmented graph, its header must be a conditional guard whose
+// loop exit is the block immediately after the loop span, every reachable block
+// in the span must be dominated by the header, and the whole construct must
+// occupy one contiguous block range. Ambiguous or irreducible shapes stay
+// unrecognized so the explicit fallback keeps the original flow visible.
+func (c *cfg) recoverExceptionLoops() {
+	if c == nil || len(c.blocks) == 0 || len(c.tries) == 0 || len(c.exceptions) == 0 {
+		return
+	}
+	n := len(c.blocks)
+	augPred := c.exceptionPredecessors()
+	dom := augmentedDominators(c, augPred)
+	cands := map[int]*loop{}
+	for latch := range n {
+		if !c.reachable[latch] {
+			continue
+		}
+		for _, header := range c.blocks[latch].succ {
+			if header < 0 || header >= latch || header >= n || !c.reachable[header] {
+				continue
+			}
+			// A loop already found by the normal CFG analysis keeps its
+			// established metadata.
+			if c.loops[header] != nil {
+				continue
+			}
+			if !dom[latch].has(header) {
+				continue
+			}
+			body := c.naturalLoopBody(header, latch, augPred)
+			cand := cands[header]
+			if cand == nil {
+				cand = &loop{header: header, latch: latch, body: body}
+				cands[header] = cand
+				continue
+			}
+			cand.body.or(body)
+			if latch > cand.latch {
+				cand.latch = latch
+			}
+		}
+	}
+	for header := range n {
+		cand := cands[header]
+		if cand == nil {
+			continue
+		}
+		if l := c.validateExceptionLoop(cand, dom); l != nil {
+			c.loops[header] = l
+		}
+	}
+	// Existing loops whose body contains try-protected blocks also need their
+	// exception handlers counted as loop-local. Normal natural-loop discovery
+	// cannot traverse out of an exception-only handler, so handler jumps were
+	// misclassified as loop breaks once handler code is emitted with loop
+	// context.
+	for _, l := range c.loops {
+		c.expandLoopBodyOverHandlers(l, dom)
+	}
+}
+
+// expandLoopBodyOverHandlers adds reachable blocks in [header,end) dominated by
+// the loop header to the loop body. Handler blocks are reached only through
+// exception edges, which normal dominance analysis ignores, so the augmented
+// dominator sets are required to prove they are loop-local.
+func (c *cfg) expandLoopBodyOverHandlers(l *loop, dom []bitset) {
+	if l == nil || l.header < 0 || l.end <= l.header || l.end > len(c.blocks) || len(dom) != len(c.blocks) {
+		return
+	}
+	for b := l.header; b < l.end; b++ {
+		if c.reachable[b] && dom[b].has(l.header) {
+			l.body.set(b)
+		}
+	}
+}
+
+// exceptionPredecessors augments the normal predecessor lists with the
+// exception-table edges from protected blocks to handler entry blocks. Only
+// reachable endpoints participate in loop dominance.
+func (c *cfg) exceptionPredecessors() [][]int {
+	n := len(c.blocks)
+	preds := make([][]int, n)
+	for i := range n {
+		if !c.reachable[i] {
+			continue
+		}
+		for _, p := range c.blocks[i].pred {
+			if p >= 0 && p < n && c.reachable[p] {
+				preds[i] = append(preds[i], p)
+			}
+		}
+	}
+	for _, e := range c.exceptions {
+		if e.from < 0 || e.from >= n || e.to < 0 || e.to >= n {
+			continue
+		}
+		if !c.reachable[e.from] || !c.reachable[e.to] {
+			continue
+		}
+		preds[e.to] = append(preds[e.to], e.from)
+	}
+	for i := range preds {
+		if len(preds[i]) < 2 {
+			continue
+		}
+		slices.Sort(preds[i])
+		preds[i] = dedupeSortedInts(preds[i])
+	}
+	return preds
+}
+
+// augmentedDominators computes dominance over the normal CFG plus exception
+// edges. Adding edges can only shrink the dominator sets, so a loop proven
+// natural here remains valid when any protected instruction throws.
+func augmentedDominators(c *cfg, augPred [][]int) []bitset {
+	n := len(c.blocks)
+	all := newBitset(n)
+	for i := range n {
+		if c.reachable[i] {
+			all.set(i)
+		}
+	}
+	dom := make([]bitset, n)
+	for i := range n {
+		dom[i] = all.clone()
+	}
+	if n > 0 {
+		dom[0] = newBitset(n)
+		dom[0].set(0)
+	}
+	for changed := true; changed; {
+		changed = false
+		for i := 0; i < n; i++ {
+			if i == 0 || !c.reachable[i] {
+				continue
+			}
+			var next bitset
+			for _, p := range augPred[i] {
+				if p < 0 || p >= n || !c.reachable[p] {
+					continue
+				}
+				if next == nil {
+					next = dom[p].clone()
+				} else {
+					next.and(dom[p])
+				}
+			}
+			if next == nil {
+				next = newBitset(n)
+			}
+			next.set(i)
+			if !equalBits(next, dom[i]) {
+				dom[i] = next
+				changed = true
+			}
+		}
+	}
+	return dom
+}
+
+// naturalLoopBody collects the blocks that can reach latch without passing
+// through header, following exception edges as well as normal predecessors.
+func (c *cfg) naturalLoopBody(header, latch int, augPred [][]int) bitset {
+	n := len(c.blocks)
+	body := newBitset(n)
+	body.set(header)
+	body.set(latch)
+	stack := []int{latch}
+	for len(stack) > 0 {
+		x := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		for _, p := range augPred[x] {
+			if p == header || body.has(p) {
+				continue
+			}
+			body.set(p)
+			stack = append(stack, p)
+		}
+	}
+	return body
+}
+
+// validateExceptionLoop checks that a natural-loop candidate has the canonical
+// contiguous guard-loop shape and refines its span. It returns nil to fail
+// closed when the header is not a conditional guard, the loop exit is not the
+// next block after the span, or any reachable block in the span can be entered
+// from outside the loop.
+func (c *cfg) validateExceptionLoop(cand *loop, dom []bitset) *loop {
+	n := len(c.blocks)
+	header := cand.header
+	if header < 0 || header >= n || !c.reachable[header] {
+		return nil
+	}
+	end := header
+	for b := range n {
+		if cand.body.has(b) && b+1 > end {
+			end = b + 1
+		}
+	}
+	if end <= header || end > n {
+		return nil
+	}
+	blk := c.blocks[header]
+	if len(blk.insts) == 0 {
+		return nil
+	}
+	last := blk.insts[len(blk.insts)-1]
+	if last.Insn == nil || !last.Insn.Jump || !last.Insn.Cond {
+		return nil
+	}
+	target := c.blockAtOffset(last.Target)
+	fall := header + 1
+	if target < 0 || fall >= n {
+		return nil
+	}
+	inBody := func(b int) bool { return b >= header && b < end && cand.body.has(b) }
+	entry, exit := -1, -1
+	switch {
+	case inBody(target) && !inBody(fall):
+		entry, exit = target, fall
+	case !inBody(target) && inBody(fall):
+		entry, exit = fall, target
+	default:
+		return nil
+	}
+	if entry < header || entry >= end || exit != end {
+		return nil
+	}
+	// Every reachable block in the loop span must belong to the loop and be
+	// dominated by the header; an external entry would make the span partly
+	// shared with code outside the loop.
+	for b := header; b < end; b++ {
+		if !c.reachable[b] {
+			continue
+		}
+		if !dom[b].has(header) {
+			return nil
+		}
+	}
+	// The stored body is the full lexical span: side exits inside the span
+	// (return/throw branches of the protected range) are still loop-local for
+	// break/continue classification.
+	body := newBitset(n)
+	for b := header; b < end; b++ {
+		if c.reachable[b] {
+			body.set(b)
+		}
+	}
+	return &loop{header: header, latch: cand.latch, end: end, body: body}
+}

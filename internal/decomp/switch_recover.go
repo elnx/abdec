@@ -39,7 +39,11 @@ type switchPlan struct {
 // switch and returns the first block after it; when the shape is not a switch
 // it declines and lets the normal emitter handle the blocks.
 func (d *dctx) recoverSwitch(i, hi int, lp *loop) (int, bool) {
-	plan, ok := d.planSwitch(i, hi, lp)
+	planHi := hi
+	if d.switchPlanHi > planHi && i >= 0 && i < d.switchPlanHi && d.switchPlanHi <= len(d.cfg.blocks) {
+		planHi = d.switchPlanHi
+	}
+	plan, ok := d.planSwitch(i, planHi, lp)
 	if !ok {
 		return 0, false
 	}
@@ -1024,6 +1028,36 @@ type switchRange struct {
 // at other switch blocks (tests, chain tail, clause entries), at the enclosing
 // case limit, and at backward targets; every such edge is an exit that the
 // caller must reconcile with the switch join.
+// switchCaseExceptionSuccessors returns the exception handler entries for
+// tries that start inside the case body span [entry,limit). An exception edge
+// from a protected block whose owning try starts before entry belongs to the
+// enclosing try and is ignored here. A try whose protected range crosses the
+// case limit or whose handler escapes the span cannot be structured inside the
+// case, so the call declines the switch.
+func (d *dctx) switchCaseExceptionSuccessors(x, entry, limit int) ([]int, bool) {
+	var out []int
+	for _, e := range d.cfg.exceptions {
+		if e.from != x {
+			continue
+		}
+		if e.to < 0 || e.to >= len(d.cfg.blocks) || !d.cfg.reachable[e.to] {
+			continue
+		}
+		if e.tryIndex < 0 || e.tryIndex >= len(d.cfg.tries) {
+			return nil, false
+		}
+		tr := &d.cfg.tries[e.tryIndex]
+		if tr.blockStart < entry {
+			continue
+		}
+		if tr.blockStart >= limit || tr.blockEnd > limit {
+			return nil, false
+		}
+		out = append(out, e.to)
+	}
+	return out, true
+}
+
 func (d *dctx) switchCaseRange(entry, limit int, stops map[int]bool, i, hi int) (r *switchRange, ok bool) {
 	if entry < i || entry >= hi || entry >= limit {
 		return nil, false
@@ -1073,6 +1107,26 @@ func (d *dctx) switchCaseRange(entry, limit int, stops map[int]bool, i, hi int) 
 			}
 			if !d.cfg.reachable[s] {
 				return nil, false
+			}
+			blocks[s] = true
+			if s > maxBlock {
+				maxBlock = s
+			}
+			stack = append(stack, s)
+		}
+		// Exception handlers of a try that starts inside the case body belong
+		// to the case; handlers of an enclosing try (which starts before the
+		// case) stay with the outer try emitter.
+		exTargets, ok := d.switchCaseExceptionSuccessors(x, entry, limit)
+		if !ok {
+			return nil, false
+		}
+		for _, s := range exTargets {
+			if s < entry || s >= limit || stops[s] || !d.cfg.reachable[s] {
+				return nil, false
+			}
+			if blocks[s] {
+				continue
 			}
 			blocks[s] = true
 			if s > maxBlock {

@@ -3,6 +3,8 @@ package decomp
 import (
 	"strings"
 	"testing"
+
+	"github.com/elnx/abdec/internal/isa"
 )
 
 func TestFinallySafetyFiltersRejectUnsafeBodies(t *testing.T) {
@@ -221,6 +223,43 @@ func TestDropDuplicateFinallyPreservesSideEffects(t *testing.T) {
 	got = StmtsToString(dropDuplicateFinally([]Stmt{call("closeA"), &Return{}}, withStaging))
 	if got != "return;\n" {
 		t.Fatalf("staged finalizer copy was not removed: %q", got)
+	}
+}
+
+func TestFinalizerSpanTrimsContinuationJump(t *testing.T) {
+	// Handler entry block 1 carries the dispatcher sentinels, block 2 is the
+	// completion outcome, block 3 is a pure jump to the continuation block 4,
+	// and block 4 is a second handler root that terminates the span. The
+	// trailing jump must be trimmed so extraction does not reject a valid
+	// finalizer with a synthetic control marker.
+	blocks := []*block{
+		tryLoopFlowBlock(0, nil, isa.Inst{Insn: isa.Table[0x0000]}),
+		tryLoopFlowBlock(1, []int{2},
+			isa.Inst{Insn: isa.Table[0x0070]},
+			isa.Inst{Insn: isa.Table[0x0010]}),
+		tryLoopFlowBlock(2, []int{3}, isa.Inst{Insn: isa.Table[0x0065]}),
+		tryLoopFlowBlock(3, []int{4}, tryLoopTargetInst(0x004d, 4)),
+		tryLoopFlowBlock(4, nil, isa.Inst{Insn: isa.Table[0x0000]}),
+	}
+	c := regionTestCFG(blocks)
+	c.handlerAt = map[int]int{4: 0}
+	h := tryCatch{start: 1, end: 2, typeName: "any"}
+	end, ok := c.finalizerSpan(h)
+	if !ok {
+		t.Fatal("finalizer dispatcher was not recognized")
+	}
+	if end != 3 {
+		t.Fatalf("finalizer span end = %d, want 3 (trailing continuation jump trimmed)", end)
+	}
+	if !c.hasFinallySentinel(h.start, end) {
+		t.Fatal("trimmed span lost the dispatcher sentinels")
+	}
+	// The emission-side normalization must not re-expand the trimmed span back
+	// to handlerEnd via the continuation block.
+	d := newTestDctx()
+	d.cfg = c
+	if got, ok := d.finalizerSpan(h); !ok || got != end {
+		t.Fatalf("dctx finalizerSpan = (%d,%v), want (%d,true)", got, ok, end)
 	}
 }
 

@@ -62,6 +62,7 @@ func buildRegionTree(c *cfg) *region {
 	if c == nil || len(c.blocks) == 0 {
 		return &region{kind: regionSeq}
 	}
+	c.recoverExceptionLoops()
 	return enforceRegionCoverage(c, buildRegionRange(c, 0, len(c.blocks), map[int]bool{}))
 }
 

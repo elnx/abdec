@@ -64,7 +64,7 @@ func (d *dctx) emitTry(start, ti, hi int, lp *loop) int {
 		body = []Stmt{&Comment{Text: "protected range folded into following statement"}}
 	}
 	body = dropDuplicateFinally(body, finally)
-	catches := d.buildCatches(reg, base, finalizers)
+	catches := d.buildCatches(reg, base, finalizers, lp)
 	for i := range catches {
 		catches[i].Body = dropDuplicateFinally(catches[i].Body, finally)
 	}
@@ -104,7 +104,7 @@ func (d *dctx) emitTry(start, ti, hi int, lp *loop) int {
 // buildCatches emits the handler ranges of a structured try and returns the
 // catch clauses. A catch may be entered at any point in the protected range,
 // so every handler starts from the environment captured at try entry.
-func (d *dctx) buildCatches(reg *tryRegion, base *env, skip map[int]bool) []Catch {
+func (d *dctx) buildCatches(reg *tryRegion, base *env, skip map[int]bool, lp *loop) []Catch {
 	catches := make([]Catch, 0, len(reg.catches))
 	for i, h := range reg.catches {
 		if skip[i] {
@@ -131,8 +131,16 @@ func (d *dctx) buildCatches(reg *tryRegion, base *env, skip map[int]bool) []Catc
 		d.handled[h.start] = true
 		d.env = base.clone()
 		d.env.acc = varExpr("$exception")
+		// Only a handler fully inside the loop span inherits loop context.
+		// Compilers often place iterator-close handlers after the loop exit;
+		// giving those loop context would turn their exits into break/continue
+		// and break protocol recovery.
+		handlerLoop := lp
+		if lp != nil && (h.start < lp.header || end > lp.end) {
+			handlerLoop = nil
+		}
 		hb := d.capture(func() {
-			d.emitRange(h.start, end, nil)
+			d.emitRange(h.start, end, handlerLoop)
 		})
 		catches = append(catches, Catch{Type: h.typeName, Param: "$exception", Body: hb})
 	}
@@ -159,7 +167,18 @@ func (d *dctx) emitTryBody(lo, hi int, lp *loop) {
 		if j <= lo {
 			j = lo + 1
 		}
+		// Switch dispatch chains can start before a nested try but continue
+		// past it into their case bodies. Keep the split bound for ordinary
+		// emission, while letting switch planning see the full protected range
+		// so the chain is not rejected at the nested try start.
+		saved := d.switchPlanHi
+		if j < hi {
+			d.switchPlanHi = hi
+		} else {
+			d.switchPlanHi = 0
+		}
 		d.emitRange(lo, j, lp)
+		d.switchPlanHi = saved
 		lo = j
 	}
 }
@@ -336,11 +355,50 @@ func (c *cfg) handlerOnly(b, lo, hi int) bool {
 func (c *cfg) handlerBodyEnd(h tryCatch) int {
 	end := c.handlerEnd(h)
 	for b := h.start + 1; b < end; b++ {
-		if c.sharedWithNormalFlow(b, h.start, end) {
+		if c.sharedWithNormalFlow(b, h.start, end) || c.postTryContinuationPred(h, b, h.start, end) {
 			return b
 		}
 	}
 	return end
+}
+
+// postTryContinuationPred reports whether block b inside a handler span is
+// entered from the dead normal-continuation chain that starts at the owning
+// try's blockEnd. A protected body that always returns or throws leaves that
+// continuation unreachable, but its edge still marks b as the join after the
+// try; swallowing b into the catch would absorb loop latch/update blocks.
+func (c *cfg) postTryContinuationPred(h tryCatch, b, lo, hi int) bool {
+	for ti := range c.tries {
+		reg := &c.tries[ti]
+		if !regionOwnsCatch(reg, h) {
+			continue
+		}
+		post := reg.blockEnd
+		if post < 0 || post >= len(c.blocks) || c.reachable[post] {
+			// Reachable normal flow is already handled by sharedWithNormalFlow.
+			continue
+		}
+		seen := map[int]bool{}
+		stack := []int{post}
+		for len(stack) > 0 {
+			x := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			if seen[x] {
+				continue
+			}
+			seen[x] = true
+			for _, s := range c.blocks[x].succ {
+				if s == b && (x < lo || x >= hi) {
+					return true
+				}
+				if s < 0 || s >= len(c.blocks) || c.reachable[s] || seen[s] {
+					continue
+				}
+				stack = append(stack, s)
+			}
+		}
+	}
+	return false
 }
 
 // sharedWithNormalFlow reports whether block b is entered from outside the

@@ -112,6 +112,11 @@ type dctx struct {
 	// join that the enclosing walk or an exception region owns. See
 	// ownedByEnclosingRange.
 	ranges []emitRangeSpan
+
+	// switchPlanHi carries the enclosing protected-range end into a split
+	// emitTryBody subrange so switch dispatch chains that cross a nested try
+	// start can still be planned against the complete range.
+	switchPlanHi int
 	// debug holds the stable source name and type of local registers recovered
 	// from the method's debug info; see debug_names.go.
 	debug *debugLocals

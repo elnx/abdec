@@ -51,10 +51,37 @@ func (c *cfg) finalizerSpan(h tryCatch) (int, bool) {
 	if end > len(c.blocks) {
 		end = len(c.blocks)
 	}
+	// A trailing bare jump to the continuation after the try is the
+	// dispatcher's normal exit edge. Structured emission naturally continues
+	// after the finally clause, so keeping that block inside the extracted
+	// body would leak a synthetic goto marker and reject a valid finalizer.
+	end = c.trimFinalizerExit(h.start, end)
 	if !c.hasFinallySentinel(h.start, end) {
 		return 0, false
 	}
 	return end, true
+}
+
+// trimFinalizerExit removes trailing pure-jump blocks that only exit the
+// finalizer dispatcher to a block outside the dispatcher span. A jump whose
+// target stays inside the span is dispatcher control flow and is kept.
+func (c *cfg) trimFinalizerExit(start, end int) int {
+	for end > start+1 {
+		b := c.blocks[end-1]
+		if len(b.insts) != 1 {
+			break
+		}
+		in := b.insts[0]
+		if in.Insn == nil || !in.Insn.Jump || in.Insn.Cond {
+			break
+		}
+		t := c.blockAtOffset(in.Target)
+		if t >= start && t < end-1 {
+			break
+		}
+		end--
+	}
+	return end
 }
 
 // finalizerSpan normalizes the preclassified dispatcher span of h against the
@@ -74,10 +101,7 @@ func (d *dctx) finalizerSpan(h tryCatch) (int, bool) {
 			return 0, false
 		}
 	}
-	base := max(d.cfg.handlerEnd(h), h.end)
-	if base <= h.start {
-		base = h.start + 1
-	}
+	base := max(h.end, h.start+1)
 	clamped := false
 	if end < base {
 		end = base
