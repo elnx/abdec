@@ -611,3 +611,104 @@ func TestFinallyEssentialDoesNotMutateNestedStatements(t *testing.T) {
 		t.Fatalf("projection mutated the source finalizer:\n%s", got)
 	}
 }
+
+// TestStripFinallyCompletionStagingKeepsCleanup covers the raw finalizer shape
+// that R13 leaked into source: register/accumulator completion staging reads
+// the tautology accumulator, hiding it from the simple use count. The staging
+// must disappear while both cleanup calls survive as bare expressions.
+func TestStripFinallyCompletionStagingKeepsCleanup(t *testing.T) {
+	stmts := []Stmt{
+		&Let{Name: "v10", Decl: true, Value: undefinedExpr()},
+		&Let{Name: "result", Decl: true, Value: undefinedExpr()},
+		&Let{Name: "ret", Decl: true},
+		&Let{Name: "$acc2", Decl: true, Value: &Bin{Op: "==", L: undefinedExpr(), R: undefinedExpr()}},
+		&If{
+			Cond: &Bin{Op: "==", L: undefinedExpr(), R: undefinedExpr()},
+			Then: []Stmt{
+				&Let{Name: "$t3", Decl: true, Value: &Call{Callee: &Prop{Obj: varExpr("data"), Name: "reclaim"}}},
+				&Let{Name: "$t4", Decl: true, Value: &Call{Callee: &Prop{Obj: varExpr("reply"), Name: "reclaim"}}},
+				&Assign{Target: varExpr("v10"), Value: varExpr("$acc2")},
+				&Assign{Target: varExpr("result"), Value: &Prop{Obj: varExpr("reply"), Name: "reclaim"}},
+				&Assign{Target: varExpr("ret"), Value: varExpr("reply")},
+				&Assign{Target: varExpr("$acc2"), Value: varExpr("$t4")},
+			},
+		},
+	}
+	got := StmtsToString(stripFinallyDeadLocals(stripFinallyList(stmts), map[string]bool{"result": true, "ret": true}))
+	want := "data.reclaim();\nreply.reclaim();\n"
+	if got != want {
+		t.Fatalf("stripped finalizer:\n%s\nwant:\n%s", got, want)
+	}
+
+	// Compiler staging must also be stripped when debug info marks nothing
+	// stale; the names are still compiler registers/accumulators.
+	noStale := []Stmt{
+		&Let{Name: "v10", Decl: true, Value: undefinedExpr()},
+		&Let{Name: "$acc2", Decl: true, Value: &Bin{Op: "!=", L: undefinedExpr(), R: undefinedExpr()}},
+		&If{
+			Cond: &Bin{Op: "==", L: undefinedExpr(), R: undefinedExpr()},
+			Then: []Stmt{
+				&Let{Name: "$t3", Decl: true, Value: &Call{Callee: &Prop{Obj: varExpr("data"), Name: "reclaim"}}},
+				&Assign{Target: varExpr("v10"), Value: varExpr("$acc2")},
+				&Assign{Target: varExpr("$acc2"), Value: &Call{Callee: &Prop{Obj: varExpr("reply"), Name: "reclaim"}}},
+			},
+		},
+	}
+	got = StmtsToString(stripFinallyDeadLocals(stripFinallyList(noStale), nil))
+	if got != want {
+		t.Fatalf("stripped finalizer without stale names:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// TestStripFinallyPreservesAwaitTemporary pins that live lowering temporaries
+// in a finalizer (the promise operand of await) stay declared while unused
+// completion staging is removed.
+func TestStripFinallyPreservesAwaitTemporary(t *testing.T) {
+	stmts := []Stmt{
+		&Let{Name: "$t2", Decl: true, Value: &Call{Callee: varExpr("load")}},
+		&Let{Name: "$await0", Decl: true, Value: &Await{X: varExpr("$t2")}},
+		&Let{Name: "$acc1", Decl: true, Value: &Bin{Op: "==", L: undefinedExpr(), R: undefinedExpr()}},
+		&Assign{Target: varExpr("$acc1"), Value: &Call{Callee: varExpr("cleanup")}},
+	}
+	got := StmtsToString(stripFinallyDeadLocals(stripFinallyList(stmts), nil))
+	want := "let $t2 = load();\nlet $await0 = await $t2;\ncleanup();\n"
+	if got != want {
+		t.Fatalf("finalizer with await temporary:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// TestStripFinallyPreservesLiveAccumulator pins that an accumulator read by a
+// surviving statement is not dropped even when initialized from a completion
+// tautology.
+func TestStripFinallyPreservesLiveAccumulator(t *testing.T) {
+	stmts := []Stmt{
+		&Let{Name: "$acc3", Decl: true, Value: &Bin{Op: "==", L: undefinedExpr(), R: undefinedExpr()}},
+		&Assign{Target: varExpr("$acc3"), Value: &Call{Callee: varExpr("load")}},
+		&ExprStmt{Value: &Call{Callee: varExpr("sink"), Args: []Expr{varExpr("$acc3")}}},
+	}
+	got := StmtsToString(stripFinallyDeadLocals(stripFinallyList(stmts), nil))
+	want := "let $acc3 = undefined == undefined;\n$acc3 = load();\nsink($acc3);\n"
+	if got != want {
+		t.Fatalf("live accumulator was altered:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// TestStripFinallyDropsDeadCompletionCopy covers the shape where the
+// completion accumulator is copied into a source-named local that is dead in
+// the finalizer; both the copy and the accumulator staging disappear while
+// side-effecting cleanup calls remain.
+func TestStripFinallyDropsDeadCompletionCopy(t *testing.T) {
+	stmts := []Stmt{
+		&Assign{Target: varExpr("option"), Value: undefinedExpr()},
+		&Let{Name: "$acc6", Decl: true, Value: &Bin{Op: "==", L: undefinedExpr(), R: undefinedExpr()}},
+		&ExprStmt{Value: &Call{Callee: &Prop{Obj: varExpr("data"), Name: "reclaim"}}},
+		&Let{Name: "$t8", Decl: true, Value: &Call{Callee: &Prop{Obj: varExpr("reply"), Name: "reclaim"}}},
+		&Assign{Target: varExpr("option"), Value: varExpr("$acc6")},
+		&Assign{Target: varExpr("$acc6"), Value: varExpr("$t8")},
+	}
+	got := StmtsToString(stripFinallyDeadLocals(stripFinallyList(stmts), nil))
+	want := "option = undefined;\ndata.reclaim();\nreply.reclaim();\n"
+	if got != want {
+		t.Fatalf("finalizer with dead completion copy:\n%s\nwant:\n%s", got, want)
+	}
+}

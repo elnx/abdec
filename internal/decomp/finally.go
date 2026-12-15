@@ -728,9 +728,6 @@ func stripFinallyDeadLocals(stmts []Stmt, stale map[string]bool) []Stmt {
 }
 
 func stripFinallyDeadLocalsDrop(stmts []Stmt, stale map[string]bool) ([]Stmt, []string) {
-	if len(stale) == 0 {
-		return stmts, nil
-	}
 	drop := func(name string) bool {
 		return compilerStagingName(name) || stale[name]
 	}
@@ -738,8 +735,7 @@ func stripFinallyDeadLocalsDrop(stmts []Stmt, stale map[string]bool) ([]Stmt, []
 	// example the promise argument of an await: let $t2 = call(); await $t2).
 	// Only staging that no surviving statement reads may be removed; otherwise
 	// dropping the declaration would leave an undefined temporary behind.
-	reads := map[string]int{}
-	finallyStagingReadCounts(stmts, drop, reads)
+	reads := finallyLiveReadCounts(stmts, drop)
 	return stripFinallyDeadLocalsWith(stmts, stale, reads)
 }
 
@@ -760,12 +756,15 @@ func stripFinallyDeadLocalsWith(stmts []Stmt, stale map[string]bool, reads map[s
 				out = append(out, x)
 				continue
 			}
-			if stale[x.Name] && (x.Value == nil || pureExpr(x.Value)) {
-				dropped = append(dropped, x.Name)
-				continue
-			}
-			if stale[x.Name] && x.Value != nil {
-				out = append(out, &ExprStmt{Value: x.Value})
+			if stale[x.Name] {
+				if reads[x.Name] == 0 {
+					dropped = append(dropped, x.Name)
+					if x.Value != nil && !pureExpr(x.Value) {
+						out = append(out, &ExprStmt{Value: x.Value})
+					}
+					continue
+				}
+				out = append(out, x)
 				continue
 			}
 			out = append(out, x)
@@ -781,11 +780,14 @@ func stripFinallyDeadLocalsWith(stmts []Stmt, stale map[string]bool, reads map[s
 				out = append(out, x)
 				continue
 			}
-			if v, ok := x.Target.(*Var); ok && stale[v.Name] && (x.Value == nil || pureExpr(x.Value)) {
-				continue
-			}
-			if v, ok := x.Target.(*Var); ok && stale[v.Name] && x.Value != nil {
-				out = append(out, &ExprStmt{Value: x.Value})
+			if v, ok := x.Target.(*Var); ok && stale[v.Name] {
+				if reads[v.Name] == 0 {
+					if x.Value != nil && !pureExpr(x.Value) {
+						out = append(out, &ExprStmt{Value: x.Value})
+					}
+					continue
+				}
+				out = append(out, x)
 				continue
 			}
 			out = append(out, x)
@@ -828,23 +830,67 @@ func stripFinallyDeadLocalsWith(stmts []Stmt, stale map[string]bool, reads map[s
 	return out, dropped
 }
 
-// finallyStagingReadCounts counts reads that survive the staging filter. A
-// pure droppable store is ignored, because the subsequent filter removes it.
+// finallyLiveReadCounts computes the reads of statements that survive the
+// staging filter. A pure droppable store is only kept, and its reads only
+// counted, when its target is itself read by a surviving statement; this
+// fixed point lets chains like "$acc = check; temp = $acc; cleanup()" shed
+// the dead completion staging without dropping live lowering temporaries.
+func finallyLiveReadCounts(stmts []Stmt, drop func(string) bool) map[string]int {
+	var live map[string]int
+	for {
+		next := map[string]int{}
+		finallyStagingReadCountsLive(stmts, drop, live, next)
+		if equalReadCounts(live, next) {
+			return next
+		}
+		live = next
+	}
+}
+
+func equalReadCounts(a, b map[string]int) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if b[k] != v {
+			return false
+		}
+	}
+	return true
+}
+
+// finallyStagingReadCounts counts reads without target liveness pruning.
 func finallyStagingReadCounts(stmts []Stmt, drop func(string) bool, out map[string]int) {
+	finallyStagingReadCountsLive(stmts, drop, nil, out)
+}
+
+// finallyStagingReadCountsLive counts reads that survive the staging filter.
+// A pure droppable store contributes its reads only when the target is live;
+// effectful stores keep their side effect as a bare expression, so their
+// reads always survive.
+func finallyStagingReadCountsLive(stmts []Stmt, drop func(string) bool, live map[string]int, out map[string]int) {
 	for _, s := range stmts {
 		switch x := s.(type) {
 		case *Let:
 			if drop(x.Name) && (x.Value == nil || pureExpr(x.Value)) {
+				if live[x.Name] > 0 {
+					catchExprReadCounts(x.Value, out)
+				}
 				continue
 			}
 			catchExprReadCounts(x.Value, out)
 		case *Assign:
-			if v, ok := x.Target.(*Var); ok && drop(v.Name) && (x.Value == nil || pureExpr(x.Value)) {
+			if v, ok := x.Target.(*Var); ok {
+				if drop(v.Name) && (x.Value == nil || pureExpr(x.Value)) {
+					if live[v.Name] > 0 {
+						catchExprReadCounts(x.Value, out)
+					}
+					continue
+				}
+				catchExprReadCounts(x.Value, out)
 				continue
 			}
-			if _, ok := x.Target.(*Var); !ok {
-				catchExprReadCounts(x.Target, out)
-			}
+			catchExprReadCounts(x.Target, out)
 			catchExprReadCounts(x.Value, out)
 		case *ExprStmt:
 			catchExprReadCounts(x.Value, out)
@@ -854,34 +900,34 @@ func finallyStagingReadCounts(stmts []Stmt, drop func(string) bool, out map[stri
 			catchExprReadCounts(x.Value, out)
 		case *If:
 			catchExprReadCounts(x.Cond, out)
-			finallyStagingReadCounts(x.Then, drop, out)
-			finallyStagingReadCounts(x.Else, drop, out)
+			finallyStagingReadCountsLive(x.Then, drop, live, out)
+			finallyStagingReadCountsLive(x.Else, drop, live, out)
 		case *While:
 			catchExprReadCounts(x.Cond, out)
-			finallyStagingReadCounts(x.Body, drop, out)
+			finallyStagingReadCountsLive(x.Body, drop, live, out)
 		case *DoWhile:
-			finallyStagingReadCounts(x.Body, drop, out)
+			finallyStagingReadCountsLive(x.Body, drop, live, out)
 			catchExprReadCounts(x.Cond, out)
 		case *For:
-			finallyStagingReadCounts(x.Init, drop, out)
+			finallyStagingReadCountsLive(x.Init, drop, live, out)
 			catchExprReadCounts(x.Cond, out)
-			finallyStagingReadCounts(x.Post, drop, out)
-			finallyStagingReadCounts(x.Body, drop, out)
+			finallyStagingReadCountsLive(x.Post, drop, live, out)
+			finallyStagingReadCountsLive(x.Body, drop, live, out)
 		case *ForOf:
 			catchExprReadCounts(x.Iterable, out)
-			finallyStagingReadCounts(x.Body, drop, out)
+			finallyStagingReadCountsLive(x.Body, drop, live, out)
 		case *Switch:
 			catchExprReadCounts(x.Discriminant, out)
 			for _, c := range x.Cases {
 				catchExprReadCounts(c.Value, out)
-				finallyStagingReadCounts(c.Body, drop, out)
+				finallyStagingReadCountsLive(c.Body, drop, live, out)
 			}
 		case *Try:
-			finallyStagingReadCounts(x.Body, drop, out)
+			finallyStagingReadCountsLive(x.Body, drop, live, out)
 			for _, c := range x.Catches {
-				finallyStagingReadCounts(c.Body, drop, out)
+				finallyStagingReadCountsLive(c.Body, drop, live, out)
 			}
-			finallyStagingReadCounts(x.Finally, drop, out)
+			finallyStagingReadCountsLive(x.Finally, drop, live, out)
 		}
 	}
 }
@@ -900,7 +946,122 @@ func stripFinallyList(stmts []Stmt) []Stmt {
 	// guard first: their conditions are the only readers of the accumulator
 	// temporary, so the stores that remain afterwards are dispatcher
 	// bookkeeping.
-	return stripFinallyAssigns(stripFinallyWrappers(stmts, map[string]bool{}))
+	stmts = stripFinallyWrappers(stmts, map[string]bool{})
+	stmts = stripFinallyCompletionCopies(stmts)
+	return stripFinallyAssigns(stmts)
+}
+
+// stripFinallyCompletionCopies removes pure completion-result copies such as
+// "option = $acc6" where $acc6 currently holds the dispatcher's tautological
+// completion check and the target local is never read in the finalizer. A
+// live target keeps its store (and the accumulator stays live) so real values
+// are never dropped.
+func stripFinallyCompletionCopies(stmts []Stmt) []Stmt {
+	reads := map[string]int{}
+	for _, s := range stmts {
+		catchReadCounts(s, reads)
+	}
+	return stripFinallyCompletionCopyList(stmts, map[string]bool{}, reads)
+}
+
+func stripFinallyCompletionCopyList(stmts []Stmt, taut map[string]bool, reads map[string]int) []Stmt {
+	out := make([]Stmt, 0, len(stmts))
+	for _, s := range stmts {
+		switch x := s.(type) {
+		case *Let:
+			if v, ok := finallyCompletionValue(x.Value, taut); ok {
+				if !compilerStagingName(x.Name) && !isAccumulatorName(x.Name) && reads[x.Name] == 0 {
+					delete(taut, x.Name)
+					continue
+				}
+				taut[x.Name] = v
+				out = append(out, x)
+				continue
+			}
+			delete(taut, x.Name)
+			out = append(out, x)
+		case *Assign:
+			if tv, ok := x.Target.(*Var); ok {
+				if v, ok := finallyCompletionValue(x.Value, taut); ok {
+					if !compilerStagingName(tv.Name) && !isAccumulatorName(tv.Name) && reads[tv.Name] == 0 {
+						delete(taut, tv.Name)
+						continue
+					}
+					taut[tv.Name] = v
+					out = append(out, x)
+					continue
+				}
+				delete(taut, tv.Name)
+			}
+			out = append(out, x)
+		case *If:
+			x.Then = stripFinallyCompletionCopyList(x.Then, maps.Clone(taut), reads)
+			x.Else = stripFinallyCompletionCopyList(x.Else, maps.Clone(taut), reads)
+			out = append(out, x)
+		case *While:
+			x.Body = stripFinallyCompletionCopyList(x.Body, maps.Clone(taut), reads)
+			out = append(out, x)
+		case *DoWhile:
+			x.Body = stripFinallyCompletionCopyList(x.Body, maps.Clone(taut), reads)
+			out = append(out, x)
+		case *For:
+			x.Init = stripFinallyCompletionCopyList(x.Init, maps.Clone(taut), reads)
+			x.Post = stripFinallyCompletionCopyList(x.Post, maps.Clone(taut), reads)
+			x.Body = stripFinallyCompletionCopyList(x.Body, maps.Clone(taut), reads)
+			out = append(out, x)
+		case *ForOf:
+			x.Body = stripFinallyCompletionCopyList(x.Body, maps.Clone(taut), reads)
+			out = append(out, x)
+		case *Switch:
+			x.Cases = append([]SwitchCase(nil), x.Cases...)
+			for i := range x.Cases {
+				x.Cases[i].Body = stripFinallyCompletionCopyList(x.Cases[i].Body, maps.Clone(taut), reads)
+			}
+			out = append(out, x)
+		case *Try:
+			x.Body = stripFinallyCompletionCopyList(x.Body, maps.Clone(taut), reads)
+			x.Catches = append([]Catch(nil), x.Catches...)
+			for i := range x.Catches {
+				x.Catches[i].Body = stripFinallyCompletionCopyList(x.Catches[i].Body, maps.Clone(taut), reads)
+			}
+			x.Finally = stripFinallyCompletionCopyList(x.Finally, maps.Clone(taut), reads)
+			out = append(out, x)
+		default:
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// finallyCompletionValue reports whether e is exactly a compiler completion
+// check: an undefined comparison or a variable currently carrying one.
+func finallyCompletionValue(e Expr, taut map[string]bool) (bool, bool) {
+	if e == nil {
+		return false, false
+	}
+	if v, ok := e.(*Var); ok {
+		if val, ok := taut[v.Name]; ok {
+			return val, true
+		}
+		return false, false
+	}
+	if u, ok := e.(*Un); ok && (u.Op == "!" || u.Op == "!!") {
+		if v, ok := finallyCompletionValue(u.X, taut); ok {
+			if u.Op == "!" {
+				return !v, true
+			}
+			return v, true
+		}
+	}
+	if b, ok := e.(*Bin); ok {
+		switch b.Op {
+		case "==", "===", "!=", "!==":
+			if undefinedConst(b.L) && undefinedConst(b.R) {
+				return b.Op == "==" || b.Op == "===", true
+			}
+		}
+	}
+	return false, false
 }
 
 // stripFinallyWrappers unfolds the tautological completion test and drops the
