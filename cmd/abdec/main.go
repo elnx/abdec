@@ -23,13 +23,15 @@ import (
 var version = "dev"
 
 type abcReport struct {
-	Source        string                `json:"source"`
-	Version       string                `json:"version"`
-	Classes       int                   `json:"classes"`
-	Methods       int                   `json:"methods"`
-	Files         int                   `json:"files"`
-	NativeImports []decomp.NativeImport `json:"native_imports,omitempty"`
-	Warnings      []string              `json:"warnings,omitempty"`
+	Source                string                `json:"source"`
+	Version               string                `json:"version"`
+	Classes               int                   `json:"classes"`
+	Methods               int                   `json:"methods"`
+	Files                 int                   `json:"files"`
+	UnsupportedComments   int                   `json:"unsupported_comments"`
+	UnknownOpcodeComments int                   `json:"unknown_opcode_comments"`
+	NativeImports         []decomp.NativeImport `json:"native_imports,omitempty"`
+	Warnings              []string              `json:"warnings,omitempty"`
 }
 
 type report struct {
@@ -123,7 +125,9 @@ func decompileABC(data []byte, name string, w *project.Writer, rep *report, modu
 	}
 	rep.ABC = append(rep.ABC, abcReport{
 		Source: name, Version: f.Header.VersionString(), Classes: stats.Classes,
-		Methods: stats.Methods, Files: stats.Files, NativeImports: stats.NativeImports, Warnings: warnings,
+		Methods: stats.Methods, Files: stats.Files,
+		UnsupportedComments: stats.UnsupportedComments, UnknownOpcodeComments: stats.UnknownOpcodeComments,
+		NativeImports: stats.NativeImports, Warnings: warnings,
 	})
 	fmt.Printf("abdec: decompiled %s (abc %s): %d classes, %d methods\n", name, f.Header.VersionString(), stats.Classes, stats.Methods)
 	return nil

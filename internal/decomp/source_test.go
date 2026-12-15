@@ -100,12 +100,26 @@ func TestBuildProjectFixture(t *testing.T) {
 	if stats.Classes != 1 || stats.Methods != 9 || stats.Files != 1 {
 		t.Fatalf("unexpected stats: %+v", stats)
 	}
+	if stats.UnsupportedComments != 0 || stats.UnknownOpcodeComments != 0 {
+		t.Fatalf("unexpected diagnostics: %+v", stats)
+	}
 	want, err := os.ReadFile("../../testdata/structure_default_api.ets")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(files[0].Content, want) {
 		t.Fatalf("output mismatch:\n--- got ---\n%s\n--- want ---\n%s", files[0].Content, want)
+	}
+}
+
+func TestCountGeneratedDiagnostics(t *testing.T) {
+	text := "  // unsupported callruntime.callinit at 0x1\n" +
+		"    // unknown opcode 0xff\n" +
+		"let s = \"unsupported protocol\";\n" +
+		"this.unsupported = 1;\n"
+	unsupported, unknown := countGeneratedDiagnostics(text)
+	if unsupported != 1 || unknown != 1 {
+		t.Fatalf("counts = %d, %d, want 1, 1", unsupported, unknown)
 	}
 }
 

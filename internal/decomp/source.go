@@ -34,6 +34,11 @@ type BuildStats struct {
 	Methods       int
 	Files         int
 	NativeImports []NativeImport
+	// UnsupportedComments and UnknownOpcodeComments count decompiler
+	// diagnostics in the generated source. They are distinct from ordinary
+	// source strings that happen to contain the word "unsupported".
+	UnsupportedComments   int
+	UnknownOpcodeComments int
 }
 
 type sourceGroup struct {
@@ -105,13 +110,15 @@ func prewarmMethods(f *abc.File, classes []*abc.Class, cache *methodCache, sem c
 }
 
 type groupBuild struct {
-	file     SourceFile
-	classes  int
-	methods  int
-	native   []NativeImport
-	imports  []abc.ModuleImport
-	exports  []abc.ModuleExport
-	warnings []string
+	file                  SourceFile
+	classes               int
+	methods               int
+	native                []NativeImport
+	imports               []abc.ModuleImport
+	exports               []abc.ModuleExport
+	warnings              []string
+	unsupportedComments   int
+	unknownOpcodeComments int
 }
 
 // BuildProject groups records by their SOURCE_FILE tag and renders one ArkTS
@@ -177,6 +184,8 @@ func BuildProjectWithWorkers(f *abc.File, abcName, defaultModule string, workers
 		stats.Classes += r.classes
 		stats.Methods += r.methods
 		stats.Files++
+		stats.UnsupportedComments += r.unsupportedComments
+		stats.UnknownOpcodeComments += r.unknownOpcodeComments
 		stats.NativeImports = appendUniqueImports(stats.NativeImports, r.native)
 		warnings = append(warnings, r.warnings...)
 		out = append(out, r.file)
@@ -285,8 +294,16 @@ func buildGroup(f *abc.File, g *sourceGroup, abcName string, sem chan struct{}, 
 			b.WriteByte('\n')
 		}
 	}
+	st.unsupportedComments, st.unknownOpcodeComments = countGeneratedDiagnostics(body.String())
 	st.file = SourceFile{Path: g.path, Content: []byte(strings.TrimRight(b.String(), "\n") + "\n")}
 	return st
+}
+
+// countGeneratedDiagnostics counts decompiler fallback comments in generated
+// source. Matching the comment prefix avoids classifying ordinary application
+// strings or identifiers that contain the word "unsupported".
+func countGeneratedDiagnostics(text string) (unsupported, unknownOpcode int) {
+	return strings.Count(text, "// unsupported "), strings.Count(text, "// unknown opcode ")
 }
 
 func collectNativeImports(f *abc.File, classes []*abc.Class) []NativeImport {
