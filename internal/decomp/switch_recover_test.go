@@ -141,3 +141,178 @@ func TestRecoverSwitchCommonJoinKeepsAssignmentsAndBreak(t *testing.T) {
 		t.Fatalf("unexpected synthetic switch:\n%s\nwant:\n%s", got, want)
 	}
 }
+
+func syntheticSwitchTestBlock(start, target int, value int64) *block {
+	return &block{start: start, insts: []isa.Inst{
+		{Offset: start, Insn: isa.Table[0x62], Values: []isa.Value{{Kind: isa.Imm, Type: "i32", I: value}}},
+		{Offset: start + 5, Insn: isa.Table[0x27], Values: []isa.Value{{Kind: isa.Reg, Reg: 1}}},
+		{Offset: start + 8, Insn: isa.Table[0x4f], Target: target},
+	}}
+}
+
+func syntheticSwitchJumpBlock(start, target int) *block {
+	return &block{start: start, insts: []isa.Inst{
+		{Offset: start, Insn: isa.Table[0x4d], Target: target},
+	}}
+}
+
+func buildSyntheticSwitchCFG(blocks []*block, succ [][]int) *cfg {
+	c := &cfg{
+		blocks:    blocks,
+		byOffset:  map[int]int{},
+		reachable: make([]bool, len(blocks)),
+		loops:     map[int]*loop{},
+		ipdom:     make([]int, len(blocks)),
+	}
+	for i, b := range blocks {
+		b.index = i
+		b.succ = succ[i]
+		c.byOffset[b.start] = i
+		c.reachable[i] = true
+	}
+	for i := range blocks {
+		for _, s := range blocks[i].succ {
+			blocks[s].pred = append(blocks[s].pred, i)
+		}
+	}
+	return c
+}
+
+func TestRecoverSwitchMultiBlockCaseInLoop(t *testing.T) {
+	// Constructor-shaped switch inside a loop: test chain B1/B2, chain tail B3,
+	// case 1 single block B4, case 2 multi-block B5..B7, default B8. Every
+	// clause jumps back to loop header B0, so cases must emit continue.
+	blocks := []*block{
+		{start: 0, insts: []isa.Inst{{Offset: 0, Insn: isa.Table[0x62], Values: []isa.Value{{Kind: isa.Imm, Type: "i32", I: 0}}}}},
+		syntheticSwitchTestBlock(10, 40, 1),
+		syntheticSwitchTestBlock(20, 50, 2),
+		syntheticSwitchJumpBlock(30, 80),
+		syntheticCaseBlock(40, 0, 1, 2),
+		{start: 50, insts: []isa.Inst{
+			{Offset: 50, Insn: isa.Table[0x62], Values: []isa.Value{{Kind: isa.Imm, Type: "i32", I: 11}}},
+			{Offset: 52, Insn: isa.Table[0x61], Values: []isa.Value{{Kind: isa.Reg, Reg: 2}}},
+		}},
+		{start: 60, insts: []isa.Inst{
+			{Offset: 60, Insn: isa.Table[0x62], Values: []isa.Value{{Kind: isa.Imm, Type: "i32", I: 12}}},
+			{Offset: 62, Insn: isa.Table[0x61], Values: []isa.Value{{Kind: isa.Reg, Reg: 3}}},
+		}},
+		syntheticSwitchJumpBlock(70, 0),
+		syntheticCaseBlock(80, 0, 13, 2),
+	}
+	succ := [][]int{{}, {4, 2}, {5, 3}, {8}, {0}, {6}, {7}, {0}, {0}}
+	c := buildSyntheticSwitchCFG(blocks, succ)
+	d := newTestDctx()
+	d.cfg = c
+	d.env.reg[1] = varExpr("x")
+	lp := &loop{header: 0, end: len(blocks), body: newBitset(len(blocks))}
+	next, ok := d.recoverSwitch(1, len(blocks), lp)
+	if !ok {
+		t.Fatal("expected loop switch to be recovered")
+	}
+	if next != len(blocks) {
+		t.Fatalf("resume = %d, want %d", next, len(blocks))
+	}
+	want := "let v1 = x;\n" +
+		"let v2;\n" +
+		"let v3;\n" +
+		"switch (v1) {\n" +
+		"  case 1:\n" +
+		"    v2 = 1;\n" +
+		"    continue;\n" +
+		"  case 2:\n" +
+		"    v2 = 11;\n" +
+		"    v3 = 12;\n" +
+		"    continue;\n" +
+		"  default:\n" +
+		"    v2 = 13;\n" +
+		"    continue;\n" +
+		"}\n"
+	if got := StmtsToString(d.stmts); got != want {
+		t.Fatalf("unexpected loop switch:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestRecoverSwitchLoopContinueAndBreak(t *testing.T) {
+	// Switch inside a loop where case 1 continues to the loop header and the
+	// other clauses break out of the switch to join B7.
+	blocks := []*block{
+		{start: 0, insts: []isa.Inst{{Offset: 0, Insn: isa.Table[0x62], Values: []isa.Value{{Kind: isa.Imm, Type: "i32", I: 0}}}}},
+		syntheticSwitchTestBlock(10, 40, 1),
+		syntheticSwitchTestBlock(20, 50, 2),
+		syntheticSwitchJumpBlock(30, 60),
+		syntheticCaseBlock(40, 0, 1, 2),
+		syntheticCaseBlock(50, 70, 2, 2),
+		syntheticCaseBlock(60, 70, 3, 2),
+		{start: 70, insts: []isa.Inst{{Offset: 70, Insn: isa.Table[0x64]}}},
+	}
+	succ := [][]int{{}, {4, 2}, {5, 3}, {6}, {0}, {7}, {7}, nil}
+	c := buildSyntheticSwitchCFG(blocks, succ)
+	d := newTestDctx()
+	d.cfg = c
+	d.env.reg[1] = varExpr("x")
+	lp := &loop{header: 0, end: len(blocks), body: newBitset(len(blocks))}
+	next, ok := d.recoverSwitch(1, len(blocks), lp)
+	if !ok {
+		t.Fatal("expected mixed loop switch to be recovered")
+	}
+	if next != 7 {
+		t.Fatalf("resume = %d, want 7", next)
+	}
+	want := "let v1 = x;\n" +
+		"let v2;\n" +
+		"switch (v1) {\n" +
+		"  case 1:\n" +
+		"    v2 = 1;\n" +
+		"    continue;\n" +
+		"  case 2:\n" +
+		"    v2 = 2;\n" +
+		"    break;\n" +
+		"  default:\n" +
+		"    v2 = 3;\n" +
+		"    break;\n" +
+		"}\n"
+	if got := StmtsToString(d.stmts); got != want {
+		t.Fatalf("unexpected mixed loop switch:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestRecoverSwitchInvertedSingleCaseInLoop(t *testing.T) {
+	// Single-case decode loop: the bytecode branches to the skip/default block
+	// on mismatch and falls through into the case body.
+	blocks := []*block{
+		{start: 0, insts: []isa.Inst{{Offset: 0, Insn: isa.Table[0x62], Values: []isa.Value{{Kind: isa.Imm, Type: "i32", I: 0}}}}},
+		{start: 10, insts: []isa.Inst{
+			{Offset: 10, Insn: isa.Table[0x62], Values: []isa.Value{{Kind: isa.Imm, Type: "i32", I: 1}}},
+			{Offset: 15, Insn: isa.Table[0x27], Values: []isa.Value{{Kind: isa.Reg, Reg: 1}}},
+			{Offset: 18, Insn: isa.Table[0x51], Target: 30},
+		}},
+		syntheticCaseBlock(20, 0, 1, 2),
+		syntheticCaseBlock(30, 0, 2, 2),
+	}
+	succ := [][]int{{}, {3, 2}, {0}, {0}}
+	c := buildSyntheticSwitchCFG(blocks, succ)
+	d := newTestDctx()
+	d.cfg = c
+	d.env.reg[1] = varExpr("x")
+	lp := &loop{header: 0, end: len(blocks), body: newBitset(len(blocks))}
+	next, ok := d.recoverSwitch(1, len(blocks), lp)
+	if !ok {
+		t.Fatal("expected inverted single-case loop switch to be recovered")
+	}
+	if next != len(blocks) {
+		t.Fatalf("resume = %d, want %d", next, len(blocks))
+	}
+	want := "let v1 = x;\n" +
+		"let v2;\n" +
+		"switch (v1) {\n" +
+		"  case 1:\n" +
+		"    v2 = 1;\n" +
+		"    continue;\n" +
+		"  default:\n" +
+		"    v2 = 2;\n" +
+		"    continue;\n" +
+		"}\n"
+	if got := StmtsToString(d.stmts); got != want {
+		t.Fatalf("unexpected inverted loop switch:\n%s\nwant:\n%s", got, want)
+	}
+}

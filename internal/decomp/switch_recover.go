@@ -11,15 +11,18 @@ import (
 // switchTest is one equality test in a switch comparison chain: the
 // conditional block, its constant case value, and the case body entry block.
 type switchTest struct {
-	block  int
-	target int
-	value  Expr
-	key    string
+	block    int
+	target   int
+	value    Expr
+	key      string
+	inverted bool // taken branch is the no-match path; fallthrough is the case body
 }
 
 type switchClause struct {
-	entry int
-	value Expr // nil means default
+	entry        int
+	end          int  // exclusive end of the case body blocks
+	value        Expr // nil means default
+	continueLoop bool // exits go back to the enclosing loop header
 }
 
 type switchPlan struct {
@@ -27,6 +30,7 @@ type switchPlan struct {
 	discrText string
 	chainTail int // jump-to-default block consumed after the chain, or -1
 	join      int // first block after the whole switch
+	resume    int // block to continue emission from (join, or loop region end)
 	clauses   []switchClause
 }
 
@@ -35,8 +39,7 @@ type switchPlan struct {
 // switch and returns the first block after it; when the shape is not a switch
 // it declines and lets the normal emitter handle the blocks.
 func (d *dctx) recoverSwitch(i, hi int, lp *loop) (int, bool) {
-	_ = lp // switches are recovered inside loops exactly like outside them
-	plan, ok := d.planSwitch(i, hi)
+	plan, ok := d.planSwitch(i, hi, lp)
 	if !ok {
 		return 0, false
 	}
@@ -54,12 +57,13 @@ func (d *dctx) recoverSwitch(i, hi int, lp *loop) (int, bool) {
 	for _, t := range plan.tests {
 		d.emitted[t.block] = true
 	}
+	loopJoin := lp != nil && plan.join == lp.header && plan.join <= i
 	// Registers written inside case bodies must be materialized before the
 	// switch and written back at the end of every non-terminal clause, exactly
 	// like a conditional branch.
 	syncRegs := map[uint32]bool{}
 	for _, c := range plan.clauses {
-		for r := range d.cfg.writtenRegs(c.entry, c.entry+1) {
+		for r := range d.cfg.writtenRegs(c.entry, c.end) {
 			syncRegs[r] = true
 		}
 	}
@@ -71,25 +75,50 @@ func (d *dctx) recoverSwitch(i, hi int, lp *loop) (int, bool) {
 	cases := make([]SwitchCase, 0, len(plan.clauses))
 	for _, c := range plan.clauses {
 		d.env = base.clone()
-		entry := d.cfg.blocks[c.entry]
-		skipLast := switchBlockJumpsTo(entry)
-		body := d.capture(func() { d.emitBlock(entry, skipLast) })
-		if !endsTerminal(body) {
-			for _, r := range scope(syncRegs) {
-				name := d.regName(r)
-				cur, ok := d.env.reg[r]
-				if ok && !isVar(cur, name) {
-					body = append(body, &Assign{Target: varExpr(name), Value: cur})
-					d.env.reg[r] = varExpr(name)
-				}
+		var body []Stmt
+		continues := loopJoin || c.continueLoop
+		if continues {
+			// Emitting the whole case range with the enclosing loop turns the
+			// trailing back-edge to the loop header into a continue.
+			body = d.capture(func() { d.emitRange(c.entry, c.end, lp) })
+		} else {
+			entry := d.cfg.blocks[c.entry]
+			skipLast := switchBlockJumpsTo(entry)
+			body = d.capture(func() { d.emitBlock(entry, skipLast) })
+		}
+		var writes []Stmt
+		for _, r := range scope(syncRegs) {
+			name := d.regName(r)
+			cur, ok := d.env.reg[r]
+			if ok && !isVar(cur, name) {
+				writes = append(writes, &Assign{Target: varExpr(name), Value: cur})
+				d.env.reg[r] = varExpr(name)
 			}
+		}
+		if continues {
+			if endsTerminal(body) {
+				// A trailing continue still needs the register writeback before
+				// it; return/throw paths have no following code.
+				if n := len(body); n > 0 && len(writes) > 0 {
+					if _, ok := body[n-1].(*Continue); ok {
+						body = append(body[:n-1], append(writes, body[n-1])...)
+					}
+				}
+			} else {
+				body = append(body, writes...)
+				body = append(body, &Continue{})
+			}
+		} else if !endsTerminal(body) {
+			body = append(body, writes...)
 			// A case that jumps/falls to the join breaks out of the switch. The
 			// jump itself is not a statement, so make the break explicit;
 			// without it the emitted case would fall through into the next
 			// clause.
 			body = append(body, &Break{})
 		}
-		d.emitted[c.entry] = true
+		for k := c.entry; k < c.end; k++ {
+			d.emitted[k] = true
+		}
 		cases = append(cases, SwitchCase{Value: c.value, Body: body})
 	}
 	d.env = base
@@ -100,13 +129,25 @@ func (d *dctx) recoverSwitch(i, hi int, lp *loop) (int, bool) {
 	}
 	d.setAcc(undefinedExpr())
 	d.emit(&Switch{Discriminant: discr, Cases: cases})
-	return plan.join, true
+	hasDefault := false
+	for _, c := range plan.clauses {
+		if c.value == nil {
+			hasDefault = true
+			break
+		}
+	}
+	if loopJoin && !hasDefault {
+		// No clause matched and the chain fell through to the loop header;
+		// make the header jump explicit so trailing code cannot be entered.
+		d.emit(&Continue{})
+	}
+	return plan.resume, true
 }
 
 // planSwitch validates the comparison chain and case bodies without mutating
 // the real emission state. A cloned context runs the test blocks symbolically so
 // branch conditions can be evaluated exactly like the emitter does.
-func (d *dctx) planSwitch(i, hi int) (plan *switchPlan, ok bool) {
+func (d *dctx) planSwitch(i, hi int, lp *loop) (plan *switchPlan, ok bool) {
 	// The probe executes speculative code; a malformed block must decline the
 	// switch, not abort the whole method.
 	defer func() {
@@ -134,6 +175,8 @@ func (d *dctx) planSwitch(i, hi int) (plan *switchPlan, ok bool) {
 	keys := map[string]bool{}
 	cursor := i
 	discrText := ""
+	inverted := false
+	invertedTail := -1
 	for {
 		if cursor < i || cursor >= hi {
 			return nil, false
@@ -156,9 +199,33 @@ func (d *dctx) planSwitch(i, hi int) (plan *switchPlan, ok bool) {
 		}
 		value, discr, ok := switchCaseCond(cond)
 		if !ok {
-			if len(tests) == 0 {
+			if len(tests) != 0 || lp == nil {
+				break
+			}
+			// A single-case loop may test the inverse: the taken branch
+			// skips the case and the fallthrough enters it.
+			altValue, altDiscr, altOK := switchCaseCond(negate(cond))
+			if !altOK {
 				return nil, false
 			}
+			f := cursor + 1
+			t := d.cfg.blockAtOffset(cl.Target)
+			if f >= hi || f >= len(d.cfg.blocks) || !d.cfg.reachable[f] || d.emitted[f] {
+				return nil, false
+			}
+			if t < 0 || t <= cursor || t >= hi || !d.cfg.reachable[t] || d.emitted[t] || t == f {
+				return nil, false
+			}
+			key := switchConstKey(altValue)
+			if key == "" {
+				return nil, false
+			}
+			discrText = exprString(altDiscr)
+			targets[f] = true
+			keys[key] = true
+			tests = append(tests, switchTest{block: cursor, target: f, value: altValue, key: key, inverted: true})
+			inverted = true
+			invertedTail = t
 			break
 		}
 		// Only the first test block may produce setup statements. Later test
@@ -189,25 +256,36 @@ func (d *dctx) planSwitch(i, hi int) (plan *switchPlan, ok bool) {
 		tests = append(tests, switchTest{block: cursor, target: t, value: value, key: key})
 		cursor++
 	}
-	if len(tests) < 2 {
-		return nil, false
-	}
-	if cursor >= hi {
-		return nil, false
-	}
-	for _, t := range tests {
-		if t.target == cursor {
+	if inverted {
+		if len(tests) != 1 {
 			return nil, false
+		}
+	} else {
+		if len(tests) == 0 || (len(tests) < 2 && lp == nil) {
+			return nil, false
+		}
+		if cursor >= hi {
+			return nil, false
+		}
+		for _, t := range tests {
+			if t.target == cursor {
+				return nil, false
+			}
 		}
 	}
 
-	cursorBlock := d.cfg.blocks[cursor]
-	clast := cursorBlock.insts[len(cursorBlock.insts)-1]
 	cursorJump := -1
-	if clast.Insn != nil && clast.Insn.Jump && !clast.Insn.Cond {
-		cursorJump = d.cfg.blockAtOffset(clast.Target)
-		if cursorJump < 0 {
+	if !inverted {
+		cursorBlock := d.cfg.blocks[cursor]
+		if len(cursorBlock.insts) == 0 {
 			return nil, false
+		}
+		clast := cursorBlock.insts[len(cursorBlock.insts)-1]
+		if clast.Insn != nil && clast.Insn.Jump && !clast.Insn.Cond {
+			cursorJump = d.cfg.blockAtOffset(clast.Target)
+			if cursorJump < 0 {
+				return nil, false
+			}
 		}
 	}
 
@@ -216,33 +294,52 @@ func (d *dctx) planSwitch(i, hi int) (plan *switchPlan, ok bool) {
 		reserved[t.block] = true
 	}
 
+	joinHint := -1
+	if ip := d.cfg.ipdom[i]; ip > i && ip <= hi {
+		joinHint = ip
+	}
 	join := -1
 	chainTail := -1
 	defaultEntry := -1
-	// A common join is the immediate postdominator of the first test. The
-	// original emitter exposes it, so reuse that computation instead of
-	// guessing a layout.
-	if ip := d.cfg.ipdom[i]; ip > i && ip <= hi {
-		join = ip
-		switch {
-		case cursorJump >= 0:
-			chainTail = cursor
-			if cursorJump != join {
-				defaultEntry = cursorJump
+	if !inverted {
+		// A common join is the immediate postdominator of the first test. The
+		// original emitter exposes it, so reuse that computation instead of
+		// guessing a layout.
+		if joinHint >= 0 {
+			join = joinHint
+			switch {
+			case cursorJump >= 0:
+				chainTail = cursor
+				if cursorJump != join {
+					defaultEntry = cursorJump
+				}
+			case cursor == join:
+				// No default clause: the false path falls straight to the join.
+			default:
+				return nil, false
 			}
-		case cursor == join:
-			// No default clause: the false path falls straight to the join.
-		default:
-			return nil, false
+		} else if lp != nil && cursorJump == lp.header {
+			// The mismatch path jumps back to the enclosing loop header.
+			chainTail = cursor
+			join = lp.header
+		} else {
+			// No common postdominator: every case must terminate, or all
+			// non-terminal exits must agree on one join after the case bodies.
+			if cursorJump < 0 {
+				return nil, false
+			}
+			chainTail = cursor
+			defaultEntry = cursorJump
 		}
+	} else if joinHint >= 0 {
+		join = joinHint
+		if invertedTail != join {
+			defaultEntry = invertedTail
+		}
+	} else if lp != nil && invertedTail == lp.header {
+		join = lp.header
 	} else {
-		// No common postdominator: every case must terminate, or all
-		// non-terminal exits must agree on one join after the case bodies.
-		if cursorJump < 0 {
-			return nil, false
-		}
-		chainTail = cursor
-		defaultEntry = cursorJump
+		defaultEntry = invertedTail
 	}
 
 	if chainTail >= 0 {
@@ -272,68 +369,152 @@ func (d *dctx) planSwitch(i, hi int) (plan *switchPlan, ok bool) {
 		seenEntry[e] = true
 	}
 
-	consumed := map[int]bool{}
+	baseConsumed := map[int]bool{}
 	for _, t := range tests {
-		consumed[t.block] = true
+		baseConsumed[t.block] = true
 	}
 	if chainTail >= 0 {
-		consumed[chainTail] = true
+		baseConsumed[chainTail] = true
 	}
 	for _, e := range entries {
-		consumed[e] = true
+		baseConsumed[e] = true
+	}
+
+	ranges := map[int]*switchRange{}
+	owned := map[int]int{}
+	for _, e := range entries {
+		limit := hi
+		for k := range baseConsumed {
+			if k > e && k < limit {
+				limit = k
+			}
+		}
+		if joinHint > e && joinHint < limit {
+			limit = joinHint
+		}
+		if join > i && join > e && join < limit {
+			limit = join
+		}
+		r, ok := d.switchCaseRange(e, limit, baseConsumed, i, hi)
+		if !ok {
+			return nil, false
+		}
+		for k := range r.blocks {
+			if prev, ok := owned[k]; ok && prev != e {
+				return nil, false
+			}
+			owned[k] = e
+		}
+		ranges[e] = r
 	}
 
 	if join < 0 {
-		var exits []int
+		found := -1
+		hasHeader := false
 		for _, e := range entries {
-			ex, ok := d.switchBlockExit(d.cfg.blocks[e])
-			if !ok {
-				return nil, false
-			}
-			if ex >= 0 {
-				exits = append(exits, ex)
+			for _, ex := range ranges[e].exits {
+				if lp != nil && ex == lp.header {
+					if lp.header > i {
+						return nil, false
+					}
+					hasHeader = true
+					continue
+				}
+				if found < 0 {
+					found = ex
+				} else if found != ex {
+					return nil, false
+				}
 			}
 		}
-		if len(exits) == 0 {
-			join = 0
-			for k := range consumed {
+		switch {
+		case found >= 0:
+			join = found
+		case hasHeader && lp != nil:
+			join = lp.header
+		default:
+			join = i
+			for k := range baseConsumed {
 				if k+1 > join {
 					join = k + 1
 				}
 			}
-		} else {
-			join = exits[0]
-			for _, ex := range exits[1:] {
-				if ex != join {
-					return nil, false
+			for _, e := range entries {
+				if ranges[e].end > join {
+					join = ranges[e].end
 				}
 			}
-			if join <= i || join > hi || consumed[join] {
-				return nil, false
-			}
-		}
-	} else {
-		for _, e := range entries {
-			ex, ok := d.switchBlockExit(d.cfg.blocks[e])
-			if !ok {
-				return nil, false
-			}
-			if ex >= 0 && ex != join {
-				return nil, false
-			}
 		}
 	}
-	if join <= i || join > hi || consumed[join] {
+	clauseContinue := map[int]bool{}
+	for _, e := range entries {
+		hasJoin := false
+		hasHeader := false
+		for _, ex := range ranges[e].exits {
+			switch {
+			case ex == join:
+				hasJoin = true
+			case lp != nil && ex == lp.header:
+				if lp.header > i {
+					return nil, false
+				}
+				hasHeader = true
+			default:
+				return nil, false
+			}
+		}
+		if hasJoin && hasHeader && join != lp.header {
+			return nil, false
+		}
+		clauseContinue[e] = hasHeader || (hasJoin && lp != nil && join == lp.header)
+	}
+
+	loopJoin := lp != nil && join == lp.header && join <= i
+	if loopJoin {
+		if i >= hi || lp.end <= i {
+			return nil, false
+		}
+	} else if join <= i || join > hi || baseConsumed[join] || owned[join] > 0 {
 		return nil, false
 	}
+	// Multi-block case ranges are emitted with the enclosing loop so loop
+	// back-edges become continues. Outside that shape keep the conservative
+	// single-block contract.
+	if !loopJoin {
+		for _, e := range entries {
+			if ranges[e].end > e+1 && !clauseContinue[e] {
+				return nil, false
+			}
+		}
+	}
+
+	consumed := maps.Clone(baseConsumed)
+	for k := range owned {
+		consumed[k] = true
+	}
+	resume := join
+	if loopJoin {
+		resume = i
+		for k := range consumed {
+			if k+1 > resume {
+				resume = k + 1
+			}
+		}
+		if resume <= i || resume > hi {
+			return nil, false
+		}
+	}
 	for k := range consumed {
-		if k < i || k >= join {
+		if k < i || k >= hi {
+			return nil, false
+		}
+		if !loopJoin && k >= resume {
 			return nil, false
 		}
 	}
 	// Never skip a reachable block. Every reachable block between the switch
-	// start and the join must be owned by a test, case, or default block.
-	for k := i; k < join; k++ {
+	// start and the resume point must be owned by a test, case, or default.
+	for k := i; k < resume; k++ {
 		if d.emitted[k] {
 			return nil, false
 		}
@@ -344,10 +525,19 @@ func (d *dctx) planSwitch(i, hi int) (plan *switchPlan, ok bool) {
 
 	clauses := make([]switchClause, 0, len(entries))
 	for _, t := range tests {
-		clauses = append(clauses, switchClause{entry: t.target, value: t.value})
+		clauses = append(clauses, switchClause{
+			entry:        t.target,
+			end:          ranges[t.target].end,
+			value:        t.value,
+			continueLoop: clauseContinue[t.target],
+		})
 	}
 	if defaultEntry >= 0 {
-		clauses = append(clauses, switchClause{entry: defaultEntry})
+		clauses = append(clauses, switchClause{
+			entry:        defaultEntry,
+			end:          ranges[defaultEntry].end,
+			continueLoop: clauseContinue[defaultEntry],
+		})
 	}
 	sort.SliceStable(clauses, func(a, b int) bool { return clauses[a].entry < clauses[b].entry })
 
@@ -356,6 +546,7 @@ func (d *dctx) planSwitch(i, hi int) (plan *switchPlan, ok bool) {
 		discrText: discrText,
 		chainTail: chainTail,
 		join:      join,
+		resume:    resume,
 		clauses:   clauses,
 	}, true
 }
@@ -381,6 +572,9 @@ func (d *dctx) replaySwitchTests(plan *switchPlan) (Expr, bool) {
 			d.exec(&b.insts[j])
 		}
 		cond := d.branchCond(&b.insts[len(b.insts)-1])
+		if t.inverted {
+			cond = negate(cond)
+		}
 		value, discr, ok := switchCaseCond(cond)
 		if !ok || switchConstKey(value) != t.key {
 			return nil, false
@@ -462,9 +656,27 @@ func switchCaseCond(cond Expr) (Expr, Expr, bool) {
 }
 
 func switchSimpleDiscriminant(e Expr) bool {
-	switch e.(type) {
+	switch x := e.(type) {
 	case *Var, *Raw:
 		return true
+	case *Un:
+		return switchSimpleOperand(x.X)
+	case *Bin:
+		return switchSimpleOperand(x.L) && switchSimpleOperand(x.R)
+	}
+	return false
+}
+
+// switchSimpleOperand accepts the operands of a pure discriminant expression,
+// such as the shift operand in "tag >> 3".
+func switchSimpleOperand(e Expr) bool {
+	switch x := e.(type) {
+	case *Var, *Raw, *Const:
+		return true
+	case *Un:
+		return switchSimpleOperand(x.X)
+	case *Bin:
+		return switchSimpleOperand(x.L) && switchSimpleOperand(x.R)
 	}
 	return false
 }
@@ -498,30 +710,95 @@ func switchConstKey(e Expr) string {
 	return c.Text
 }
 
-// switchBlockExit classifies a case body entry. It reports the block control
-// reaches after the body and whether the body terminates inside the block.
-func (d *dctx) switchBlockExit(b *block) (int, bool) {
-	if len(b.insts) == 0 {
-		return -1, false
+type switchRange struct {
+	blocks map[int]bool
+	end    int   // first block after the case body range
+	exits  []int // block targets reachable from the case body
+}
+
+// switchCaseRange collects the blocks owned by one case body. Traversal stops
+// at other switch blocks (tests, chain tail, clause entries), at the enclosing
+// case limit, and at backward targets; every such edge is an exit that the
+// caller must reconcile with the switch join.
+func (d *dctx) switchCaseRange(entry, limit int, stops map[int]bool, i, hi int) (r *switchRange, ok bool) {
+	if entry < i || entry >= hi || entry >= limit {
+		return nil, false
 	}
-	last := b.insts[len(b.insts)-1]
-	if isTerminator(last) {
-		return -1, true
+	if !d.cfg.reachable[entry] || d.emitted[entry] {
+		return nil, false
 	}
-	if last.Insn != nil && last.Insn.Jump {
-		if last.Insn.Cond {
-			return -1, false
+	blocks := map[int]bool{entry: true}
+	stack := []int{entry}
+	maxBlock := entry
+	var exits []int
+	for len(stack) > 0 {
+		x := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		b := d.cfg.blocks[x]
+		if len(b.insts) == 0 {
+			return nil, false
 		}
-		t := d.cfg.blockAtOffset(last.Target)
-		if t < 0 {
-			return -1, false
+		last := b.insts[len(b.insts)-1]
+		if last.Insn == nil {
+			return nil, false
 		}
-		return t, true
+		if isTerminator(last) {
+			continue
+		}
+		if len(b.succ) == 0 {
+			return nil, false
+		}
+		for _, s := range b.succ {
+			if s < entry || s >= limit || stops[s] {
+				exits = append(exits, s)
+				continue
+			}
+			if blocks[s] {
+				continue
+			}
+			shared := false
+			for _, p := range d.cfg.blocks[s].pred {
+				if p != entry && stops[p] && !blocks[p] {
+					shared = true
+					break
+				}
+			}
+			if shared {
+				exits = append(exits, s)
+				continue
+			}
+			if !d.cfg.reachable[s] {
+				return nil, false
+			}
+			blocks[s] = true
+			if s > maxBlock {
+				maxBlock = s
+			}
+			stack = append(stack, s)
+		}
 	}
-	if len(b.succ) == 1 {
-		return b.succ[0], true
+	end := maxBlock + 1
+	for k := entry; k < end; k++ {
+		if k != entry && stops[k] {
+			return nil, false
+		}
+		if !blocks[k] && d.cfg.reachable[k] {
+			return nil, false
+		}
+		if d.emitted[k] && (blocks[k] || d.cfg.reachable[k]) {
+			return nil, false
+		}
 	}
-	return -1, false
+	// A lone conditional block has two live exits and no body range the
+	// emitter can own; keep rejecting it like the old single-block path.
+	if len(blocks) == 1 {
+		b := d.cfg.blocks[entry]
+		last := b.insts[len(b.insts)-1]
+		if last.Insn.Jump && last.Insn.Cond {
+			return nil, false
+		}
+	}
+	return &switchRange{blocks: blocks, end: end, exits: exits}, true
 }
 
 // switchBlockJumpsTo reports whether a case body block ends with an

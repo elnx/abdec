@@ -464,16 +464,27 @@ func (c *cfg) computeLoops() {
 					stack = append(stack, p)
 				}
 			}
-			end := 0
+			// A natural loop is keyed by its header. Multiple backedges to
+			// the same header (for example a switch inside a loop where every
+			// case jumps back) all belong to the same loop, so merge their
+			// bodies instead of keeping only the smallest one.
+			l := c.loops[s]
+			if l == nil {
+				l = &loop{header: s, latch: i, body: body}
+				c.loops[s] = l
+			} else {
+				l.body.or(body)
+				if i > l.latch {
+					l.latch = i
+				}
+			}
+			end := l.end
 			for j := range n {
-				if body.has(j) && j+1 > end {
+				if l.body.has(j) && j+1 > end {
 					end = j + 1
 				}
 			}
-			l := &loop{header: s, latch: i, end: end, body: body}
-			if old, ok := c.loops[s]; !ok || l.end < old.end {
-				c.loops[s] = l
-			}
+			l.end = end
 		}
 	}
 }
