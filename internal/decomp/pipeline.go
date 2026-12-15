@@ -1,0 +1,35 @@
+package decomp
+
+// methodPass is one statement-level rewrite applied to a method after the
+// emitter has produced its statement list. A pass receives the whole context,
+// so it can consult method-level analysis, and returns the list that the next
+// pass receives.
+type methodPass struct {
+	name string
+	run  func(*dctx) []Stmt
+}
+
+// methodPostPasses is the ordered post-emission pipeline. The order is
+// semantically significant: for-of recovery must see the raw iterator
+// protocol text, before cleanup and temp reduction rewrite its operands.
+var methodPostPasses = []methodPass{
+	{name: "finishGenerator", run: func(d *dctx) []Stmt { return d.finishGenerator(d.stmts) }},
+	{name: "recoverForOfStmts", run: func(d *dctx) []Stmt { return d.recoverForOfStmts(d.stmts) }},
+	{name: "cleanup", run: func(d *dctx) []Stmt { return cleanup(d.stmts) }},
+	{name: "recoverShortCircuit", run: func(d *dctx) []Stmt { return d.recoverShortCircuit(d.stmts) }},
+	{name: "reduceTemps", run: func(d *dctx) []Stmt { return d.reduceTemps(d.stmts) }},
+}
+
+// postPasses returns the ordered pipeline. It is the single source of truth
+// for pass names and order, which tests and diagnostics may inspect.
+func postPasses() []methodPass {
+	return methodPostPasses
+}
+
+// runPostPasses applies every pass in order, threading the statement list
+// through the context.
+func runPostPasses(d *dctx) {
+	for _, p := range postPasses() {
+		d.stmts = p.run(d)
+	}
+}

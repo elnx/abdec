@@ -117,11 +117,7 @@ func Method(f *abc.File, m *abc.Method) (res *Result, err error) {
 		return &Result{}, nil
 	}
 	d := decompileMethod(f, m)
-	d.stmts = d.finishGenerator(d.stmts)
-	d.stmts = d.recoverForOfStmts(d.stmts)
-	d.stmts = cleanup(d.stmts)
-	d.stmts = d.recoverShortCircuit(d.stmts)
-	d.stmts = d.reduceTemps(d.stmts)
+	runPostPasses(d)
 	res = &Result{Stmts: d.stmts, Notes: d.notes}
 	var decls []string
 	// Argument registers (r >= NumVRegs) are bound by the renderer from the
