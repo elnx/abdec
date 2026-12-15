@@ -289,10 +289,33 @@ func inferReceiver(m *abc.Method, stmts []Stmt, n int, raw map[string]bool) (int
 			}
 		}
 	}
+	if best < 0 {
+		// A hidden receiver argument can be used only to seed a lexical capture
+		// cell for a nested closure (for example `$lex0_0 = a2` in an
+		// onWindowStageCreate callback). In a non-lambda class method the
+		// three leading arguments are fixed by the compiler ABI, so a cell
+		// initialized from a2 proves the receiver even when the method never
+		// property-accesses it directly. Top-level module functions and lambdas
+		// were rejected above.
+		if hidden == 3 && 2 < n && !called[2] && receiverAliasFrom(stmts, n, 2) {
+			best = 2
+		}
+	}
 	if best < 0 || raw[argVarName(best)] {
 		return 0, false
 	}
 	return best, true
+}
+
+// receiverAliasFrom reports whether a top-level capture/lex cell is
+// initialized once from the argument at index idx.
+func receiverAliasFrom(stmts []Stmt, n, idx int) bool {
+	for _, got := range receiverAliases(stmts, n) {
+		if got == idx {
+			return true
+		}
+	}
+	return false
 }
 
 // receiverAliases finds top-level capture/lex cells initialized from an

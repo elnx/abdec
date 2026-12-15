@@ -7,6 +7,7 @@ import "github.com/elnx/abdec/internal/abc"
 // cross-method expression recovery such as lambda inlining.
 func prepareGroupRendering(f *abc.File, classes []*abc.Class, cache *methodCache) {
 	inlineLambdasInGroup(f, classes, cache)
+	resolveGroupCaptures(f, classes, cache)
 }
 
 // skipInlinedMethod reports whether m was consumed by an inlining pass and

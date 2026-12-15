@@ -293,3 +293,265 @@ func TestArrowWalkersTraverseBody(t *testing.T) {
 		t.Fatalf("substExpr did not rewrite arrow body: %s", exprString(got))
 	}
 }
+
+func TestStandaloneClassReceiverCaptureMapsToThis(t *testing.T) {
+	// The lambda is referenced twice, so inlining must fail closed; the
+	// standalone method still renders its captured receiver as this.
+	fx := newLambdaFixture(t, "#~@0>#aboutToAppear", "#~@0>@1*#", 3, 3,
+		[]Stmt{
+			methodCallStmt("this", "register", varExpr("$lambda")),
+			methodCallStmt("this", "register", varExpr("$lambda")),
+			&Return{},
+		},
+		[]Stmt{
+			&Let{Name: "$capture_a2", Decl: true},
+			&Assign{Target: &Prop{Obj: varExpr("$capture_a2"), Name: "ready"}, Value: boolExpr(true)},
+			&Return{},
+		},
+		argDebug("unused"),
+	)
+	fx.cache.m[fx.c.Methods[1]].res.Decls = []string{"$capture_a2"}
+	prepareGroupRendering(fx.f, []*abc.Class{fx.c}, fx.cache)
+	out := renderLambdaFixture(fx)
+	if len(fx.cache.inlined) != 0 {
+		t.Fatalf("multi-use lambda was inlined: %v", fx.cache.inlined)
+	}
+	if !strings.Contains(out, "this.ready = true;") {
+		t.Fatalf("standalone receiver capture was not mapped to this:\n%s", out)
+	}
+	if strings.Contains(out, "$capture_a2") || strings.Contains(out, "let $capture_a2") {
+		t.Fatalf("receiver capture or declaration leaked:\n%s", out)
+	}
+	if strings.Count(out, "this.register($lambda)") != 2 || !strings.Contains(out, "$lambda(") {
+		t.Fatalf("fail-closed lambda definition/calls changed:\n%s", out)
+	}
+}
+
+func TestHiddenReceiverLexCaptureMapsToThis(t *testing.T) {
+	fx := newLambdaFixture(t, "#~@0>#onWindowStageCreate", "#~@0>#handle", 4, 3,
+		[]Stmt{
+			&Let{Name: "$lex0_0", Decl: true},
+			&Assign{Target: varExpr("$lex0_0"), Value: varExpr("a2")},
+			&ExprStmt{Value: &Call{
+				Callee: &Prop{Obj: varExpr("$lex0_0"), Name: "loadContent"},
+				Args:   []Expr{stringExpr("pages/Index"), varExpr("handle")},
+			}},
+			&Return{},
+		},
+		[]Stmt{&Return{}},
+		nil,
+	)
+	prepareGroupRendering(fx.f, []*abc.Class{fx.c}, fx.cache)
+	out := renderLambdaFixture(fx)
+	if !strings.Contains(out, `this.loadContent("pages/Index", handle);`) {
+		t.Fatalf("hidden receiver lex cell was not rendered as this:\n%s", out)
+	}
+	if strings.Contains(out, "$lex0_0") || strings.Contains(out, "let a2 = args[2]") || strings.Contains(out, "= a2;") {
+		t.Fatalf("receiver lex cell or a2 binding leaked:\n%s", out)
+	}
+}
+
+func TestTopLevelFunctionCaptureFailsClosed(t *testing.T) {
+	fx := newLambdaFixture(t, "#*#run", "#*@0>@1*#", 4, 3,
+		[]Stmt{
+			&ExprStmt{Value: &Call{Callee: varExpr("$lambda")}},
+			&ExprStmt{Value: &Call{Callee: varExpr("$lambda")}},
+			&Let{Name: "$lex0_0", Decl: true},
+			&Assign{Target: varExpr("$lex0_0"), Value: varExpr("a2")},
+			&ExprStmt{Value: &Call{Callee: &Prop{Obj: varExpr("$lex0_0"), Name: "log"}, Args: []Expr{stringExpr("x")}}},
+			&Return{},
+		},
+		[]Stmt{
+			&Let{Name: "$capture_a2", Decl: true},
+			&Assign{Target: &Prop{Obj: varExpr("$capture_a2"), Name: "ready"}, Value: boolExpr(true)},
+			&Return{},
+		},
+		nil,
+	)
+	fx.cache.m[fx.c.Methods[1]].res.Decls = []string{"$capture_a2"}
+	prepareGroupRendering(fx.f, []*abc.Class{fx.c}, fx.cache)
+	out := renderLambdaFixture(fx)
+	if strings.Contains(out, "this.ready") || strings.Contains(out, "this.log") {
+		t.Fatalf("top-level function capture was mapped to this:\n%s", out)
+	}
+	if !strings.Contains(out, "$capture_a2.ready = true;") {
+		t.Fatalf("top-level capture did not fail closed:\n%s", out)
+	}
+	if !strings.Contains(out, "$lex0_0") {
+		t.Fatalf("top-level receiver lex cell was rewritten:\n%s", out)
+	}
+}
+
+func TestLambdaInlineOuterArgCapture(t *testing.T) {
+	fx := newLambdaFixture(t, "#~@0>#run", "#~@0>@1*#", 4, 3,
+		[]Stmt{
+			&Return{Value: &Call{Callee: varExpr("register"), Args: []Expr{varExpr("$lambda")}}},
+		},
+		[]Stmt{
+			&Return{Value: &Bin{Op: "+", L: varExpr("$capture_a3"), R: intExpr(1)}},
+		},
+		nil,
+	)
+	prepareGroupRendering(fx.f, []*abc.Class{fx.c}, fx.cache)
+	if !fx.cache.inlined[fx.c.Methods[1]] {
+		t.Fatal("outer argument capture callback was not inlined")
+	}
+	out := renderLambdaFixture(fx)
+	if !strings.Contains(out, "register(") || !strings.Contains(out, "a3 + 1") {
+		t.Fatalf("outer argument capture was not mapped:\n%s", out)
+	}
+	if strings.Contains(out, "$capture_a3") || strings.Contains(out, "$lambda(") {
+		t.Fatalf("capture alias or lambda definition leaked:\n%s", out)
+	}
+}
+
+func TestStandaloneCaptureValueCellUsesGraphBinding(t *testing.T) {
+	fx := newLambdaFixture(t, "#~@0>#aboutToAppear", "#~@0>@1*#", 3, 3,
+		[]Stmt{
+			&ExprStmt{Value: &Call{Callee: varExpr("$lambda")}},
+			&Return{},
+		},
+		[]Stmt{
+			&Let{Name: "$capture_value_l0s0", Decl: true},
+			&Assign{Target: &Prop{Obj: varExpr("$capture_value_l0s0"), Name: "ready"}, Value: boolExpr(true)},
+			&Return{},
+		},
+		nil,
+	)
+	graph := &closureGraph{captures: map[uint32]*lexCaptureChain{
+		fx.c.Methods[1].ID: {
+			levels: []map[int]string{{0: "capturedLocal"}},
+			flags:  []map[int]lexNameFlag{nil},
+			seen:   []map[int]bool{{0: true}},
+		},
+	}}
+	entry := &classGraphEntry{}
+	entry.once.Do(func() { entry.graph = graph })
+	classGraphCache.Store(fx.c, entry)
+	defer classGraphCache.Delete(fx.c)
+
+	prepareGroupRendering(fx.f, []*abc.Class{fx.c}, fx.cache)
+	out := renderLambdaFixture(fx)
+	if !strings.Contains(out, "capturedLocal.ready = true;") {
+		t.Fatalf("capture_value cell did not use the proven graph binding:\n%s", out)
+	}
+	if strings.Contains(out, "$capture_value") {
+		t.Fatalf("capture_value placeholder leaked:\n%s", out)
+	}
+}
+
+func TestArkUIHandlersInlineWithReceiverCaptures(t *testing.T) {
+	viewPU := &abc.Class{ID: 0x100, Name: "ViewPU"}
+	initial := &abc.Method{ID: 0x21, Name: "initialRender", Code: &abc.Code{NumArgs: 3}}
+	col := &abc.Method{ID: 0x22, Name: "$lambda_3", Code: &abc.Code{NumArgs: 3}}
+	button := &abc.Method{ID: 0x23, Name: "$lambda_4", Code: &abc.Code{NumArgs: 3}}
+	status := &abc.Method{ID: 0x24, Name: "$lambda_5", Code: &abc.Code{NumArgs: 4}, DebugInfo: argDebug("s")}
+	logFn := &abc.Method{ID: 0x25, Name: "$lambda_6", Code: &abc.Code{NumArgs: 4}, DebugInfo: argDebug("line")}
+	click := &abc.Method{ID: 0x26, Name: "$lambda_7", Code: &abc.Code{NumArgs: 3}}
+	about := &abc.Method{ID: 0x27, Name: "aboutToAppear", Code: &abc.Code{NumArgs: 3}}
+	c := &abc.Class{
+		ID:         0x200,
+		Descriptor: "Lentry/src/main/ets/pages/Index;",
+		Name:       "Index",
+		SuperID:    viewPU.ID,
+		Methods:    []*abc.Method{initial, col, button, status, logFn, click, about},
+	}
+	f := &abc.File{
+		Frozen:    true,
+		Classes:   []*abc.Class{viewPU, c},
+		ClassByID: map[uint32]*abc.Class{viewPU.ID: viewPU, c.ID: c},
+	}
+	cache := newMethodCache()
+	for _, m := range c.Methods {
+		m.ClassID = c.ID
+	}
+	entries := map[*abc.Method][]Stmt{
+		initial: {
+			arkuiCmpObserve("$lambda_3", "Column"),
+			arkuiCmpObserve("$lambda_4", "Button"),
+			arkuiCmpPop("Button"),
+			arkuiCmpPop("Column"),
+			&Return{},
+		},
+		col: {
+			arkUIStep("Column", "create"),
+			&Return{},
+		},
+		button: {
+			arkUIStep("Button", "createWithLabel", stringExpr("go")),
+			arkUIStep("Button", "onClick", varExpr("$lambda_7")),
+			&Return{},
+		},
+		status: {
+			&Let{Name: "$capture_a2", Decl: true},
+			&Assign{Target: &Prop{Obj: varExpr("$capture_a2"), Name: "status"}, Value: varExpr("a3")},
+			&Return{},
+		},
+		logFn: {
+			&Let{Name: "$capture_a2", Decl: true},
+			&Assign{Target: &Prop{Obj: varExpr("$capture_a2"), Name: "logText"},
+				Value: &Bin{Op: "+", L: &Bin{Op: "+", L: &Prop{Obj: varExpr("$capture_a2"), Name: "logText"}, R: varExpr("a3")}, R: stringExpr("\n")}},
+			&Return{},
+		},
+		click: {
+			&Let{Name: "$capture_a2", Decl: true},
+			&ExprStmt{Value: &Call{Callee: &Prop{
+				Obj:  &Prop{Obj: varExpr("$capture_a2"), Name: "probe"},
+				Name: "retry",
+			}}},
+			&Return{},
+		},
+		about: {
+			methodCallStmt("this", "bindStatus", varExpr("$lambda_5")),
+			methodCallStmt("this", "bindLog", varExpr("$lambda_6")),
+			&Return{},
+		},
+	}
+	for _, m := range c.Methods {
+		cache.m[m] = &methodEntry{res: &Result{Stmts: entries[m]}}
+	}
+	prepareGroupRendering(f, []*abc.Class{c}, cache)
+	var b strings.Builder
+	renderClass(&b, f, c, map[string]int{}, cache, &groupBuild{})
+	out := b.String()
+	for _, want := range []string{
+		"this.bindStatus((s) => {",
+		"this.status = s;",
+		"this.bindLog((line) => {",
+		"this.logText = this.logText + line + \"\\n\";",
+		"this.probe.retry();",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing inlined ArkUI handler fragment %q:\n%s", want, out)
+		}
+	}
+	for _, bad := range []string{"$capture_a2", "$lambda_5(", "$lambda_6(", "$lambda_7("} {
+		if strings.Contains(out, bad) {
+			t.Fatalf("capture or standalone handler %q leaked:\n%s", bad, out)
+		}
+	}
+}
+
+func TestStandaloneCaptureInitFromOuterArg(t *testing.T) {
+	fx := newLambdaFixture(t, "#~@0>#aboutToAppear", "#~@0>@1*#", 3, 4,
+		[]Stmt{
+			&ExprStmt{Value: &Call{Callee: varExpr("bind")}},
+			&Return{},
+		},
+		[]Stmt{
+			&Let{Name: "$capture_a3_e0s1", Decl: true},
+			&Assign{Target: varExpr("$capture_a3_e0s1"), Value: varExpr("a3")},
+			&ExprStmt{Value: &Call{Callee: &Prop{Obj: varExpr("$capture_a3_e0s1"), Name: "on"}, Args: []Expr{stringExpr("message")}}},
+			&Return{},
+		},
+		nil,
+	)
+	prepareGroupRendering(fx.f, []*abc.Class{fx.c}, fx.cache)
+	out := renderLambdaFixture(fx)
+	if !strings.Contains(out, `a3.on("message");`) || !strings.Contains(out, "let a3 = args[3];") {
+		t.Fatalf("capture init from outer arg was not mapped to its binding:\n%s", out)
+	}
+	if strings.Contains(out, "$capture_a3_e0s1") {
+		t.Fatalf("capture init alias leaked:\n%s", out)
+	}
+}

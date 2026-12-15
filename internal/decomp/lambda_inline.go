@@ -80,15 +80,36 @@ func inlineLambdasInGroup(f *abc.File, classes []*abc.Class, cache *methodCache)
 	globals := collectGroupGlobals(f, records, cache)
 	graph := buildLambdaCodeGraph(f, allMethods)
 
-	var cands []lambdaCandidate
+	// ArkUI struct records mix component-builder lambdas with user event and
+	// status callbacks. Identify the builder lambdas from the page plan so
+	// only non-builder handler lambdas are candidates; builder lambdas are
+	// reconstructed by arkui_build and must stay standalone.
+	arkuiBuilder := map[*abc.Method]bool{}
 	for _, c := range records {
-		if arkuiRec[c] {
+		if !arkuiRec[c] {
 			continue
 		}
+		if build := reconstructArkUIBuild(f, c, namesByRec[c], cache); build != nil {
+			arkuiBuilder[build.InitialRender] = true
+			for _m := range build.BuilderLambdas {
+				arkuiBuilder[_m] = true
+			}
+		}
+	}
+	var cands []lambdaCandidate
+	for _, c := range records {
 		names := namesByRec[c]
 		for _, m := range c.Methods {
 			if m == nil || !anonymousLambdaMethod(m) {
 				continue
+			}
+			if arkuiRec[c] {
+				if arkuiBuilder[m] {
+					continue
+				}
+				if !lambdaNeedsCaptureInline(f, m, cache) {
+					continue
+				}
 			}
 			name, ok := names.lookup(m)
 			if !ok || name == "" {
@@ -167,6 +188,36 @@ func anonymousLambdaMethod(m *abc.Method) bool {
 		return !strings.Contains(tail, "~@")
 	}
 	return strings.HasPrefix(raw, "#*@") || strings.HasPrefix(raw, "#*#")
+}
+
+// lambdaNeedsCaptureInline reports whether a lambda body carries compiler
+// capture cells that are worth resolving at the call site. ArkUI handler
+// lambdas without captures already render as readable standalone methods and
+// stay untouched so page build reconstruction is not disturbed.
+func lambdaNeedsCaptureInline(f *abc.File, m *abc.Method, cache *methodCache) bool {
+	if f == nil || m == nil || cache == nil {
+		return false
+	}
+	e := cache.get(f, m)
+	if e == nil || e.res == nil {
+		return false
+	}
+	for _, d := range e.res.Decls {
+		if strings.HasPrefix(d, "$capture_") || strings.HasPrefix(d, "$lex") {
+			return true
+		}
+	}
+	for name := range referencedNames(e.res.Stmts) {
+		if strings.HasPrefix(name, "$capture_") || strings.HasPrefix(name, "$lex") {
+			return true
+		}
+	}
+	for _, s := range e.res.Stmts {
+		if l, ok := s.(*Let); ok && (strings.HasPrefix(l.Name, "$capture_") || strings.HasPrefix(l.Name, "$lex")) {
+			return true
+		}
+	}
+	return false
 }
 
 // buildLambdaCodeGraph collects method-id operands and definefunc/definemethod
@@ -347,7 +398,10 @@ func tryInlineLambda(f *abc.File, cand lambdaCandidate, records []*abc.Class,
 		return
 	}
 	if info, ok := methodInfo[caller]; ok {
-		if info.name == "initialRender" || info.name == "build" || arkuiRec[info.rec] {
+		// ArkUI component-builder lambdas may inline a user handler callback as
+		// an attribute value; only the page's build/initialRender scaffolding
+		// itself is off limits, and builder lambdas are never candidates.
+		if info.name == "initialRender" || info.name == "build" {
 			return
 		}
 	}
@@ -439,6 +493,12 @@ func rawMentionsTarget(stmts []Stmt, name string) bool {
 func callerUsesThis(m *abc.Method, e *methodEntry, w bodyRewrite) bool {
 	if m == nil || e == nil || e.res == nil || isTopLevelModuleMethod(m) {
 		return false
+	}
+	// A non-top-level lambda closes over its defining class instance's this
+	// even when its own body never mentions it (for example an ArkUI builder
+	// lambda that only receives handler references).
+	if methodIsLambda(m) && !strings.Contains(m.Name, "<@") {
+		return true
 	}
 	for _, to := range w.renames {
 		if to == "this" {
@@ -979,7 +1039,7 @@ func captureAliasesSafe(stmts []Stmt, aliases map[string]bool) bool {
 	forEachStmt(stmts, func(s Stmt) {
 		switch x := s.(type) {
 		case *Let:
-			if aliases[x.Name] && !(x.Decl && x.Value == nil) {
+			if aliases[x.Name] && x.Value != nil {
 				safe = false
 			}
 		case *Assign:
@@ -1009,7 +1069,11 @@ func dropCaptureDecls(stmts []Stmt, aliases map[string]bool) []Stmt {
 	for _, s := range stmts {
 		switch x := s.(type) {
 		case *Let:
-			if aliases[x.Name] && x.Decl && x.Value == nil {
+			if aliases[x.Name] && x.Value == nil {
+				continue
+			}
+		case *Assign:
+			if v, ok := x.Target.(*Var); ok && aliases[v.Name] {
 				continue
 			}
 		case *If:
@@ -1652,4 +1716,570 @@ func callerEnvReserved(name string, caller *abc.Method, w bodyRewrite, ce *metho
 		}
 	}
 	return false
+}
+
+// resolveGroupCaptures rewrites closure receiver and capture-cell aliases that
+// survive lambda inlining into readable bindings. A standalone lambda in a
+// class/module class-group/ArkUI struct has no enclosing source scope, but its
+// hidden receiver capture ($capture_a2, $capture_this) is still the instance
+// `this`. Module globals captured by a lambda keep their source names, and an
+// explicit $capture_value_lXsY slot is resolved only when the closure graph
+// proves a single source binding. Top-level module functions/lambdas never map
+// a2 or this to `this`; unresolved cells stay fail-closed.
+func resolveGroupCaptures(f *abc.File, classes []*abc.Class, cache *methodCache) {
+	if f == nil || cache == nil || len(classes) == 0 {
+		return
+	}
+	var records []*abc.Class
+	var allMethods []*abc.Method
+	for _, c := range classes {
+		if c == nil {
+			continue
+		}
+		records = append(records, c)
+		for _, m := range c.Methods {
+			if m != nil {
+				allMethods = append(allMethods, m)
+			}
+		}
+	}
+	globals := collectGroupGlobals(f, records, cache)
+	var graph *lambdaCodeGraph
+	var graphBuilt bool
+	getGraph := func() *lambdaCodeGraph {
+		if !graphBuilt {
+			graph = buildLambdaCodeGraph(f, allMethods)
+			graphBuilt = true
+		}
+		return graph
+	}
+	for _, c := range records {
+		layout := moduleLayoutForFile(f, c, false)
+		var closure *closureGraph
+		getClosure := func() *closureGraph {
+			if closure == nil {
+				closure = groupClosureGraph(f, c)
+			}
+			return closure
+		}
+		for _, m := range c.Methods {
+			if m == nil || m.Code == nil || cache.inlined[m] {
+				continue
+			}
+			e := cache.get(f, m)
+			if e == nil || e.err != nil || e.res == nil {
+				continue
+			}
+			instance := methodInstanceReceiverContext(m, layout)
+			rewriteMethodCaptureAliases(f, c, m, e, instance, globals, getGraph, getClosure)
+		}
+	}
+}
+
+// methodInstanceReceiverContext reports whether m has an instance receiver
+// whose hidden a2/lex capture can be rendered as `this`. Top-level module
+// functions and lambdas (#*# / #*@), enums and compiler helpers have no
+// instance receiver; static `<#`/`<@` class methods are also excluded.
+func methodInstanceReceiverContext(m *abc.Method, layout moduleLayout) bool {
+	if m == nil || methodNameSkipped(m) {
+		return false
+	}
+	switch parseModuleMethod(m).kind {
+	case moduleMethodTopNamed, moduleMethodTopAnon, moduleMethodEnum, moduleMethodSkipped:
+		return false
+	case moduleMethodGroupMethod, moduleMethodGroupCtor:
+		if strings.Contains(m.Name, "<#") || strings.Contains(m.Name, "<@") {
+			return false
+		}
+		return true
+	}
+	if strings.HasPrefix(m.Name, "#*") {
+		return false
+	}
+	// A fail-safe record is an ordinary class (or a module record with plain
+	// class methods); its receiver argument is the instance object.
+	return layout.failSafe
+}
+
+func isReceiverCaptureAlias(name string) bool {
+	if name == "$capture_this" || strings.HasPrefix(name, "$capture_this_") {
+		return true
+	}
+	return captureArgToken(name) == "a2"
+}
+
+// captureAliasReadOnly reports whether name is only read and declared as an
+// uninitialized compiler cell, so it can be renamed/dropped safely.
+func captureAliasReadOnly(stmts []Stmt, name string) bool {
+	safe := true
+	forEachStmt(stmts, func(s Stmt) {
+		switch x := s.(type) {
+		case *Let:
+			if x.Name == name && x.Value != nil {
+				safe = false
+			}
+		case *Assign:
+			if v, ok := x.Target.(*Var); ok && v.Name == name {
+				safe = false
+			}
+		case *ForOf:
+			if x.Decl == name {
+				safe = false
+			}
+		case *Try:
+			for _, c := range x.Catches {
+				if c.Param == name {
+					safe = false
+				}
+			}
+		}
+	})
+	return safe
+}
+
+func methodBoundNames(f *abc.File, m *abc.Method, e *methodEntry, stmts []Stmt) map[string]bool {
+	bound := map[string]bool{"args": true, "arguments": true}
+	if e != nil && e.res != nil {
+		for _, d := range e.res.Decls {
+			if d != "" && !strings.HasPrefix(d, "$capture_") && !strings.HasPrefix(d, "$lex") {
+				bound[d] = true
+			}
+		}
+	}
+	if m != nil && m.Code != nil {
+		for i := range int(m.Code.NumArgs) {
+			bound[argVarName(i)] = true
+		}
+	}
+	if m != nil && e != nil && e.res != nil {
+		w := cachedBodyRewrite(m, e)
+		for _, p := range w.params {
+			if p.name != "" {
+				bound[p.name] = true
+			}
+		}
+		for _, rendered := range w.renames {
+			if rendered != "" && rendered != "this" {
+				bound[rendered] = true
+			}
+		}
+	}
+	forEachStmt(stmts, func(s Stmt) {
+		switch x := s.(type) {
+		case *Let:
+			if x.Name != "" {
+				bound[x.Name] = true
+			}
+		case *ForOf:
+			if x.Decl != "" {
+				bound[x.Decl] = true
+			}
+		case *Try:
+			for _, c := range x.Catches {
+				if c.Param != "" {
+					bound[c.Param] = true
+				}
+			}
+		}
+	})
+	return bound
+}
+
+func rewriteMethodCaptureAliases(f *abc.File, c *abc.Class, m *abc.Method, e *methodEntry,
+	instance bool, globals map[string]bool, getGraph func() *lambdaCodeGraph,
+	getClosure func() *closureGraph) {
+	if e == nil || e.res == nil || len(e.res.Stmts) == 0 {
+		return
+	}
+	changed := false
+	stmts := e.res.Stmts
+	bound := methodBoundNames(f, m, e, stmts)
+
+	// Pass 1: $capture_* aliases (receiver, module globals and proven slots).
+	refs := referencedNames(stmts)
+	names := make(map[string]bool, len(refs)+len(e.res.Decls))
+	for n := range refs {
+		names[n] = true
+	}
+	for _, d := range e.res.Decls {
+		names[d] = true
+	}
+	forEachStmt(stmts, func(s Stmt) {
+		switch x := s.(type) {
+		case *Let:
+			if strings.HasPrefix(x.Name, "$capture_") || strings.HasPrefix(x.Name, "$lex") {
+				names[x.Name] = true
+			}
+		case *ForOf:
+			if strings.HasPrefix(x.Decl, "$capture_") || strings.HasPrefix(x.Decl, "$lex") {
+				names[x.Decl] = true
+			}
+		case *Try:
+			for _, c := range x.Catches {
+				if strings.HasPrefix(c.Param, "$capture_") || strings.HasPrefix(c.Param, "$lex") {
+					names[c.Param] = true
+				}
+			}
+		}
+	})
+	rawRefs := rawIdentRefs(stmts)
+	renames := map[string]string{}
+	drop := map[string]bool{}
+	for name := range names {
+		if !strings.HasPrefix(name, "$capture_") {
+			continue
+		}
+		if rawRefs[name] {
+			continue
+		}
+		target := resolveCaptureCellTarget(name, f, c, m, instance, globals, getGraph, getClosure, bound)
+		if target == name {
+			continue
+		}
+		if !captureAliasReadOnly(stmts, name) {
+			rhs, ok := captureAliasInitVar(stmts, name)
+			if !ok {
+				continue
+			}
+			if target == "" {
+				target = resolveCaptureInitTarget(rhs, m, instance, bound)
+			}
+		}
+		if target == "" || target == name {
+			continue
+		}
+		renames[name] = target
+		drop[name] = true
+	}
+	if len(renames) > 0 {
+		stmts = dropCaptureDecls(stmts, drop)
+		stmts = renameStmts(stmts, renames)
+		e.res.Decls = filterDroppedDecls(e.res.Decls, drop)
+		changed = true
+	}
+
+	// Pass 2: legacy $lex cells initialized once from an enclosing arg/local.
+	lexRenames, dropCells := mapLexCellAliases(stmts, m, instance, bound)
+	if len(lexRenames) > 0 {
+		stmts = dropLexCellInits(stmts, dropCells)
+		stmts = renameStmts(stmts, lexRenames)
+		e.res.Decls = filterDroppedDecls(e.res.Decls, dropCells)
+		changed = true
+	}
+
+	if changed {
+		e.res.Stmts = stmts
+		e.rewrite = nil
+		e.types = nil
+		if e.res.DeclTypes != nil {
+			for name := range drop {
+				delete(e.res.DeclTypes, name)
+			}
+			for name := range dropCells {
+				delete(e.res.DeclTypes, name)
+			}
+		}
+	}
+}
+
+func filterDroppedDecls(decls []string, drop map[string]bool) []string {
+	if len(decls) == 0 || len(drop) == 0 {
+		return decls
+	}
+	out := make([]string, 0, len(decls))
+	for _, d := range decls {
+		if !drop[d] {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+// captureAliasInitVar returns the RHS variable of the single top-level
+// initialization assignment of a capture cell, when the cell has no other
+// write anywhere in the method.
+func captureAliasInitVar(stmts []Stmt, name string) (string, bool) {
+	var topVal Expr
+	found := false
+	for _, s := range stmts {
+		switch x := s.(type) {
+		case *Let:
+			if x.Name == name && x.Value != nil {
+				return "", false
+			}
+		case *Assign:
+			if v, ok := x.Target.(*Var); ok && v.Name == name {
+				if found {
+					return "", false
+				}
+				found = true
+				topVal = x.Value
+			}
+		}
+	}
+	if !found {
+		return "", false
+	}
+	writes := 0
+	safe := true
+	forEachStmt(stmts, func(s Stmt) {
+		switch x := s.(type) {
+		case *Let:
+			if x.Name == name && x.Value != nil {
+				writes++
+			}
+		case *Assign:
+			if v, ok := x.Target.(*Var); ok && v.Name == name {
+				writes++
+			}
+		case *ForOf:
+			if x.Decl == name {
+				safe = false
+			}
+		case *Try:
+			for _, c := range x.Catches {
+				if c.Param == name {
+					safe = false
+				}
+			}
+		}
+	})
+	if !safe || writes != 1 {
+		return "", false
+	}
+	rhs, ok := topVal.(*Var)
+	if !ok || rhs.Name == "" {
+		return "", false
+	}
+	return rhs.Name, true
+}
+
+func resolveCaptureInitTarget(rhs string, m *abc.Method, instance bool, bound map[string]bool) string {
+	switch {
+	case rhs == "this":
+		if instance {
+			return "this"
+		}
+	case rhs == "a2":
+		if instance {
+			return "this"
+		}
+	case isArgVarName(rhs):
+		if m != nil && m.Code != nil {
+			i, ok := argIndex(rhs, int(m.Code.NumArgs))
+			hidden := hiddenArgCount(m, int(m.Code.NumArgs))
+			if ok && i >= hidden {
+				return rhs
+			}
+		}
+	case bound[rhs] && usableCaptureBindingName(rhs):
+		return rhs
+	}
+	return ""
+}
+
+func usableCaptureBindingName(name string) bool {
+	if name == "" || name == "this" || !validIdent(name) || isReservedWord(name) ||
+		strings.HasPrefix(name, "$") || isArgVarName(name) || name == "args" || name == "arguments" {
+		return false
+	}
+	return true
+}
+
+// parseCaptureAliasKey extracts the captured-chain level and slot encoded in
+// a $capture_<token>[_lL sS|_eE sS] alias.
+func parseCaptureAliasKey(name string) (captured bool, level, slot int, ok bool) {
+	const prefix = "$capture_"
+	if !strings.HasPrefix(name, prefix) || name == "$capture_this" || strings.HasPrefix(name, "$capture_this_") {
+		return false, 0, 0, false
+	}
+	rest := name[len(prefix):]
+	i := strings.IndexByte(rest, '_')
+	if i < 0 {
+		return true, 0, 0, true
+	}
+	suf := rest[i:]
+	if !validCaptureSlotSuffix(suf) {
+		return false, 0, 0, false
+	}
+	captured = suf[1] == 'l'
+	body := suf[2:]
+	k := strings.IndexByte(body, 's')
+	if k <= 0 || k >= len(body)-1 {
+		return false, 0, 0, false
+	}
+	level, err1 := strconv.Atoi(body[:k])
+	slot, err2 := strconv.Atoi(body[k+1:])
+	if err1 != nil || err2 != nil {
+		return false, 0, 0, false
+	}
+	return captured, level, slot, true
+}
+
+func resolveCaptureCellTarget(name string, f *abc.File, c *abc.Class, m *abc.Method,
+	instance bool, globals map[string]bool, getGraph func() *lambdaCodeGraph,
+	getClosure func() *closureGraph, bound map[string]bool) string {
+	if isReceiverCaptureAlias(name) {
+		if instance {
+			return "this"
+		}
+		return ""
+	}
+	if strings.HasPrefix(name, "$capture_value_l") {
+		captured, level, slot, ok := parseCaptureAliasKey(name)
+		if !ok || !captured {
+			return ""
+		}
+		chain := captureChainFor(getClosure(), m)
+		if chain == nil || level < 0 || level >= len(chain.levels) {
+			return ""
+		}
+		raw := chain.levels[level][slot]
+		if raw == "this" || raw == "a2" {
+			if instance {
+				return "this"
+			}
+			return ""
+		}
+		if chain.isGeneric(level, slot) || chain.isWeak(level, slot) {
+			return ""
+		}
+		if usableCaptureBindingName(raw) && !bound[raw] {
+			return raw
+		}
+		return ""
+	}
+	src, ok := decodeCaptureAlias(name)
+	if !ok {
+		return ""
+	}
+	if !usableCaptureBindingName(src) || bound[src] {
+		return ""
+	}
+	if globals[src] {
+		return src
+	}
+	captured, level, slot, keyOK := parseCaptureAliasKey(name)
+	if !keyOK || !captured {
+		return ""
+	}
+	chain := captureChainFor(getClosure(), m)
+	if chain == nil || level < 0 || level >= len(chain.levels) {
+		return ""
+	}
+	if chain.levels[level][slot] != src || chain.isGeneric(level, slot) || chain.isWeak(level, slot) {
+		return ""
+	}
+	_ = f
+	_ = c
+	return src
+}
+
+// groupClosureGraph returns the shared class-wide closure graph, matching the
+// graph used while decompiling methods so capture slots agree on both sides.
+func groupClosureGraph(f *abc.File, c *abc.Class) *closureGraph {
+	if f == nil || c == nil {
+		return nil
+	}
+	v, _ := classGraphCache.LoadOrStore(c, &classGraphEntry{})
+	e := v.(*classGraphEntry)
+	e.once.Do(func() { e.graph = buildClosureGraph(f, c) })
+	return e.graph
+}
+
+func captureChainFor(g *closureGraph, m *abc.Method) *lexCaptureChain {
+	if g == nil || m == nil || m.ID == 0 {
+		return nil
+	}
+	return g.captures[m.ID]
+}
+
+// mapLexCellAliases resolves top-level compiler $lex cells that are defined
+// exactly once from an enclosing argument/local (or the hidden receiver a2 in
+// an instance context). Unknown or mutated cells stay fail-closed.
+func mapLexCellAliases(stmts []Stmt, m *abc.Method, instance bool, bound map[string]bool) (map[string]string, map[string]bool) {
+	decls := map[string]bool{}
+	defs := map[string]int{}
+	topAssign := map[string]Expr{}
+	for _, s := range stmts {
+		switch x := s.(type) {
+		case *Let:
+			if x.Decl && x.Value == nil && strings.HasPrefix(x.Name, "$lex") {
+				decls[x.Name] = true
+			}
+		case *Assign:
+			if v, ok := x.Target.(*Var); ok && strings.HasPrefix(v.Name, "$lex") {
+				topAssign[v.Name] = x.Value
+			}
+		}
+	}
+	forEachStmt(stmts, func(s Stmt) {
+		switch x := s.(type) {
+		case *Let:
+			if strings.HasPrefix(x.Name, "$lex") && !(x.Decl && x.Value == nil) {
+				defs[x.Name]++
+			}
+		case *Assign:
+			if v, ok := x.Target.(*Var); ok && strings.HasPrefix(v.Name, "$lex") {
+				defs[v.Name]++
+			}
+		}
+	})
+	renames := map[string]string{}
+	drop := map[string]bool{}
+	for name := range decls {
+		if defs[name] != 1 {
+			continue
+		}
+		rhs, ok := topAssign[name].(*Var)
+		if !ok || rhs.Name == "" {
+			continue
+		}
+		target := ""
+		switch {
+		case rhs.Name == "this" && instance:
+			target = "this"
+		case rhs.Name == "a2":
+			if instance {
+				target = "this"
+			}
+		case isArgVarName(rhs.Name):
+			if m != nil && m.Code != nil {
+				i, ok := argIndex(rhs.Name, int(m.Code.NumArgs))
+				hidden := hiddenArgCount(m, int(m.Code.NumArgs))
+				if ok && i >= hidden {
+					target = rhs.Name
+				}
+			}
+		case bound[rhs.Name] && usableCaptureBindingName(rhs.Name):
+			target = rhs.Name
+		}
+		if target == "" || target == name {
+			continue
+		}
+		renames[name] = target
+		drop[name] = true
+	}
+	return renames, drop
+}
+
+func dropLexCellInits(stmts []Stmt, drop map[string]bool) []Stmt {
+	if len(drop) == 0 || len(stmts) == 0 {
+		return stmts
+	}
+	out := make([]Stmt, 0, len(stmts))
+	for _, s := range stmts {
+		switch x := s.(type) {
+		case *Let:
+			if x.Decl && x.Value == nil && drop[x.Name] {
+				continue
+			}
+		case *Assign:
+			if v, ok := x.Target.(*Var); ok && drop[v.Name] {
+				continue
+			}
+		}
+		out = append(out, s)
+	}
+	return out
 }
