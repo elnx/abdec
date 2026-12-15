@@ -276,9 +276,9 @@ python3 tools/genisa.py /path/to/arkcompiler/runtime_core/isa/isa.yaml > interna
 - **动态 ArkTS ABC**：已用 ABC 24.0.0.0（OpenHarmony 6.x）真机系统应用、SDK 文件以及 ABC 12.0.6.0 的 NAPI PoC 工程验证。ISA 表同步到 26.0.1.0。
 - **静态 libarkfile**：版本字节中的 static 标记会被识别并拒绝，不会误解析。
 - **异常处理**：value IR 支持结构可证明的 try/catch/finally；但异常边 Phi 使用保守的 try 入口状态，guard-only、共享 handler、finalizer 控制流、跨 try 的循环等复杂形状仍 fail-closed 回退旧 emitter 或输出注释/线性代码。
-- **闭包/装饰器**：`#~@N>#foo`、`$lambda`、`$lex` 等编译器内部命名会尽量清洗或恢复；简单匿名箭头回调会在调用点内联，带复杂捕获/递归/多引用的 lambda 保留独立定义；ArkUI 的 `@Entry`/`@Component`/`@ComponentV2`、`struct` 和 `build()` 依据基类/组件创建/路由证据重建，无法证明的页面保留原样，不等同于完整源码。
+- **闭包/装饰器**：`#~@N>#foo`、`$lambda`、`$lex` 等编译器内部命名会尽量清洗或恢复；类/ArkUI 组件的 receiver 捕获映射为 `this`，可证明的外层捕获映射到源绑定，词法单元按内存单元保留读写而不是折叠为初始化常量；简单匿名箭头回调（含 ArkUI 事件/状态处理器）会在调用点内联，少部分无源名或跨闭包遮蔽的捕获仍 fail-closed 保留独立定义。ArkUI 的 `@Entry`/`@Component`/`@ComponentV2`、`struct` 和 `build()` 依据基类/组件创建/路由证据重建，无法证明的页面保留原样，不等同于完整源码。
 - **NAPI/native**：只恢复 ArkTS 侧的 import 与调用边界；native 函数体、参数类型和返回值语义在 `.so` 中，不在 ABC 内。
-- **控制流**：多分支 switch 和无内部标签的迭代器 for-of 会从 CFG 恢复；仍无法归约的控制流、部分带嵌套标签/异常包装的 for-of、生成器/异步状态机仍输出保守代码或 `unstructured ...` 注释。
+- **控制流**：多分支 switch（含分组 case、enum/常量标签）和带 try 包装/结果 spill/内层标签的迭代器 for-of 会从 CFG 恢复；仍无法归约的控制流、少量跨 range 拆分的 try 内 switch、生成器/异步状态机仍输出保守代码或 `unstructured ...` 注释。输出和 `abdec-report.json` 提供审计校验告警，帮助定位未初始化捕获、未解析标签/标识符、常量条件与非结构化回退。
 - **变量名与类型**：局部名和类型从 debug info 的 live range/PC 范围恢复（支持寄存器复用、await 结果、参数、materialized 三元/循环/Phi 值）；发布包缺少 debug info 或局部表缺失时回退 `vN`/`$tN`。类型还会从赋值、字段、`new` 和分支/循环条件保守推断；方法返回类型和参数类型在元数据/返回值一致时标注，缺失或冲突时回退 `any`。新 value IR 已覆盖分支/循环 Phi、copy propagation、词法环境和 try 入口状态；异常边的精确 Phi 仍是保守近似。类型-only 的 import/interface/const 声明可能被编译器擦除，无法从 ABC 恢复。
 - **不是可编译工程**：类型、可见性、装饰器、泛型、import 关系等元数据在字节码中不完整，输出主要用于阅读、审计和二次分析。
 
