@@ -43,8 +43,11 @@ func (d *dctx) emitTry(start, ti, hi int, lp *loop) int {
 		return d.emitUnstructuredTry(start, reg, hi, lp)
 	}
 	// A catch may be entered at any point in the protected range, so each
-	// handler starts from the environment captured at try entry.
+	// handler starts from the environment captured at try entry. Finally
+	// dispatchers are recognized before the regular catches are built so they
+	// are not emitted as catch-all clauses.
 	base := d.env.clone()
+	finally, finalizers := d.extractFinally(reg, base)
 	body := d.capture(func() {
 		d.emitTryBody(reg.blockStart, reg.blockEnd, lp)
 	})
@@ -58,34 +61,40 @@ func (d *dctx) emitTry(start, ti, hi int, lp *loop) int {
 		// under a comment-only protected body unless every catch just
 		// rethrows the exception, in which case plain propagation is
 		// equivalent and the marker is enough.
-		catches := d.buildCatches(reg, base)
-		d.emit(&Try{
-			Body:    []Stmt{&Comment{Text: "protected range folded into following statement"}},
-			Catches: catches,
-		})
-		d.env = normal
-		next := reg.blockEnd
-		if next <= start {
-			next = start + 1
-		}
-		return next
+		body = []Stmt{&Comment{Text: "protected range folded into following statement"}}
 	}
-	catches := d.buildCatches(reg, base)
+	body = dropDuplicateFinally(body, finally)
+	catches := d.buildCatches(reg, base, finalizers)
+	for i := range catches {
+		catches[i].Body = dropDuplicateFinally(catches[i].Body, finally)
+	}
 	d.env = normal
-	d.emit(&Try{Body: body, Catches: catches})
 	next := reg.blockEnd
 	if next <= start {
 		next = start + 1
 	}
+	if len(finally) == 0 && len(catches) == 0 {
+		// Every handler was a finally dispatcher and the finalizer produced
+		// no cleanup statements. Without a catch or finally clause the try
+		// wrapper is redundant, so unwrap the protected body.
+		for _, st := range body {
+			d.emit(st)
+		}
+		return next
+	}
+	d.emit(&Try{Body: body, Catches: catches, Finally: finally})
 	return next
 }
 
 // buildCatches emits the handler ranges of a structured try and returns the
 // catch clauses. A catch may be entered at any point in the protected range,
 // so every handler starts from the environment captured at try entry.
-func (d *dctx) buildCatches(reg *tryRegion, base *env) []Catch {
+func (d *dctx) buildCatches(reg *tryRegion, base *env, skip map[int]bool) []Catch {
 	catches := make([]Catch, 0, len(reg.catches))
-	for _, h := range reg.catches {
+	for i, h := range reg.catches {
+		if skip[i] {
+			continue
+		}
 		if d.handlerSharedWithNormal(h, reg) {
 			// The compiler reused the normal continuation as the exception
 			// handler entry (for example a per-instruction try table whose

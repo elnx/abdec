@@ -1,0 +1,533 @@
+package decomp
+
+import "strings"
+
+// ArkTS lowers a finally block into a catch-all handler that runs the cleanup
+// and then rethrows any pending exception. The handler is a small dispatcher:
+// it saves the exception register, tests the completion value against the hole
+// sentinel and either throws the saved exception or falls through to the
+// continuation. This file recognizes that dispatcher at instruction level and
+// extracts the user cleanup statements from it.
+
+// finalizerSpan reports whether h is a compiler-generated finally dispatcher
+// and returns the exclusive block end of the code belonging to it. The span
+// starts at the recorded handler and grows through the fallthrough blocks that
+// continue the dispatcher. Those blocks may be shared with the normal
+// completion path, which is why handlerEnd alone is not enough.
+func (d *dctx) finalizerSpan(h tryCatch) (int, bool) {
+	if catchTypeLabel(h) != "any" || h.start < 0 || h.start >= len(d.cfg.blocks) {
+		return 0, false
+	}
+	end := d.handlerEnd(h)
+	if end < h.end {
+		end = h.end
+	}
+	if end <= h.start {
+		end = h.start + 1
+	}
+	for end < len(d.cfg.blocks) {
+		b := end
+		if !d.cfg.reachable[b] || d.emitted[b] {
+			break
+		}
+		if _, ok := d.cfg.handlerAt[b]; ok {
+			break
+		}
+		if d.tryStartsAt(b) {
+			break
+		}
+		if !d.reachedFromSpan(h.start, end, b) {
+			break
+		}
+		end++
+		if terminalDispatchedBlock(d.cfg.blocks[b]) {
+			break
+		}
+	}
+	// A trailing returnundefined is part of the dispatcher, not of the
+	// continuation that follows it.
+	for end < len(d.cfg.blocks) && returnUndefinedBlock(d.cfg.blocks[end]) {
+		end++
+	}
+	if end > len(d.cfg.blocks) {
+		end = len(d.cfg.blocks)
+	}
+	if !d.hasFinallySentinel(h.start, end) {
+		return 0, false
+	}
+	return end, true
+}
+
+// tryStartsAt reports whether a protected range begins at block b.
+func (d *dctx) tryStartsAt(b int) bool {
+	for ti := range d.cfg.tries {
+		if d.cfg.tries[ti].blockStart == b {
+			return true
+		}
+	}
+	return false
+}
+
+// reachedFromSpan reports whether block b is entered from [lo,hi).
+func (d *dctx) reachedFromSpan(lo, hi, b int) bool {
+	for _, p := range d.cfg.blocks[b].pred {
+		if p >= lo && p < hi {
+			return true
+		}
+	}
+	return false
+}
+
+func terminalDispatchedBlock(b *block) bool {
+	if len(b.insts) == 0 {
+		return false
+	}
+	last := b.insts[len(b.insts)-1]
+	if last.Insn == nil {
+		return false
+	}
+	switch baseMnemonic(last.Insn.Mnemonic) {
+	case "throw", "return", "returnundefined", "throw.undefinedifhole", "throw.undefinedifholewithname":
+		return true
+	}
+	return false
+}
+
+func returnUndefinedBlock(b *block) bool {
+	if len(b.insts) == 0 {
+		return false
+	}
+	for _, in := range b.insts {
+		if in.Insn == nil {
+			return false
+		}
+	}
+	return baseMnemonic(b.insts[len(b.insts)-1].Insn.Mnemonic) == "returnundefined"
+}
+
+// hasFinallySentinel reports whether [lo,hi) contains the compiler's finally
+// dispatcher markers: the hole sentinel, the exception comparison and a
+// throw-or-return outcome. Real catch-all handlers do not clear the hole
+// register before examining the pending exception.
+func (d *dctx) hasFinallySentinel(lo, hi int) bool {
+	if lo < 0 || hi > len(d.cfg.blocks) || hi <= lo {
+		return false
+	}
+	sawHole, sawNoteq, sawOutcome := false, false, false
+	for b := lo; b < hi; b++ {
+		for _, in := range d.cfg.blocks[b].insts {
+			if in.Insn == nil {
+				continue
+			}
+			switch baseMnemonic(in.Insn.Mnemonic) {
+			case "ldhole":
+				sawHole = true
+			case "noteq":
+				if sawHole {
+					sawNoteq = true
+				}
+			case "throw", "returnundefined", "return":
+				sawOutcome = true
+			}
+		}
+	}
+	return sawHole && sawNoteq && sawOutcome
+}
+
+// extractFinally emits the finalizer handlers of a region and returns their
+// normalized cleanup statements together with the set of catch indexes that
+// were consumed. Handlers that are not finally dispatchers stay with the
+// regular catch construction.
+func (d *dctx) extractFinally(reg *tryRegion, base *env) ([]Stmt, map[int]bool) {
+	type finalizer struct {
+		h   tryCatch
+		end int
+	}
+	var finalizers []finalizer
+	consumed := map[int]bool{}
+	for i, h := range reg.catches {
+		end, ok := d.finalizerSpan(h)
+		if !ok {
+			continue
+		}
+		consumed[i] = true
+		finalizers = append(finalizers, finalizer{h: h, end: end})
+	}
+	if len(finalizers) == 0 {
+		return nil, nil
+	}
+	var out []Stmt
+	for _, f := range finalizers {
+		h := f.h
+		d.handled[h.start] = true
+		saved := d.env
+		d.env = base.clone()
+		d.env.acc = varExpr("$exception")
+		body := d.capture(func() {
+			d.emitRange(h.start, f.end, nil)
+		})
+		d.env = saved
+		for b := h.start; b < f.end && b < len(d.cfg.blocks); b++ {
+			d.emitted[b] = true
+		}
+		out = append(out, stripFinallyList(body)...)
+	}
+	if len(out) > 0 && strings.Contains(StmtsToString(out), "$exception") {
+		d.need["$exception"] = true
+	}
+	return out, consumed
+}
+
+// stripFinallyList removes the compiler's finally bookkeeping from the
+// statements emitted for a finalizer handler. Only the shapes that the
+// dispatcher is known to produce are removed; everything else is preserved so
+// real cleanup code is never dropped.
+func stripFinallyList(stmts []Stmt) []Stmt {
+	// Unfold the completion check and drop the pending-exception rethrow
+	// guard first: their conditions are the only readers of the accumulator
+	// temporary, so the stores that remain afterwards are dispatcher
+	// bookkeeping.
+	return stripFinallyAssigns(stripFinallyWrappers(stmts, map[string]bool{}))
+}
+
+// stripFinallyWrappers unfolds the tautological completion test and drops the
+// pending-exception rethrow guard. Tautology temporaries are tracked so an
+// "if ($accN)" wrapper is recognized even when the comparison was stored in a
+// local first.
+func stripFinallyWrappers(stmts []Stmt, tautologyVars map[string]bool) []Stmt {
+	out := make([]Stmt, 0, len(stmts))
+	for _, s := range stmts {
+		switch x := s.(type) {
+		case *If:
+			if len(x.Else) == 0 && tautologyCond(x.Cond, tautologyVars) {
+				out = append(out, stripFinallyWrappers(x.Then, tautologyVars)...)
+				continue
+			}
+			if exceptionRethrowGuard(x) {
+				continue
+			}
+			x.Then = stripFinallyWrappers(x.Then, tautologyVars)
+			x.Else = stripFinallyWrappers(x.Else, tautologyVars)
+			out = append(out, x)
+		case *Let:
+			if tautologyCond(x.Value, tautologyVars) {
+				tautologyVars[x.Name] = true
+			}
+			out = append(out, x)
+		case *Try:
+			x.Body = stripFinallyWrappers(x.Body, tautologyVars)
+			x.Finally = stripFinallyWrappers(x.Finally, tautologyVars)
+			for i := range x.Catches {
+				x.Catches[i].Body = stripFinallyWrappers(x.Catches[i].Body, tautologyVars)
+			}
+			out = append(out, x)
+		default:
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// stripFinallyAssigns drops accumulator stores that only fed the removed
+// dispatcher checks. A store whose value has side effects is kept as a bare
+// expression so cleanup calls survive, and the trailing return of the
+// dispatcher is removed.
+func stripFinallyAssigns(stmts []Stmt) []Stmt {
+	out := make([]Stmt, 0, len(stmts))
+	for _, s := range stmts {
+		switch x := s.(type) {
+		case *If:
+			x.Then = stripFinallyAssigns(x.Then)
+			x.Else = stripFinallyAssigns(x.Else)
+			out = append(out, x)
+		case *Let:
+			if isAccumulatorName(x.Name) {
+				if x.Value != nil && !pureExpr(x.Value) {
+					out = append(out, &ExprStmt{Value: x.Value})
+				}
+				continue
+			}
+			out = append(out, x)
+		case *Assign:
+			if _, ok := accumulatorTarget(x.Target); ok {
+				if x.Value != nil && !pureExpr(x.Value) {
+					out = append(out, &ExprStmt{Value: x.Value})
+				}
+				continue
+			}
+			out = append(out, x)
+		case *Try:
+			x.Body = stripFinallyAssigns(x.Body)
+			x.Finally = stripFinallyAssigns(x.Finally)
+			for i := range x.Catches {
+				x.Catches[i].Body = stripFinallyAssigns(x.Catches[i].Body)
+			}
+			out = append(out, x)
+		default:
+			out = append(out, s)
+		}
+	}
+	for len(out) > 0 {
+		r, ok := out[len(out)-1].(*Return)
+		if !ok || !discardableFinallyReturn(r) {
+			break
+		}
+		out = out[:len(out)-1]
+	}
+	return out
+}
+
+func isAccumulatorName(name string) bool {
+	return strings.HasPrefix(name, "$acc")
+}
+
+func accumulatorTarget(e Expr) (string, bool) {
+	v, ok := e.(*Var)
+	if !ok || !isAccumulatorName(v.Name) {
+		return "", false
+	}
+	return v.Name, true
+}
+
+// tautologyCond matches conditions that the dispatcher's completion check
+// folds into a constant comparison, either directly or through an accumulator
+// temporary.
+func tautologyCond(e Expr, vars map[string]bool) bool {
+	if e == nil {
+		return false
+	}
+	if c, ok := e.(*Const); ok {
+		return c.Text == "true"
+	}
+	if v, ok := e.(*Var); ok {
+		return vars[v.Name]
+	}
+	if b, ok := e.(*Bin); ok && (b.Op == "==" || b.Op == "===") {
+		return undefinedConst(b.L) && undefinedConst(b.R)
+	}
+	return false
+}
+
+func undefinedConst(e Expr) bool {
+	c, ok := e.(*Const)
+	return ok && c.Text == "undefined"
+}
+
+// exceptionRethrowGuard matches the dispatcher's "if ($exception != undefined)
+// throw $exception;" tail. The throw is what preserves the pending exception;
+// it is not user cleanup.
+func exceptionRethrowGuard(x *If) bool {
+	if len(x.Else) != 0 || len(x.Then) != 1 {
+		return false
+	}
+	th, ok := x.Then[0].(*Throw)
+	if !ok {
+		return false
+	}
+	b, ok := x.Cond.(*Bin)
+	if !ok || (b.Op != "!=" && b.Op != "!==") {
+		return false
+	}
+	lv, ok := b.L.(*Var)
+	if !ok || lv.Name != "$exception" || !undefinedConst(b.R) {
+		return false
+	}
+	vv, ok := th.Value.(*Var)
+	return ok && vv.Name == "$exception"
+}
+
+func discardableFinallyReturn(r *Return) bool {
+	return r.Value == nil || undefinedConst(r.Value)
+}
+
+// dropDuplicateFinally removes a trailing copy of the finalizer body from a
+// protected body or catch body. The compiler sometimes leaves the cleanup
+// inline on the normal path as well as in the dispatcher. Comparison is by
+// normalized source and treats an assignment to a compiler temporary and the
+// bare value expression as the same statement, because the duplicate copy may
+// be wrapped in a temp-let around a call.
+func dropDuplicateFinally(stmts, finally []Stmt) []Stmt {
+	finally = finallyEssential(finally)
+	if len(finally) == 0 || len(stmts) < len(finally) {
+		return stmts
+	}
+	for _, s := range stmts {
+		dropDuplicateFinallyNested(s, finally)
+	}
+	// The compiler also inlines the cleanup before an early exit that leaves
+	// the protected range, so a copy immediately before a return or throw is
+	// equally redundant once the finally clause exists.
+	if n := len(stmts); n > len(finally) && finallyTerminator(stmts[n-1]) {
+		off := n - 1 - len(finally)
+		if finallyCopyAt(stmts, off, finally) {
+			return append(stmts[:off:off], stmts[off+len(finally):]...)
+		}
+	}
+	if off := len(stmts) - len(finally); finallyCopyAt(stmts, off, finally) {
+		return stmts[:off]
+	}
+	return stmts
+}
+
+// dropDuplicateFinallyNested applies the trailing-copy removal inside the
+// statement lists that belong to s. Try bodies are included because an outer
+// finally is commonly inlined into the nested try that it protects.
+func dropDuplicateFinallyNested(s Stmt, finally []Stmt) {
+	switch x := s.(type) {
+	case *If:
+		x.Then = dropDuplicateFinally(x.Then, finally)
+		x.Else = dropDuplicateFinally(x.Else, finally)
+	case *While:
+		x.Body = dropDuplicateFinally(x.Body, finally)
+	case *DoWhile:
+		x.Body = dropDuplicateFinally(x.Body, finally)
+	case *For:
+		x.Init = dropDuplicateFinally(x.Init, finally)
+		x.Post = dropDuplicateFinally(x.Post, finally)
+		x.Body = dropDuplicateFinally(x.Body, finally)
+	case *ForOf:
+		x.Body = dropDuplicateFinally(x.Body, finally)
+	case *Switch:
+		for i := range x.Cases {
+			x.Cases[i].Body = dropDuplicateFinally(x.Cases[i].Body, finally)
+		}
+	case *Try:
+		if len(x.Finally) > 0 {
+			// A nested try with its own finalizer already accounts for its
+			// cleanup; the copies inside it are not ours to remove.
+			break
+		}
+		x.Body = dropDuplicateFinally(x.Body, finally)
+		for i := range x.Catches {
+			x.Catches[i].Body = dropDuplicateFinally(x.Catches[i].Body, finally)
+		}
+	}
+}
+
+// finallyEssential projects the extracted finalizer onto its user-visible
+// statements. The dispatcher's register shuffling is a pure staging store
+// that the general cleanup passes remove later; comparing it against the
+// inlined copies would hide the duplicate cleanup call.
+func finallyEssential(stmts []Stmt) []Stmt {
+	out := make([]Stmt, 0, len(stmts))
+	for _, s := range stmts {
+		switch x := s.(type) {
+		case *Let:
+			if compilerStagingName(x.Name) && (x.Value == nil || pureExpr(x.Value)) {
+				continue
+			}
+			out = append(out, x)
+		case *Assign:
+			if v, ok := x.Target.(*Var); ok && compilerStagingName(v.Name) && (x.Value == nil || pureExpr(x.Value)) {
+				continue
+			}
+			out = append(out, x)
+		case *If:
+			x.Then = finallyEssential(x.Then)
+			x.Else = finallyEssential(x.Else)
+			out = append(out, x)
+		case *Try:
+			x.Body = finallyEssential(x.Body)
+			x.Finally = finallyEssential(x.Finally)
+			for i := range x.Catches {
+				x.Catches[i].Body = finallyEssential(x.Catches[i].Body)
+			}
+			out = append(out, x)
+		default:
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func compilerStagingName(name string) bool {
+	return isCompilerTempName(name) || isRegisterName(name)
+}
+
+func isRegisterName(name string) bool {
+	if len(name) < 2 || name[0] != 'v' {
+		return false
+	}
+	for i := 1; i < len(name); i++ {
+		if name[i] < '0' || name[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func finallyCopyAt(stmts []Stmt, off int, finally []Stmt) bool {
+	if off < 0 || off+len(finally) > len(stmts) {
+		return false
+	}
+	for i := range finally {
+		if finallyStmtKey(stmts[off+i]) != finallyStmtKey(finally[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// finallyTerminator reports whether s ends the surrounding statement list, so
+// cleanup inlined right before it is redundant under a finally clause.
+func finallyTerminator(s Stmt) bool {
+	switch s.(type) {
+	case *Return, *Throw, *Break, *Continue:
+		return true
+	}
+	return false
+}
+
+func finallyStmtKey(s Stmt) string {
+	switch x := s.(type) {
+	case *Let:
+		if x.Value != nil && isCompilerTempName(x.Name) {
+			s = &ExprStmt{Value: x.Value}
+		}
+	case *Assign:
+		if v, ok := x.Target.(*Var); ok && x.Value != nil && isCompilerTempName(v.Name) {
+			s = &ExprStmt{Value: x.Value}
+		}
+	}
+	return normalizeTempNames(StmtsToString([]Stmt{s}))
+}
+
+func isCompilerTempName(name string) bool {
+	return strings.HasPrefix(name, "$t") || strings.HasPrefix(name, "$acc")
+}
+
+// normalizeTempNames replaces compiler-generated temp names with a placeholder
+// so copies emitted in different contexts compare equal.
+func normalizeTempNames(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		if s[i] == '$' && i+1 < len(s) {
+			j := i + 1
+			switch {
+			case strings.HasPrefix(s[i:], "$acc"):
+				j = i + len("$acc")
+			case strings.HasPrefix(s[i:], "$t"):
+				j = i + len("$t")
+			default:
+				b.WriteByte(s[i])
+				i++
+				continue
+			}
+			k := j
+			for k < len(s) && s[k] >= '0' && s[k] <= '9' {
+				k++
+			}
+			if k > j {
+				b.WriteString("$tmp")
+				i = k
+				continue
+			}
+			b.WriteByte(s[i])
+			i++
+			continue
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return strings.Join(strings.Fields(b.String()), " ")
+}

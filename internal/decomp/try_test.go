@@ -486,23 +486,138 @@ func TestNestedTryKeepsInnerHandler(t *testing.T) {
 	}
 }
 
-func TestCatchAllFinallyKeepsHandlerAndContinuation(t *testing.T) {
+func TestCatchAllFinallyDispatcherIsNotACatch(t *testing.T) {
 	src := decompileTryMethod(t, "../../testdata/try_nested.abc", "#*#risky")
 	if strings.Contains(src, "unstructured catch") {
 		t.Fatalf("catchall handler leaked into the protected body:\n%s", src)
 	}
 	for _, want := range []string{
-		`throw "neg";`,      // protected branch
-		"return -1;",        // catch handler
-		"throw $exception;", // catch-all finally rethrow
-		"return;",           // finally continuation
+		`throw "neg";`, // protected branch
+		"return -1;",   // catch handler
+		"return 1 + a3;",
 	} {
 		if !strings.Contains(src, want) {
 			t.Fatalf("missing %q in:\n%s", want, src)
 		}
 	}
-	if got := strings.Count(src, "} catch ($exception: any) {"); got != 2 {
-		t.Fatalf("catch clauses = %d, want 2:\n%s", got, src)
+	for _, unwanted := range []string{"throw $exception;", "if ($exception != undefined)"} {
+		if strings.Contains(src, unwanted) {
+			t.Fatalf("finally dispatcher emitted as a catch (%q):\n%s", unwanted, src)
+		}
+	}
+	if got := strings.Count(src, "} catch ($exception: any) {"); got != 1 {
+		t.Fatalf("catch clauses = %d, want 1:\n%s", got, src)
+	}
+}
+
+func TestFinallyProbeEmitsCleanupOnce(t *testing.T) {
+	f, m := openAbcMethod(t, "../../testdata/finally_probe.abc", "#*#cleanupProbe")
+	res, err := Method(f, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := StmtsToString(res.Stmts)
+	if strings.Contains(src, "unstructured catch") {
+		t.Fatalf("finally handler leaked into the protected body:\n%s", src)
+	}
+	if !strings.Contains(src, "} finally {") {
+		t.Fatalf("finally block was not recovered:\n%s", src)
+	}
+	if got := strings.Count(src, `log("cleanup")`); got != 1 {
+		t.Fatalf("cleanup calls = %d, want 1:\n%s", got, src)
+	}
+	if strings.Contains(src, "if ($exception != undefined)") {
+		t.Fatalf("rethrow guard leaked into the finally body:\n%s", src)
+	}
+	for _, want := range []string{`log("work")`, `log("caught")`, "return v4;"} {
+		if !strings.Contains(src, want) {
+			t.Fatalf("missing %q in:\n%s", want, src)
+		}
+	}
+}
+
+func TestFinallyProbeDeduplicatesInlinedCleanup(t *testing.T) {
+	f, m := openAbcMethod(t, "../../testdata/finally_probe.abc", "#*#finallyReturnProbe")
+	res, err := Method(f, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := StmtsToString(res.Stmts)
+	if got := strings.Count(src, `log("cleanup")`); got != 1 {
+		t.Fatalf("cleanup calls = %d, want 1 (inlined copies must be removed):\n%s", got, src)
+	}
+	fin := strings.Index(src, "} finally {")
+	cleanup := strings.Index(src, `log("cleanup")`)
+	if fin < 0 || cleanup < 0 || cleanup < fin {
+		t.Fatalf("cleanup is not in the finally block:\n%s", src)
+	}
+	for _, want := range []string{`return log("work");`, `return log("caught");`} {
+		if !strings.Contains(src, want) {
+			t.Fatalf("missing %q in:\n%s", want, src)
+		}
+	}
+}
+
+func TestStripFinallySentinelStatements(t *testing.T) {
+	cleanup := &Call{Callee: varExpr("log"), Args: []Expr{stringExpr("cleanup")}}
+	stmts := []Stmt{
+		&Let{Name: "$acc1", Decl: true, Value: &Bin{Op: "==", L: undefinedExpr(), R: undefinedExpr()}},
+		&If{
+			Cond: &Bin{Op: "==", L: undefinedExpr(), R: undefinedExpr()},
+			Then: []Stmt{
+				&Assign{Target: varExpr("$acc1"), Value: cleanup},
+				&If{
+					Cond: &Bin{Op: "!=", L: varExpr("$exception"), R: undefinedExpr()},
+					Then: []Stmt{&Throw{Value: varExpr("$exception")}},
+				},
+				&Return{},
+			},
+		},
+	}
+	got := StmtsToString(stripFinallyList(stmts))
+	want := "log(\"cleanup\");\n"
+	if got != want {
+		t.Fatalf("stripped finally = %q, want %q", got, want)
+	}
+}
+
+func TestDropDuplicateFinallyNormalizesTempWrappers(t *testing.T) {
+	cleanup := &Call{Callee: varExpr("log"), Args: []Expr{stringExpr("cleanup")}}
+	finally := []Stmt{&ExprStmt{Value: cleanup}}
+	body := []Stmt{
+		&Let{Name: "v4", Decl: true, Value: intExpr(1)},
+		&Let{Name: "$t7", Decl: true, Value: cleanup},
+	}
+	got := StmtsToString(dropDuplicateFinally(body, finally))
+	if want := "let v4 = 1;\n"; got != want {
+		t.Fatalf("duplicate finally not removed: %q, want %q", got, want)
+	}
+	keep := []Stmt{
+		&Let{Name: "v4", Value: intExpr(1)},
+		&Let{Name: "$t7", Decl: true, Value: &Call{Callee: varExpr("log"), Args: []Expr{stringExpr("other")}}},
+	}
+	if out := StmtsToString(dropDuplicateFinally(keep, finally)); out != StmtsToString(keep) {
+		t.Fatalf("non-matching trailing call was removed: %q", out)
+	}
+
+	// The compiler also inlines the cleanup before an early return inside the
+	// protected body. Staging register stores in the extracted finalizer must
+	// not hide that duplicate.
+	withStaging := []Stmt{
+		&Let{Name: "v5", Decl: true, Value: undefinedExpr()},
+		&Let{Name: "$t1", Decl: true, Value: cleanup},
+		&Assign{Target: varExpr("v5"), Value: varExpr("$acc0")},
+		&Assign{Target: varExpr("v7"), Value: varExpr("log")},
+	}
+	branch := []Stmt{
+		&Let{Name: "$t3", Decl: true, Value: cleanup},
+		&Return{Value: varExpr("$t2")},
+	}
+	outer := []Stmt{&If{Cond: varExpr("a3"), Then: branch}}
+	got = StmtsToString(dropDuplicateFinally(outer, withStaging))
+	want := "if (a3) {\n  return $t2;\n}\n"
+	if got != want {
+		t.Fatalf("inlined finally before return not removed: %q, want %q", got, want)
 	}
 }
 
