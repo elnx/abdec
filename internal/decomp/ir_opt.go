@@ -27,6 +27,9 @@ func irOptimize(meth *irMethod) {
 	// index, so materialization planning sees the same evaluation point.
 	markers := irPhiMarkers(meth)
 	irPropagateCopies(meth)
+	// Copy propagation rewrites operands without touching use lists, so
+	// rebuild them before dead elimination inspects them.
+	irRebuildUses(meth, markers)
 	irEliminateDead(meth)
 	irRebuildUses(meth, markers)
 }
@@ -127,17 +130,23 @@ func irEliminateDead(meth *irMethod) {
 		queue = append(queue, v)
 	}
 
-	// Roots: control-flow conditions and every instruction whose evaluation is
-	// observable (effect, or an ordered value such as a property/index read or
-	// a conversion).
+	// Roots: control-flow conditions, every instruction whose evaluation is
+	// observable (effect, or an ordered leaf such as a property/index read,
+	// lexical read or conversion), and operands of kept instructions. A
+	// binary/unary instruction whose result is only marked ordered because an
+	// operand is ordered is not itself a root: the ordered operand keeps its
+	// own evaluation alive, and an unused wrapper can be dropped without
+	// dropping that evaluation.
 	for _, b := range meth.Blocks {
 		mark(b.Cond)
 		for _, in := range b.Insns {
 			if in == nil {
 				continue
 			}
-			if !in.effect && (in.result == nil || !irValueOrdered(in.result)) {
-				continue
+			if !in.effect {
+				if in.result == nil || !irValueOrdered(in.result) || irOrderedWrapper(in) {
+					continue
+				}
 			}
 			for _, a := range in.args {
 				mark(a)
@@ -165,7 +174,8 @@ func irEliminateDead(meth *irMethod) {
 	for _, b := range meth.Blocks {
 		keptInsns := b.Insns[:0]
 		for _, in := range b.Insns {
-			if in != nil && in.result != nil && !live[in.result] && irDeadRemovable(in) {
+			if in != nil && in.result != nil && !live[in.result] &&
+				(irDeadRemovable(in) || irDeadOrderedWrapperRemovable(in, live)) {
 				in.result.Def = nil
 				continue
 			}
@@ -219,6 +229,71 @@ func irDeadRemovable(in *irInsn) bool {
 		return false
 	}
 	return true
+}
+
+// irOrderedWrapper reports whether in only inherits its ordered flag from its
+// operands. Property/index reads, lexical loads and conversions have intrinsic
+// evaluation order and are not wrappers.
+func irOrderedWrapper(in *irInsn) bool {
+	if in == nil || in.effect || in.result == nil {
+		return false
+	}
+	if in.op != irOpBin && in.op != irOpUn {
+		return false
+	}
+	return irValueOrdered(in.result)
+}
+
+// irDeadOrderedWrapperRemovable reports whether an unused ordered binary/unary
+// wrapper can be deleted without losing the evaluation of its ordered
+// operands. It only accepts the wrapper when every ordered operand is still
+// read by a surviving instruction (an effect, a live value, or a non-removable
+// ordered instruction), so removing the wrapper cannot change materialization
+// or drop an observable read.
+func irDeadOrderedWrapperRemovable(in *irInsn, live map[*irValue]bool) bool {
+	if !irOrderedWrapper(in) {
+		return false
+	}
+	checked := false
+	for _, a := range in.args {
+		if !irValueOrdered(a) {
+			continue
+		}
+		checked = true
+		if !irValueHasSurvivingUseOtherThan(a, in, live) {
+			return false
+		}
+	}
+	if irValueOrdered(in.recv) {
+		checked = true
+		if !irValueHasSurvivingUseOtherThan(in.recv, in, live) {
+			return false
+		}
+	}
+	return checked
+}
+
+// irValueHasSurvivingUseOtherThan reports whether v is read by an instruction
+// that will remain after dead-value elimination, ignoring skip.
+func irValueHasSurvivingUseOtherThan(v *irValue, skip *irInsn, live map[*irValue]bool) bool {
+	if v == nil {
+		return false
+	}
+	for _, u := range v.Uses {
+		if u == nil || u == skip {
+			continue
+		}
+		if u.effect || u.op == irOpPhi {
+			return true
+		}
+		if u.result != nil && live[u.result] {
+			return true
+		}
+		if !irDeadRemovable(u) {
+			return true
+		}
+	}
+	return false
 }
 
 // irPhiRemovable reports whether a Phi with an unused result may be dropped. A

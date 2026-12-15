@@ -56,8 +56,11 @@ func cleanup(stmts []Stmt) []Stmt {
 		okInline := false
 		switch n := next.(type) {
 		case *Assign:
-			okInline = total == 1 && countUses(n, l.Name) == 1 &&
-				!conditionalUse(n.Target, l.Name) && !conditionalUse(n.Value, l.Name)
+			// Never substitute into the assignment target: a let-bound value
+			// is not a valid lvalue, and an object literal target would render
+			// as a block statement.
+			okInline = total == 1 && countUsesInExpr(n.Target, l.Name) == 0 &&
+				countUsesInExpr(n.Value, l.Name) == 1 && !conditionalUse(n.Value, l.Name)
 		case *ExprStmt:
 			okInline = total == 1 && countUses(n, l.Name) == 1 && !conditionalUse(n.Value, l.Name)
 		case *Return:
