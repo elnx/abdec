@@ -57,14 +57,18 @@ func (d *dctx) recoverFor(st Stmt, l *loop) Stmt {
 		return st
 	}
 	// Everything after the counter update must be a backedge materialization:
-	// a plain assignment to a register-sized temporary.
+	// a plain assignment to a register-sized temporary or a debug-named local
+	// holding a pure copy of loop state.
 	for _, s := range body[upd+1:] {
 		a, ok := s.(*Assign)
 		if !ok {
 			return st
 		}
 		tv, ok := a.Target.(*Var)
-		if !ok || tv.Name == loopVar || !forLooksLikeTemp(tv.Name) {
+		if !ok || tv.Name == loopVar {
+			return st
+		}
+		if !forLooksLikeTemp(tv.Name) && !forDroppableValue(a.Value) {
 			return st
 		}
 	}
@@ -110,11 +114,21 @@ func forFindUpdate(body []Stmt, condVars map[string]int) (int, string, bool) {
 		if !ok {
 			return 0, "", false
 		}
-		if _, inCond := condVars[tv.Name]; inCond && forExprUpdates(a.Value, tv.Name) {
-			return i, tv.Name, true
+		if _, inCond := condVars[tv.Name]; inCond {
+			if forExprUpdates(a.Value, tv.Name) {
+				return i, tv.Name, true
+			}
+			return 0, "", false
 		}
 		if !forLooksLikeTemp(tv.Name) {
-			return 0, "", false
+			// A debug-named local can also be the target of a backedge
+			// materialization copy (for example a loop-live value recorded
+			// under a source name). Moving a pure copy into the post clause
+			// preserves its position after the counter update as long as the
+			// loop has no continue, which the caller already checked.
+			if !forDroppableValue(a.Value) {
+				return 0, "", false
+			}
 		}
 	}
 	return 0, "", false

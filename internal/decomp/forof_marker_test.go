@@ -593,3 +593,66 @@ func TestForOfDropsStructuredBreakCloseGuard(t *testing.T) {
 		t.Fatalf("user .return() before break was dropped:\n%s", got)
 	}
 }
+
+func TestForOfDropsMarkerOnlyBreakCloseGuard(t *testing.T) {
+	proto := &forOfProtocol{temps: map[string]bool{"$it": true}}
+	raw := []Stmt{
+		&If{Cond: &Un{Op: "!!", X: varExpr("v14")}, Then: []Stmt{&Goto{Name: "$L34"}}},
+		&Comment{Text: "unstructured conditional jump: if ($it.return == undefined) goto block 34"},
+		&Label{Name: "$L34"},
+		&Break{},
+	}
+	if got := StmtsToString(forOfDropRawBreakCloseGuards(raw, proto)); got != "break;\n" {
+		t.Fatalf("marker-only raw break close guard = %q, want break", got)
+	}
+	reversed := append([]Stmt(nil), raw...)
+	reversed[1] = &Comment{Text: "unstructured conditional jump: if ($it.return === undefined) goto block 34"}
+	if got := StmtsToString(forOfDropRawBreakCloseGuards(reversed, proto)); got != "break;\n" {
+		t.Fatalf("reversed marker-only close guard = %q, want break", got)
+	}
+	// A shared label keeps the guard fail-closed.
+	shared := append([]Stmt{&Goto{Name: "$L34"}}, raw...)
+	if got := StmtsToString(forOfDropRawBreakCloseGuards(shared, proto)); !strings.Contains(got, "$L34:") || !strings.Contains(got, "return == undefined") {
+		t.Fatalf("shared label guard was dropped:\n%s", got)
+	}
+	// A user receiver in the diagnostic is not a iterator close guard.
+	user := append([]Stmt(nil), raw...)
+	user[1] = &Comment{Text: "unstructured conditional jump: if (obj.return == undefined) goto block 34"}
+	if got := StmtsToString(forOfDropRawBreakCloseGuards(user, proto)); !strings.Contains(got, "$L34:") || !strings.Contains(got, "obj.return") {
+		t.Fatalf("user receiver guard was dropped:\n%s", got)
+	}
+	// A guard not followed by break/continue stays fail-closed.
+	nonBreak := append([]Stmt(nil), raw...)
+	nonBreak[len(nonBreak)-1] = &Return{}
+	if got := StmtsToString(forOfDropRawBreakCloseGuards(nonBreak, proto)); !strings.Contains(got, "return == undefined") {
+		t.Fatalf("non-break guard was dropped:\n%s", got)
+	}
+
+	structured := []Stmt{
+		&If{
+			Cond: &Un{Op: "!", X: varExpr("v14")},
+			Then: []Stmt{&Comment{Text: "unstructured conditional jump: if ($it.return == undefined) goto block 34"}},
+		},
+		&Break{},
+	}
+	if got := StmtsToString(forOfDropBreakCloseGuards(structured, proto)); got != "break;\n" {
+		t.Fatalf("marker-only structured break close guard = %q, want break", got)
+	}
+	userStructured := []Stmt{
+		&If{
+			Cond: &Un{Op: "!", X: varExpr("v14")},
+			Then: []Stmt{&Comment{Text: "unstructured conditional jump: if (obj.return == undefined) goto block 34"}},
+		},
+		&Break{},
+	}
+	if got := StmtsToString(forOfDropBreakCloseGuards(userStructured, proto)); !strings.Contains(got, "obj.return") {
+		t.Fatalf("user receiver structured guard was dropped:\n%s", got)
+	}
+	nonBreakStructured := []Stmt{
+		structured[0],
+		&Return{},
+	}
+	if got := StmtsToString(forOfDropBreakCloseGuards(nonBreakStructured, proto)); !strings.Contains(got, "return == undefined") {
+		t.Fatalf("structured guard before non-break was dropped:\n%s", got)
+	}
+}

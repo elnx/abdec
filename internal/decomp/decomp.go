@@ -641,7 +641,7 @@ func (d *dctx) emitRange(lo, hi int, lp *loop) {
 			}
 			continue
 		}
-		if l := d.cfg.loops[i]; l != nil && l != lp && l.end <= hi && l.end > i {
+		if l := d.cfg.loops[i]; l != nil && l != lp && l.end > i && (l.end <= hi || d.loopCrossesSplitTry(l, hi)) {
 			d.emitLoop(l)
 			i = l.end
 			continue
@@ -793,7 +793,11 @@ func (d *dctx) emitConditional(b *block, i, hi int, lp *loop, last isa.Inst) int
 	// fallthrough stays in this range and the target is emitted by the
 	// enclosing walk or the coverage pass. An enclosing forward-conditional
 	// region also supplies the target's merged register/accumulator state.
-	if t > hi && f == i+1 && !isIteratorCloseGuard(cond) && (d.forwardExitFor(t) != nil || d.conditionalExitTarget(t) && d.ownedByEnclosingRange(t)) {
+	armJoin := -1
+	if t > hi && !guardArmCondUnsafe(cond) {
+		armJoin = d.guardArmJoin(i, t, f, hi)
+	}
+	if t > hi && armJoin < 0 && f == i+1 && !isIteratorCloseGuard(cond) && (d.forwardExitFor(t) != nil || d.conditionalExitTarget(t) && d.ownedByEnclosingRange(t)) {
 		var then []Stmt
 		if d.forwardExitFor(t) != nil {
 			then = d.forwardExitStmts(t)
@@ -811,6 +815,14 @@ func (d *dctx) emitConditional(b *block, i, hi int, lp *loop, last isa.Inst) int
 		}
 	}
 	if join <= i || join > hi || join > len(d.cfg.blocks) {
+		if armJoin < 0 && !guardArmCondUnsafe(cond) {
+			armJoin = d.guardArmJoin(i, t, f, hi)
+		}
+		if armJoin > i && armJoin <= len(d.cfg.blocks) {
+			join = armJoin
+		}
+	}
+	if join <= i || join > len(d.cfg.blocks) || (join > hi && join != armJoin) {
 		// No usable join: flushPath emits the condition and both successors.
 		return d.flushPath(cond, t, f, hi, lp)
 	}

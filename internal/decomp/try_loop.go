@@ -260,3 +260,45 @@ func (c *cfg) validateExceptionLoop(cand *loop, dom []bitset) *loop {
 	}
 	return &loop{header: header, latch: cand.latch, end: end, body: body}
 }
+
+// loopCrossesSplitTry reports whether a loop header inside the current
+// emission range extends past its boundary because emitTryBody split at a
+// nested try start inside the loop body. Loops whose body contains a try are
+// otherwise cut off at the nested range boundary, so their back edge is never
+// seen with loop context and the header condition collapses to constants plus
+// an unstructured goto. The expansion is allowed only when the boundary is a
+// pending try start whose protected range and handlers all lie inside the loop
+// span and the loop end stays within the enclosing emission range.
+func (d *dctx) loopCrossesSplitTry(l *loop, hi int) bool {
+	if d == nil || d.cfg == nil || l == nil || l.header < 0 || hi <= l.header || hi >= l.end || l.end > len(d.cfg.blocks) {
+		return false
+	}
+	if len(d.ranges) < 2 {
+		return false
+	}
+	outer := d.ranges[len(d.ranges)-2]
+	if l.header < outer.lo || l.end > outer.hi {
+		return false
+	}
+	for ti := range d.cfg.tries {
+		reg := &d.cfg.tries[ti]
+		if reg.blockStart != hi || d.tryEmitted[ti] || len(reg.catches) == 0 {
+			continue
+		}
+		if reg.blockEnd <= hi || reg.blockEnd > l.end {
+			continue
+		}
+		ok := true
+		for _, h := range reg.catches {
+			end := d.handlerEnd(h)
+			if h.start < hi || h.start >= l.end || end <= h.start || end > l.end {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return true
+		}
+	}
+	return false
+}

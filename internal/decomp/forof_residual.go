@@ -132,8 +132,10 @@ func forOfDropRawBreakCloseGuards(stmts []Stmt, proto *forOfProtocol) []Stmt {
 		}
 		labelIdx := -1
 		closeIdx := -1
+		nonComment := 0
 		bad := false
 		sawMarker := false
+		markerClose := false
 		for j := i + 1; j < len(stmts); j++ {
 			if l, ok := stmts[j].(*Label); ok && l.Name == g.Name {
 				labelIdx = j
@@ -142,10 +144,13 @@ func forOfDropRawBreakCloseGuards(stmts []Stmt, proto *forOfProtocol) []Stmt {
 			if c, ok := stmts[j].(*Comment); ok {
 				if strings.HasPrefix(c.Text, "unstructured conditional jump") {
 					sawMarker = true
+					if forOfMarkerCloseGuard(proto, c.Text) {
+						markerClose = true
+					}
 				}
 				continue
 			}
-			if closeIdx >= 0 {
+			if nonComment > 0 {
 				bad = true
 				break
 			}
@@ -160,8 +165,9 @@ func forOfDropRawBreakCloseGuards(stmts []Stmt, proto *forOfProtocol) []Stmt {
 				break
 			}
 			closeIdx = j
+			nonComment++
 		}
-		if bad || labelIdx < 0 || closeIdx < 0 || !sawMarker {
+		if bad || labelIdx < 0 || !sawMarker || closeIdx < 0 && !markerClose {
 			continue
 		}
 		next := -1
@@ -279,10 +285,14 @@ func forOfBreakCloseGuard(x *If, proto *forOfProtocol) bool {
 	}
 	var recv Expr
 	sawMarker := false
+	markerClose := false
 	for _, s := range x.Then {
 		if c, ok := s.(*Comment); ok {
 			if strings.HasPrefix(c.Text, "unstructured conditional jump") {
 				sawMarker = true
+				if forOfMarkerCloseGuard(proto, c.Text) {
+					markerClose = true
+				}
 			}
 			continue
 		}
@@ -295,8 +305,13 @@ func forOfBreakCloseGuard(x *If, proto *forOfProtocol) bool {
 		}
 		recv = obj
 	}
-	if recv == nil || !sawMarker {
+	if !sawMarker {
 		return false
+	}
+	if recv == nil {
+		// The close call itself may have been elided with the close protocol;
+		// the diagnostic still names the guarded iterator temporary.
+		return markerClose
 	}
 	v, ok := recv.(*Var)
 	if !ok || !proto.tempName(v.Name) {
@@ -2144,4 +2159,33 @@ func forOfPromoteLoopBinding(body []Stmt, elem string) (string, []Stmt, bool) {
 		return e
 	})
 	return name, rest, true
+}
+
+// forOfMarkerCloseGuard reports whether a conditional-jump diagnostic names
+// the compiler's iterator-close guard. closeGuardComment handles the canonical
+// `undefined == recv.return` orientation and the dead literal flag; reversed
+// comparisons (`recv.return == undefined`) are also emitted for spilled
+// iterator receivers, so accept them only when the receiver is a proven
+// iterator temporary.
+func forOfMarkerCloseGuard(proto *forOfProtocol, text string) bool {
+	if proto.closeGuardComment(text) {
+		return true
+	}
+	cond, ok := forOfMarkerGuardCond(text)
+	if !ok {
+		return false
+	}
+	for _, op := range []string{" == undefined", " === undefined"} {
+		rest, ok := strings.CutSuffix(cond, op)
+		if !ok {
+			continue
+		}
+		rest = strings.TrimSpace(rest)
+		if !strings.HasSuffix(rest, ".return") {
+			return false
+		}
+		recv := strings.TrimSpace(strings.TrimSuffix(rest, ".return"))
+		return recv != "" && proto.tempName(recv)
+	}
+	return false
 }
