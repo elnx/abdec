@@ -33,10 +33,14 @@ type irValue struct {
 	identity bool
 
 	// Code generation state. A materialized value has been assigned a
-	// compiler temporary name.
-	materialize bool
-	name        string
-	hasName     bool
+	// compiler temporary name. prefName is the stable debug-info name of the
+	// register this value is stored into; it is promoted to name only when
+	// materialization planning proves it unique and safe.
+	materialize  bool
+	name         string
+	hasName      bool
+	prefName     string
+	prefConflict bool
 }
 
 // irPhi merges one register or the accumulator at a join block. Incoming has

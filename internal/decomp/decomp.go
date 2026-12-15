@@ -106,6 +106,13 @@ type dctx struct {
 	// debug holds the stable source name and type of local registers recovered
 	// from the method's debug info; see debug_names.go.
 	debug *debugLocals
+	// scopeSeq, scopeStack and scopeDecls track which statement-list scopes a
+	// declaration is visible in during legacy emission, so debug-name adoption
+	// never assigns through a declaration that lives in a sibling or already
+	// closed block; see debug_rename.go.
+	scopeSeq   int
+	scopeStack []int
+	scopeDecls map[string][]int
 	// flow is the shared liveness model, built on the first query. It decides
 	// which merged registers and accumulator a join still observes.
 	flow *dataflow
@@ -209,6 +216,9 @@ func newDctx(f *abc.File, m *abc.Method) *dctx {
 		localNames:    localNames,
 		exportNames:   collectExportNames(f, m),
 		debug:         buildDebugLocals(m, debugReservedNames(moduleName, localNames)),
+		scopeSeq:      1,
+		scopeStack:    []int{0},
+		scopeDecls:    map[string][]int{},
 	}
 }
 
@@ -333,6 +343,7 @@ func (d *dctx) setLet(name string, e Expr) {
 		return
 	}
 	d.declare(name)
+	d.recordScopeDecl(name)
 	d.emit(&Let{Name: name, Value: e, Decl: true})
 }
 
@@ -398,6 +409,9 @@ func (d *dctx) reg(r uint32) Expr {
 
 func (d *dctx) setReg(r uint32, e Expr) {
 	d.trackGeneratorRegWrite(r, e)
+	if d.adoptDebugName(r, e) {
+		return
+	}
 	d.env.reg[r] = e
 }
 
@@ -812,6 +826,8 @@ func (d *dctx) captureBranch(regs map[uint32]bool, accName string, base *env, fn
 	d.env = base.clone()
 	saved := d.stmts
 	d.stmts = nil
+	d.pushScope()
+	defer d.popScope()
 	fn()
 	if !endsTerminal(d.stmts) {
 		for _, rr := range scope(regs) {
@@ -1135,6 +1151,8 @@ func scope(regs map[uint32]bool) []uint32 {
 func (d *dctx) capture(f func()) []Stmt {
 	saved := d.stmts
 	d.stmts = nil
+	d.pushScope()
+	defer d.popScope()
 	f()
 	out := d.stmts
 	d.stmts = saved

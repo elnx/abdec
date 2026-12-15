@@ -144,7 +144,7 @@ func TestGeneratorMethodLowersYields(t *testing.T) {
 
 func TestGeneratorOrdinaryMethodUnchanged(t *testing.T) {
 	got := decompileGeneratorFixture(t, "#*#f")
-	if want := "return gen().next();\n"; got != want {
+	if want := "let x = gen();\nreturn x.next();\n"; got != want {
 		t.Fatalf("statements = %q, want %q", got, want)
 	}
 	for _, marker := range []string{"$resume", "$resumeMode", "yield", "await"} {

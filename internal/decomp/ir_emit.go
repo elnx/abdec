@@ -60,6 +60,7 @@ func emitIR(d *dctx, meth *irMethod) bool {
 	}
 	e.planPhiNames()
 	e.planLexDecls()
+	irPlanDebugNames(d, meth)
 	if d.cfg != nil && d.regions != nil && len(meth.Blocks) == len(d.cfg.blocks) {
 		e.planPhiSeeds(d.regions)
 		return e.emitRegion(d.regions, len(meth.Blocks))
@@ -306,6 +307,9 @@ func (e *irEmitter) materialize(in *irInsn) {
 	}
 	expr := e.valueExpr(in)
 	name := e.d.temp()
+	if p := v.prefName; p != "" && !e.d.decls[p] && !e.d.need[p] {
+		name = p
+	}
 	v.name = name
 	v.hasName = true
 	e.d.setLet(name, expr)

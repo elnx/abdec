@@ -550,6 +550,7 @@ func (l *irLifter) copyReg(r uint32, src *irValue) *irValue {
 		l.d.used[r] = true
 	} else {
 		v.ordered = src.ordered
+		l.noteDebugRegister(r, src)
 	}
 	l.bind(in, v)
 	l.regs[r] = v
