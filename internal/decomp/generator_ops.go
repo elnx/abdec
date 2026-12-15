@@ -12,6 +12,11 @@ import (
 const (
 	generatorResumeValue = "$resume"
 	generatorResumeMode  = "$resumeMode"
+	// generatorIterResultPending marks a suspension that the compiler wrapped
+	// with createiterresultobj, i.e. a source-level yield. It lets an
+	// undefined value stay visible as `yield undefined` while the unmarked
+	// undefined suspension used to prime the generator object is still dropped.
+	generatorIterResultPending = "\x00iterresult"
 )
 
 // execGeneratorOp handles generator/async state-machine opcodes:
@@ -52,6 +57,7 @@ func (d *dctx) execGeneratorOp(in *isa.Inst) bool {
 		} else {
 			d.setAcc(undefinedExpr())
 		}
+		d.generatorPending = generatorIterResultPending
 		return true
 	case "setgeneratorstate":
 		// Internal lifecycle marker; no user-visible effect.
@@ -97,6 +103,7 @@ func (d *dctx) nextGeneratorVar(prefix string) string {
 // The value delivered on resumption comes from resumegenerator, so acc is reset
 // to undefined after the suspension.
 func (d *dctx) suspendGenerator(in *isa.Inst) {
+	iterResult := d.generatorPending == generatorIterResultPending
 	d.generatorPending = ""
 	value := d.suspendGeneratorValue(in)
 	switch v := value.(type) {
@@ -109,7 +116,7 @@ func (d *dctx) suspendGenerator(in *isa.Inst) {
 	case *ProtocolExpr:
 		// Typed compiler intrinsic; same as Raw, consume as a no-op.
 	default:
-		if c, ok := value.(*Const); ok && c.Text == "undefined" {
+		if c, ok := value.(*Const); ok && c.Text == "undefined" && !iterResult {
 			break
 		}
 		name := d.nextGeneratorVar("$resume")
@@ -124,12 +131,12 @@ func (d *dctx) suspendGenerator(in *isa.Inst) {
 // resumption after a dropped undefined suspension), the stable $resume marker
 // is kept so unusual or deprecated shapes remain explicit.
 func (d *dctx) resumeGenerator() {
-	if d.generatorPending != "" {
-		name := d.generatorPending
+	if name := d.generatorPending; name != "" && name != generatorIterResultPending {
 		d.generatorPending = ""
 		d.setAcc(varExpr(name))
 		return
 	}
+	d.generatorPending = ""
 	d.need[generatorResumeValue] = true
 	d.setAcc(varExpr(generatorResumeValue))
 }
@@ -221,46 +228,154 @@ func (d *dctx) pruneGeneratorGuards(stmts []Stmt) []Stmt {
 // a fresh `$resumeN`, which is exactly what a suspension whose result is used
 // needs; for a discarded result the same statement renders as a bare yield.
 // The read set is computed once over the whole method, because a resumed value
-// bound in a nested block can be read after it.
+// bound in a nested block can be read after it. Raw expression text is included
+// because it renders verbatim and can mention the local without a Var node.
 func pruneUnusedResumeLets(stmts []Stmt) []Stmt {
-	reads := map[string]int{}
-	for _, s := range stmts {
-		collectUses(s, reads)
-	}
-	raw := identTokens(rawText(stmts))
-	return pruneResumeLetsList(stmts, reads, raw)
+	refs := generatorBodyRefs(stmts)
+	return pruneResumeLetsList(stmts, refs)
 }
 
-func pruneResumeLetsList(stmts []Stmt, reads map[string]int, raw []string) []Stmt {
+// generatorBodyRefs collects every identifier mentioned by the statement tree
+// that can refer to a local. Unlike the generic cleanup use counter it walks
+// Cast nodes and raw expression text, so a resumed value nested in a cast or an
+// unresolved intrinsic is never pruned from under its read.
+func generatorBodyRefs(stmts []Stmt) map[string]bool {
+	refs := map[string]bool{}
+	var walkExpr func(Expr)
+	walkExpr = func(e Expr) {
+		switch x := e.(type) {
+		case nil, *Const:
+		case *Var:
+			refs[x.Name] = true
+		case *Raw:
+			for _, tok := range identTokens(x.Text) {
+				refs[tok] = true
+			}
+		case *Prop:
+			walkExpr(x.Obj)
+		case *Index:
+			walkExpr(x.Obj)
+			walkExpr(x.Idx)
+		case *Call:
+			walkExpr(x.Callee)
+			for _, a := range x.Args {
+				walkExpr(a)
+			}
+		case *New:
+			walkExpr(x.Callee)
+			for _, a := range x.Args {
+				walkExpr(a)
+			}
+		case *Bin:
+			walkExpr(x.L)
+			walkExpr(x.R)
+		case *Un:
+			walkExpr(x.X)
+		case *Ternary:
+			walkExpr(x.Cond)
+			walkExpr(x.Then)
+			walkExpr(x.Else)
+		case *ObjectLit:
+			for _, f := range x.Fields {
+				walkExpr(f.Value)
+			}
+		case *ArrayLit:
+			for _, el := range x.Elems {
+				walkExpr(el)
+			}
+		case *Await:
+			walkExpr(x.X)
+		case *Cast:
+			walkExpr(x.X)
+		case *ProtocolExpr:
+			walkExpr(x.Target)
+		}
+	}
+	walk := func(list []Stmt) {}
+	walk = func(list []Stmt) {
+		for _, s := range list {
+			switch x := s.(type) {
+			case *Let:
+				walkExpr(x.Value)
+			case *Assign:
+				walkExpr(x.Target)
+				walkExpr(x.Value)
+			case *ExprStmt:
+				walkExpr(x.Value)
+			case *Return:
+				walkExpr(x.Value)
+			case *Throw:
+				walkExpr(x.Value)
+			case *If:
+				walkExpr(x.Cond)
+				walk(x.Then)
+				walk(x.Else)
+			case *While:
+				walkExpr(x.Cond)
+				walk(x.Body)
+			case *DoWhile:
+				walk(x.Body)
+				walkExpr(x.Cond)
+			case *For:
+				walk(x.Init)
+				walkExpr(x.Cond)
+				walk(x.Post)
+				walk(x.Body)
+			case *ForOf:
+				walkExpr(x.Iterable)
+				walk(x.Body)
+			case *Switch:
+				walkExpr(x.Discriminant)
+				for _, c := range x.Cases {
+					walkExpr(c.Value)
+					walk(c.Body)
+				}
+			case *Try:
+				walk(x.Body)
+				for _, c := range x.Catches {
+					walk(c.Body)
+				}
+				walk(x.Finally)
+			case *RawStmt:
+				for _, tok := range identTokens(x.Text) {
+					refs[tok] = true
+				}
+			}
+		}
+	}
+	walk(stmts)
+	return refs
+}
+
+func pruneResumeLetsList(stmts []Stmt, refs map[string]bool) []Stmt {
 	out := make([]Stmt, 0, len(stmts))
 	for _, s := range stmts {
 		switch x := s.(type) {
 		case *If:
-			x.Then = pruneResumeLetsList(x.Then, reads, raw)
-			x.Else = pruneResumeLetsList(x.Else, reads, raw)
+			x.Then = pruneResumeLetsList(x.Then, refs)
+			x.Else = pruneResumeLetsList(x.Else, refs)
 		case *While:
-			x.Body = pruneResumeLetsList(x.Body, reads, raw)
+			x.Body = pruneResumeLetsList(x.Body, refs)
 		case *DoWhile:
-			x.Body = pruneResumeLetsList(x.Body, reads, raw)
+			x.Body = pruneResumeLetsList(x.Body, refs)
 		case *For:
-			x.Init = pruneResumeLetsList(x.Init, reads, raw)
-			x.Post = pruneResumeLetsList(x.Post, reads, raw)
-			x.Body = pruneResumeLetsList(x.Body, reads, raw)
+			x.Init = pruneResumeLetsList(x.Init, refs)
+			x.Post = pruneResumeLetsList(x.Post, refs)
+			x.Body = pruneResumeLetsList(x.Body, refs)
 		case *ForOf:
-			x.Body = pruneResumeLetsList(x.Body, reads, raw)
+			x.Body = pruneResumeLetsList(x.Body, refs)
 		case *Switch:
 			for i := range x.Cases {
-				x.Cases[i].Body = pruneResumeLetsList(x.Cases[i].Body, reads, raw)
+				x.Cases[i].Body = pruneResumeLetsList(x.Cases[i].Body, refs)
 			}
 		case *Try:
-			x.Body = pruneResumeLetsList(x.Body, reads, raw)
+			x.Body = pruneResumeLetsList(x.Body, refs)
 			for i := range x.Catches {
-				x.Catches[i].Body = pruneResumeLetsList(x.Catches[i].Body, reads, raw)
+				x.Catches[i].Body = pruneResumeLetsList(x.Catches[i].Body, refs)
 			}
-			x.Finally = pruneResumeLetsList(x.Finally, reads, raw)
+			x.Finally = pruneResumeLetsList(x.Finally, refs)
 		case *Let:
-			if isResumeResultName(x.Name) && x.Value != nil && reads[x.Name] == 0 &&
-				!slices.Contains(raw, x.Name) {
+			if isResumeResultName(x.Name) && x.Value != nil && !refs[x.Name] {
 				out = append(out, &ExprStmt{Value: x.Value})
 				continue
 			}
@@ -431,6 +546,10 @@ func exprHasAwait(e Expr) bool {
 		return false
 	case *Await:
 		return true
+	case *Cast:
+		return exprHasAwait(x.X)
+	case *ProtocolExpr:
+		return exprHasAwait(x.Target)
 	case *Prop:
 		return exprHasAwait(x.Obj)
 	case *Index:

@@ -554,3 +554,109 @@ func TestAsyncRejectWrapperElided(t *testing.T) {
 		t.Fatalf("await/return path was lost:\n%s", got)
 	}
 }
+
+func TestIterResultPreservesUndefinedYield(t *testing.T) {
+	d := newTestDctx()
+	d.env.reg[1] = undefinedExpr()
+	d.env.reg[2] = boolExpr(false)
+	if !d.execGeneratorOp(testInst(0x00b2, regOperand(1), regOperand(2))) {
+		t.Fatal("createiterresultobj not handled")
+	}
+	if !d.execGeneratorOp(testInst(0x00c3, regOperand(3))) {
+		t.Fatal("suspendgenerator not handled")
+	}
+	got := StmtsToString(d.stmts)
+	if want := "let $resume0 = yield undefined;\n"; got != want {
+		t.Fatalf("statements = %q, want %q", got, want)
+	}
+	if d.generatorPending != "$resume0" {
+		t.Fatalf("pending = %q, want $resume0", d.generatorPending)
+	}
+	if got, want := StmtsToString(pruneUnusedResumeLets(d.stmts)), "yield undefined;\n"; got != want {
+		t.Fatalf("pruned statements = %q, want %q", got, want)
+	}
+	d.execGeneratorOp(testInst(0x00bf))
+	if got, want := exprString(d.acc()), "$resume0"; got != want {
+		t.Fatalf("resumed acc = %s, want %s", got, want)
+	}
+}
+
+func TestIterResultMarkerDoesNotLeakIntoResume(t *testing.T) {
+	d := newTestDctx()
+	d.execGeneratorOp(testInst(0x00b2, regOperand(1), regOperand(2)))
+	d.execGeneratorOp(testInst(0x00bf))
+	if got, want := exprString(d.acc()), "$resume"; got != want {
+		t.Fatalf("acc = %s, want %s", got, want)
+	}
+	if !d.need[generatorResumeValue] {
+		t.Fatal("fallback $resume marker was not declared")
+	}
+	if d.generatorPending != "" {
+		t.Fatalf("pending = %q, want empty", d.generatorPending)
+	}
+}
+
+func TestPruneUnusedResumeLetsKeepsCastAndRawExprReads(t *testing.T) {
+	t.Run("cast", func(t *testing.T) {
+		stmts := []Stmt{
+			&Let{Name: "$resume0", Decl: true, Value: &Un{Op: "yield ", X: varExpr("a")}},
+			&Return{Value: &Cast{X: varExpr("$resume0"), Type: "T"}},
+		}
+		got := StmtsToString(pruneUnusedResumeLets(stmts))
+		if !strings.Contains(got, "let $resume0 = yield a;") {
+			t.Fatalf("cast-read resume value was pruned:\n%s", got)
+		}
+	})
+	t.Run("raw expression", func(t *testing.T) {
+		stmts := []Stmt{
+			&Let{Name: "$resume0", Decl: true, Value: &Un{Op: "yield ", X: varExpr("a")}},
+			&ExprStmt{Value: &Raw{Text: "use($resume0)"}},
+		}
+		got := StmtsToString(pruneUnusedResumeLets(stmts))
+		if !strings.Contains(got, "let $resume0 = yield a;") {
+			t.Fatalf("raw-expression-read resume value was pruned:\n%s", got)
+		}
+	})
+}
+
+func TestExprHasAwaitWalksCastAndProtocol(t *testing.T) {
+	await := &Await{X: &Call{Callee: varExpr("foo")}}
+	if !exprHasAwait(&Cast{X: await, Type: "T"}) {
+		t.Fatal("await inside Cast was not detected")
+	}
+	if !exprHasAwait(&ProtocolExpr{Target: await}) {
+		t.Fatal("await inside ProtocolExpr was not detected")
+	}
+	stmts := []Stmt{&Let{Name: "x", Value: &Cast{X: await, Type: "T"}}}
+	if !stmtsHaveAwait(stmts) {
+		t.Fatal("statement with cast-wrapped await was not detected")
+	}
+}
+
+func TestFinishGeneratorRemovesGuardsInFinallyAndSwitch(t *testing.T) {
+	guard := func() Stmt {
+		return &If{Cond: resumeModeCondition("==", 1, true), Then: []Stmt{&Throw{Value: varExpr("$resume")}}}
+	}
+	keep := &ExprStmt{Value: varExpr("keep")}
+	stmts := []Stmt{
+		&Try{Body: []Stmt{keep}, Finally: []Stmt{guard(), keep}},
+		&Switch{Discriminant: varExpr("x"), Cases: []SwitchCase{
+			{Value: intExpr(1), Body: []Stmt{guard(), keep}},
+			{Body: []Stmt{guard()}},
+		}},
+	}
+	d := newTestDctx()
+	d.need[generatorResumeValue] = true
+	d.need[generatorResumeMode] = true
+	got := d.finishGenerator(stmts)
+	text := StmtsToString(got)
+	if mentionsIdent(text, generatorResumeValue) || mentionsIdent(text, generatorResumeMode) {
+		t.Fatalf("nested finally/switch guard leaked:\n%s", text)
+	}
+	if strings.Count(text, "keep;") != 3 {
+		t.Fatalf("real statements were lost:\n%s", text)
+	}
+	if len(d.need) != 0 {
+		t.Fatalf("dangling declarations: %v", d.need)
+	}
+}
