@@ -1,0 +1,713 @@
+package decomp
+
+import (
+	"maps"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+
+	"github.com/elnx/abdec/internal/abc"
+)
+
+const (
+	// maxTypeInferDepth bounds recursive expression and type-text analysis so
+	// pathological input cannot exhaust the stack.
+	maxTypeInferDepth = 16
+	// maxTypeInferPasses bounds the declaration-type fixpoint. Every pass can
+	// resolve one link of a Var-to-Var assignment chain.
+	maxTypeInferPasses = 32
+)
+
+// inferDeclTypes infers a conservative ArkTS declaration type for the locals in
+// decls. The returned map only holds names whose type could be determined; a
+// missing entry, or an empty value, means unknown and the renderer should fall
+// back to "any".
+//
+// Types come from three sources: debug local types, the method prototype, and
+// assignments to the declared names. All observations are merged by equality:
+// agreeing observations keep the type, disagreeing observations leave the name
+// unknown. A declaration is never given a guessed union type, and an assignment
+// whose value cannot be typed makes the declaration unknown because the
+// variable's type is no longer provable.
+func inferDeclTypes(f *abc.File, m *abc.Method, stmts []Stmt, decls []string) map[string]string {
+	ti := &typeInfer{f: f, m: m, decls: make(map[string]bool, len(decls))}
+	order := make([]string, 0, len(decls))
+	for _, name := range decls {
+		if name == "" || ti.decls[name] {
+			continue
+		}
+		ti.decls[name] = true
+		order = append(order, name)
+	}
+	if len(order) == 0 {
+		return nil
+	}
+	base := ti.seeds()
+	cur := make(map[string]string, len(base))
+	maps.Copy(cur, base)
+	passes := min(len(order)+2, maxTypeInferPasses)
+	converged := false
+	for range passes {
+		ti.types = cur
+		ti.acc = make(map[string]*typeAccum, len(order))
+		ti.collect(stmts)
+		changed := false
+		next := make(map[string]string, len(order))
+		for _, name := range order {
+			typ := mergeObserved(base[name], ti.acc[name])
+			if typ != cur[name] {
+				changed = true
+			}
+			if typ != "" {
+				next[name] = typ
+			}
+		}
+		cur = next
+		if !changed {
+			converged = true
+			break
+		}
+	}
+	if !converged {
+		// The assignment walk did not settle; keep only the independently
+		// sourced seeds instead of reporting a half-converged guess.
+		return base
+	}
+	if len(cur) == 0 {
+		return nil
+	}
+	return cur
+}
+
+// typeAccum merges type observations for one declaration. An unknown or
+// conflicting observation makes the result unknown for good.
+type typeAccum struct {
+	typ     string
+	unknown bool
+}
+
+func (a *typeAccum) observe(typ string) {
+	if typ == "" {
+		a.unknown = true
+		return
+	}
+	switch {
+	case a.typ == "":
+		a.typ = typ
+	case a.typ != typ:
+		a.unknown = true
+	}
+}
+
+func (a *typeAccum) result() string {
+	if a == nil || a.unknown {
+		return ""
+	}
+	return a.typ
+}
+
+// mergeObserved merges the seed type with the assignments seen in one pass.
+func mergeObserved(seed string, a *typeAccum) string {
+	if a == nil {
+		return seed
+	}
+	if a.unknown {
+		return ""
+	}
+	if a.typ == "" {
+		return seed
+	}
+	if seed == "" || seed == a.typ {
+		return a.typ
+	}
+	return ""
+}
+
+// typeInfer resolves the type of expressions and assignment targets for one
+// method. It is created per call and is not safe for concurrent use; the
+// per-file class index it consults is shared and read-only.
+type typeInfer struct {
+	f     *abc.File
+	m     *abc.Method
+	decls map[string]bool
+	// types holds the types converged so far, used to resolve Var operands.
+	types map[string]string
+	acc   map[string]*typeAccum
+
+	thisDone bool
+	thisCls  *abc.Class
+}
+
+// seeds collects independently sourced declaration types: debug local types
+// and prototype parameter types. Conflicting sources drop the seed.
+func (c *typeInfer) seeds() map[string]string {
+	acc := make(map[string]*typeAccum)
+	add := func(name, typ string) {
+		if typ == "" || !c.decls[name] {
+			return
+		}
+		a := acc[name]
+		if a == nil {
+			a = &typeAccum{}
+			acc[name] = a
+		}
+		a.observe(typ)
+	}
+	c.addDebugSeeds(add)
+	c.addProtoSeeds(add)
+	out := make(map[string]string, len(acc))
+	for name, a := range acc {
+		if typ := a.result(); typ != "" {
+			out[name] = typ
+		}
+	}
+	return out
+}
+
+// addDebugSeeds uses the debug local table. A decl matches a local by name, or
+// by frame register when the decl still carries its compiler name (vN/aN). A
+// type is used only when every live range of the matched variable agrees.
+func (c *typeInfer) addDebugSeeds(add func(string, string)) {
+	if c.m == nil || c.m.DebugInfo == nil || len(c.m.DebugInfo.Locals) == 0 {
+		return
+	}
+	locals := c.m.DebugInfo.Locals
+	byName := make(map[string][]int, len(locals))
+	byReg := make(map[int32][]int, len(locals))
+	for i := range locals {
+		lv := &locals[i]
+		byReg[lv.Register] = append(byReg[lv.Register], i)
+		if lv.Name == "" {
+			continue
+		}
+		byName[lv.Name] = append(byName[lv.Name], i)
+		if name := sanitizeMember(lv.Name); name != lv.Name {
+			byName[name] = append(byName[name], i)
+		}
+	}
+	for name := range c.decls {
+		for _, i := range byName[name] {
+			add(name, seedType(locals[i].Type))
+		}
+		if reg, ok := declRegister(c.m, name); ok {
+			for _, i := range byReg[int32(reg)] {
+				add(name, seedType(locals[i].Type))
+			}
+		}
+	}
+}
+
+// addProtoSeeds maps prototype parameter types by argument index. Parameter
+// names from debug info are used as well when their index lines up.
+func (c *typeInfer) addProtoSeeds(add func(string, string)) {
+	if c.m == nil || c.m.Proto == nil {
+		return
+	}
+	params := c.m.Proto.Params
+	names := c.m.ParamNames()
+	for i, raw := range params {
+		typ := seedType(raw)
+		if typ == "" {
+			continue
+		}
+		add(argVarName(i), typ)
+		if i < len(names) {
+			add(names[i], typ)
+		}
+	}
+}
+
+// collect records assignment observations from stmts. Branches are merged by
+// the typeAccum equality rule, so a name assigned the same type on every path
+// keeps that type and any disagreement leaves it unknown.
+func (c *typeInfer) collect(stmts []Stmt) {
+	for _, s := range stmts {
+		switch x := s.(type) {
+		case *Let:
+			c.observe(x.Name, x.Value)
+		case *Assign:
+			if v, ok := x.Target.(*Var); ok {
+				c.observe(v.Name, x.Value)
+			}
+		case *If:
+			c.collect(x.Then)
+			c.collect(x.Else)
+		case *While:
+			c.collect(x.Body)
+		case *DoWhile:
+			c.collect(x.Body)
+		case *For:
+			c.collect(x.Init)
+			c.collect(x.Post)
+			c.collect(x.Body)
+		case *ForOf:
+			c.collect(x.Body)
+		case *Switch:
+			for _, cs := range x.Cases {
+				c.collect(cs.Body)
+			}
+		case *Try:
+			c.collect(x.Body)
+			for _, cs := range x.Catches {
+				c.collect(cs.Body)
+			}
+			c.collect(x.Finally)
+		}
+	}
+}
+
+func (c *typeInfer) observe(name string, value Expr) {
+	if value == nil || !c.decls[name] {
+		return
+	}
+	if v, ok := value.(*Var); ok && v.Name == name {
+		// A self assignment does not change the type.
+		return
+	}
+	a := c.acc[name]
+	if a == nil {
+		a = &typeAccum{}
+		c.acc[name] = a
+	}
+	a.observe(c.exprType(value, 0))
+}
+
+// exprType returns the source type of e, or "" when it cannot be proven.
+func (c *typeInfer) exprType(e Expr, depth int) string {
+	if e == nil || depth > maxTypeInferDepth {
+		return ""
+	}
+	switch x := e.(type) {
+	case *Const:
+		return constType(x.Text)
+	case *Var:
+		return c.types[x.Name]
+	case *ArrayLit:
+		return "any[]"
+	case *ObjectLit:
+		return "Record<string, any>"
+	case *New:
+		return newType(x)
+	case *Call:
+		return callType(x)
+	case *Bin:
+		return c.binType(x, depth)
+	case *Un:
+		return unaryType(x.Op)
+	case *Ternary:
+		return mergeTypes(c.exprType(x.Then, depth+1), c.exprType(x.Else, depth+1))
+	case *Prop:
+		return c.propType(x, depth)
+	}
+	return ""
+}
+
+// mergeTypes merges two alternative expression types. Only an identical type
+// is kept; any other combination is unknown.
+func mergeTypes(a, b string) string {
+	if a == "" || b == "" || a != b {
+		return ""
+	}
+	return a
+}
+
+// constType maps a literal's rendered text to its type.
+func constType(text string) string {
+	switch text {
+	case "true", "false":
+		return "boolean"
+	case "null", "undefined":
+		return "any"
+	}
+	if text == "" {
+		return ""
+	}
+	switch text[0] {
+	case '"', '\'', '`':
+		return "string"
+	}
+	if isNumericText(text) {
+		return "number"
+	}
+	return ""
+}
+
+func isNumericText(s string) bool {
+	if s == "" {
+		return false
+	}
+	if _, err := strconv.ParseUint(s, 0, 64); err == nil {
+		return true
+	}
+	if _, err := strconv.ParseInt(s, 0, 64); err == nil {
+		return true
+	}
+	_, err := strconv.ParseFloat(s, 64)
+	return err == nil
+}
+
+// newType maps a construction to the constructed class. Register and synthetic
+// callee names are not classes and are rejected.
+func newType(n *New) string {
+	switch callee := n.Callee.(type) {
+	case *Var:
+		return constructedType(callee.Name)
+	case *Prop:
+		return constructedType(callee.Name)
+	}
+	return ""
+}
+
+func constructedType(name string) string {
+	if name == "" || isRegisterName(name) || isArgRegisterName(name) || strings.HasPrefix(name, "$") {
+		return ""
+	}
+	if !validIdent(name) || isReservedWord(name) {
+		return ""
+	}
+	return name
+}
+
+// callType recognises the primitive conversion calls.
+func callType(c *Call) string {
+	v, ok := c.Callee.(*Var)
+	if !ok {
+		return ""
+	}
+	switch v.Name {
+	case "String":
+		return "string"
+	case "Number":
+		return "number"
+	case "Boolean":
+		return "boolean"
+	}
+	return ""
+}
+
+func (c *typeInfer) binType(x *Bin, depth int) string {
+	switch x.Op {
+	case "*", "/", "%", "**", "-", "&", "|", "^", "<<", ">>", ">>>":
+		return "number"
+	case "+":
+		// "+" concatenates when either side is known to be a string;
+		// otherwise it is numeric addition.
+		if c.exprType(x.L, depth+1) == "string" || c.exprType(x.R, depth+1) == "string" {
+			return "string"
+		}
+		return "number"
+	case "==", "!=", "===", "!==", "<", ">", "<=", ">=", "in", "instanceof", "&&", "||":
+		return "boolean"
+	}
+	return ""
+}
+
+func unaryType(op string) string {
+	switch op {
+	case "!", "typeof", "delete":
+		return "boolean"
+	case "-", "+", "~", "++", "--":
+		return "number"
+	}
+	return ""
+}
+
+// propType resolves a property access to a declared class field. Only a
+// straightforward receiver (this, a class reference, or a local already known
+// to hold that class) is resolved; anything else is unknown.
+func (c *typeInfer) propType(p *Prop, depth int) string {
+	cls := c.classOf(p.Obj, depth+1)
+	if cls == nil {
+		return ""
+	}
+	field := c.findField(cls, p.Name)
+	if field == nil {
+		return ""
+	}
+	return seedType(field.TypeText)
+}
+
+func (c *typeInfer) classOf(e Expr, depth int) *abc.Class {
+	if depth > maxTypeInferDepth {
+		return nil
+	}
+	switch x := e.(type) {
+	case *Var:
+		if x.Name == "this" {
+			return c.thisClass()
+		}
+		if typ := c.types[x.Name]; typ != "" {
+			if cls := classByName(c.f, typ); cls != nil {
+				return cls
+			}
+		}
+		if c.decls[x.Name] || isRegisterName(x.Name) || isArgRegisterName(x.Name) || strings.HasPrefix(x.Name, "$") {
+			// A local of unknown type is not a class reference.
+			return nil
+		}
+		return classByName(c.f, x.Name)
+	case *Prop:
+		return classByName(c.f, c.exprType(x, depth+1))
+	}
+	return nil
+}
+
+func (c *typeInfer) thisClass() *abc.Class {
+	if c.thisDone {
+		return c.thisCls
+	}
+	c.thisDone = true
+	if c.m == nil || c.f == nil {
+		return nil
+	}
+	if c.f.ClassByID != nil {
+		c.thisCls = c.f.ClassByID[c.m.ClassID]
+		return c.thisCls
+	}
+	// Synthetic files may not build the ID index; find the class directly.
+	for _, cls := range c.f.Classes {
+		if cls == nil {
+			continue
+		}
+		if cls.ID == c.m.ClassID {
+			c.thisCls = cls
+			return cls
+		}
+	}
+	for _, cls := range c.f.Classes {
+		if cls == nil {
+			continue
+		}
+		if slices.Contains(cls.Methods, c.m) {
+			c.thisCls = cls
+			return cls
+		}
+	}
+	return nil
+}
+
+func (c *typeInfer) findField(cls *abc.Class, name string) *abc.Field {
+	seen := make(map[*abc.Class]bool, 2)
+	for cls != nil && !seen[cls] {
+		seen[cls] = true
+		for _, f := range cls.Fields {
+			if f != nil && f.Name == name {
+				return f
+			}
+		}
+		cls = c.superClass(cls)
+	}
+	return nil
+}
+
+func (c *typeInfer) superClass(cls *abc.Class) *abc.Class {
+	if c.f == nil || cls == nil || cls.SuperID == 0 || cls.SuperID == cls.ID {
+		return nil
+	}
+	if c.f.ClassByID != nil {
+		return c.f.ClassByID[cls.SuperID]
+	}
+	for _, cand := range c.f.Classes {
+		if cand != nil && cand.ID == cls.SuperID {
+			return cand
+		}
+	}
+	return nil
+}
+
+// declRegister maps a compiler register name to its frame register. Argument
+// registers start after the local registers.
+func declRegister(m *abc.Method, name string) (uint32, bool) {
+	if len(name) < 2 {
+		return 0, false
+	}
+	prefix := name[0]
+	if prefix != 'v' && prefix != 'a' {
+		return 0, false
+	}
+	var n uint64
+	for i := 1; i < len(name); i++ {
+		d := name[i]
+		if d < '0' || d > '9' {
+			return 0, false
+		}
+		n = n*10 + uint64(d-'0')
+		if n > 1<<20 {
+			return 0, false
+		}
+	}
+	var offset uint64
+	if prefix == 'a' && m != nil && m.Code != nil {
+		offset = uint64(m.Code.NumVRegs)
+	}
+	return uint32(offset + n), true
+}
+
+func isArgRegisterName(name string) bool {
+	if len(name) < 2 || name[0] != 'a' {
+		return false
+	}
+	for i := 1; i < len(name); i++ {
+		if name[i] < '0' || name[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// declClassIndex caches class-name lookups per ABC file. A file is immutable
+// after abc.Open, so every method rendered from it can share the index, and
+// rendering runs in parallel.
+var declClassIndex sync.Map // map[*abc.File]map[string]*abc.Class
+
+func classByName(f *abc.File, name string) *abc.Class {
+	if f == nil || name == "" || isPrimitiveDeclType(name) {
+		return nil
+	}
+	idx := classIndexFor(f)
+	return idx[name]
+}
+
+func isPrimitiveDeclType(typ string) bool {
+	switch typ {
+	case "number", "string", "boolean", "any", "Record<string, any>":
+		return true
+	}
+	return strings.HasSuffix(typ, "[]")
+}
+
+func classIndexFor(f *abc.File) map[string]*abc.Class {
+	if v, ok := declClassIndex.Load(f); ok {
+		return v.(map[string]*abc.Class)
+	}
+	idx := make(map[string]*abc.Class, len(f.Classes))
+	dup := make(map[string]bool)
+	for _, cls := range f.Classes {
+		if cls == nil || cls.Name == "" {
+			continue
+		}
+		if _, ok := idx[cls.Name]; ok {
+			dup[cls.Name] = true
+			continue
+		}
+		idx[cls.Name] = cls
+	}
+	for name := range dup {
+		// A duplicated class name is ambiguous and cannot name one class.
+		delete(idx, name)
+	}
+	actual, _ := declClassIndex.LoadOrStore(f, idx)
+	return actual.(map[string]*abc.Class)
+}
+
+// sanitizeDeclType maps a compiler type spelling (debug local, prototype
+// parameter or field type) to a declaration type that is safe to print. It
+// returns "" when the spelling cannot be rendered as a plain type.
+func sanitizeDeclType(raw string) string {
+	return sanitizeDeclTypeDepth(raw, 0)
+}
+
+func sanitizeDeclTypeDepth(raw string, depth int) string {
+	if depth > maxTypeInferDepth {
+		return ""
+	}
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if strings.HasSuffix(s, "[]") {
+		return arrayType(sanitizeDeclTypeDepth(s[:len(s)-2], depth+1))
+	}
+	if s[0] == '[' {
+		return arrayType(sanitizeDeclTypeDepth(s[1:], depth+1))
+	}
+	if inner, ok := arrayGeneric(s); ok {
+		return arrayType(sanitizeDeclTypeDepth(inner, depth+1))
+	}
+	switch s {
+	case "number", "Number", "int", "Integer", "long", "Long", "short", "Short",
+		"byte", "Byte", "float", "Float", "double", "Double",
+		"i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64":
+		return "number"
+	case "string", "String":
+		return "string"
+	case "boolean", "Boolean", "bool":
+		return "boolean"
+	case "any", "object", "Object", "undefined", "null":
+		return "any"
+	case "void", "V":
+		return ""
+	case "Z":
+		return "boolean"
+	case "B", "S", "I", "J", "F", "D", "C":
+		return "number"
+	}
+	return sanitizeDeclClassName(s)
+}
+
+func arrayType(elem string) string {
+	if elem == "" {
+		elem = "any"
+	}
+	return elem + "[]"
+}
+
+// arrayGeneric accepts a flat Array<T> instantiation. Nested or union element
+// types are flattened to any[].
+func arrayGeneric(s string) (string, bool) {
+	const prefix = "Array<"
+	if !strings.HasPrefix(s, prefix) || !strings.HasSuffix(s, ">") {
+		return "", false
+	}
+	inner := strings.TrimSpace(s[len(prefix) : len(s)-1])
+	if inner == "" {
+		return "", false
+	}
+	if strings.ContainsAny(inner, "<>,|") {
+		return "any", true
+	}
+	return inner, true
+}
+
+func sanitizeDeclClassName(s string) string {
+	name := s
+	if strings.HasPrefix(name, "L") && strings.HasSuffix(name, ";") {
+		name = name[1 : len(name)-1]
+	}
+	if i := strings.IndexAny(name, "<;"); i >= 0 {
+		name = name[:i]
+	}
+	name = strings.Trim(name, "&")
+	if i := strings.LastIndexAny(name, "/."); i >= 0 {
+		name = name[i+1:]
+	}
+	switch name {
+	case "String":
+		return "string"
+	case "Number", "Integer", "Long", "Short", "Byte", "Float", "Double":
+		return "number"
+	case "Boolean":
+		return "boolean"
+	case "Object":
+		return "any"
+	case "Array":
+		return "any[]"
+	case "Record":
+		return "any"
+	}
+	if !validIdent(name) || isReservedWord(name) {
+		return ""
+	}
+	return name
+}
+
+// seedType maps compiler-provided type text to declaration evidence. The top
+// type any carries no information, and compiler debug tables use it for
+// locals without a source type, so it must not defeat assignment inference.
+func seedType(raw string) string {
+	if typ := sanitizeDeclType(raw); typ != "any" {
+		return typ
+	}
+	return ""
+}
