@@ -1,9 +1,9 @@
 package decomp
 
 // This file is the IR code generator. It walks the CFG-derived region tree
-// only: sequences, block leaves and conditionals. Loops, try regions and opaque
-// fallbacks are rejected by irCheckCFG before emission, so a node the IR backend
-// cannot render fails closed instead of guessing.
+// only: sequences, block leaves, conditionals and loops (see ir_loop.go). Try
+// regions and opaque fallbacks are rejected by irCheckCFG before emission, so a
+// node the IR backend cannot render fails closed instead of guessing.
 //
 // A join block's Phi writes are emitted on the edge that reaches it: at the end
 // of a leaf's statement list, or at the start of the arm the edge selects. The
@@ -87,7 +87,9 @@ func (e *irEmitter) emitRegion(r *region, next int) bool {
 	case regionBlock:
 		return e.emitLeaf(r.lo, next)
 	case regionIf:
-		return e.emitIf(r)
+		return e.emitIf(r, next)
+	case regionLoop:
+		return e.emitLoop(r, next)
 	}
 	return false
 }
@@ -113,11 +115,25 @@ func (e *irEmitter) emitLeaf(i, next int) bool {
 		return true
 	case 1:
 		s := b.Succ[0]
-		if s.Index != next {
-			return false
+		if s.Index == next {
+			e.emitPhiWrites(b, s)
+			return true
 		}
-		e.emitPhiWrites(b, s)
-		return true
+		if e.loop != nil {
+			switch s.Index {
+			case e.loop.header:
+				// A branch arm that jumps back to the header is a continue.
+				e.emitPhiWrites(b, s)
+				e.d.emit(&Continue{})
+				return true
+			case e.loop.exit:
+				// A branch arm that leaves the loop is a break.
+				e.emitPhiWrites(b, s)
+				e.d.emit(&Break{})
+				return true
+			}
+		}
+		return false
 	}
 	return false
 }
@@ -126,7 +142,7 @@ func (e *irEmitter) emitLeaf(i, next int) bool {
 // arm and the fallthrough arm. Whichever edge lands directly on the join is an
 // arm with no blocks of its own; it may still carry the condition block's Phi
 // writes.
-func (e *irEmitter) emitIf(r *region) bool {
+func (e *irEmitter) emitIf(r *region, next int) bool {
 	i := r.cond
 	if i < 0 || i >= len(e.meth.Blocks) {
 		return false
@@ -146,6 +162,24 @@ func (e *irEmitter) emitIf(r *region) bool {
 		return false
 	}
 	cond := e.expr(head.Cond)
+	// A conditional inside a loop whose join is the loop exit or header turns
+	// its edge to that join into a break/continue guard; the other arm is the
+	// remaining body continuation and stays outside the guard.
+	if e.loop != nil && r.lo == i && (r.join == e.loop.exit || r.join == e.loop.header) {
+		target := r.join
+		if r.then == nil && r.els != nil && t == target {
+			if !e.emitLoopJumpGuard(cond, i, target, e.loop) {
+				return false
+			}
+			return e.emitRegion(r.els, next)
+		}
+		if r.els == nil && r.then != nil && f == target {
+			if !e.emitLoopJumpGuard(negate(cond), i, target, e.loop) {
+				return false
+			}
+			return e.emitRegion(r.then, next)
+		}
+	}
 	// The seed binding declares the join's accumulator temporary in this
 	// statement list; it must be inserted before the arms are captured so
 	// nested conditionals cannot emit a shadowing declaration first.
@@ -222,9 +256,46 @@ func (e *irEmitter) emitArm(child *region, pred, target *irBlock, join int) ([]S
 	return out, ok
 }
 
+// emitLoopJumpGuard emits if (cond) { phi writes; break/continue; } for an edge
+// from the conditional block pred to a loop boundary target. The guard body is
+// captured so the Phi writes and jump stay on that path only.
+func (e *irEmitter) emitLoopJumpGuard(cond Expr, pred, target int, lp *irLoopCtx) bool {
+	if e == nil || lp == nil || cond == nil || pred < 0 || pred >= len(e.meth.Blocks) {
+		return false
+	}
+	saved := e.d.stmts
+	e.d.stmts = nil
+	var jump Stmt
+	switch target {
+	case lp.header:
+		if target < 0 || target >= len(e.meth.Blocks) {
+			e.d.stmts = saved
+			return false
+		}
+		e.emitPhiWrites(e.meth.Blocks[pred], e.meth.Blocks[target])
+		jump = &Continue{}
+	case lp.exit:
+		if target >= 0 && target < len(e.meth.Blocks) {
+			e.emitPhiWrites(e.meth.Blocks[pred], e.meth.Blocks[target])
+		}
+		jump = &Break{}
+	default:
+		e.d.stmts = saved
+		return false
+	}
+	e.d.emit(jump)
+	body := e.d.stmts
+	e.d.stmts = saved
+	e.d.emit(&If{Cond: cond, Then: body})
+	return true
+}
+
 // emitPhiWrites assigns every Phi of succ from the value flowing along the
 // pred edge. An incoming value that is already the Phi's variable needs no
 // assignment: the merged register or accumulator still holds it on that path.
+// A loop-header Phi initialized on its preheader edge is declared inline with
+// setLet so the loop variable is scoped at its initialization point; backedge
+// and acyclic join writes stay assignments to the entry-declared variable.
 func (e *irEmitter) emitPhiWrites(pred, succ *irBlock) {
 	if pred == nil || succ == nil || len(succ.Phis) == 0 {
 		return
@@ -233,6 +304,7 @@ func (e *irEmitter) emitPhiWrites(pred, succ *irBlock) {
 	if idx < 0 {
 		return
 	}
+	preheader := e.isLoopPreheaderEdge(pred, succ)
 	for _, phi := range succ.Phis {
 		if phi.Result == nil || idx >= len(phi.Incoming) {
 			continue
@@ -243,6 +315,11 @@ func (e *irEmitter) emitPhiWrites(pred, succ *irBlock) {
 		}
 		value := e.expr(phi.Incoming[idx])
 		if v, ok := value.(*Var); ok && v.Name == name {
+			continue
+		}
+		if preheader {
+			e.d.setLet(name, value)
+			delete(e.d.need, name)
 			continue
 		}
 		e.d.emit(&Assign{Target: varExpr(name), Value: value})

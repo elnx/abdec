@@ -5,7 +5,7 @@ import (
 	"github.com/elnx/abdec/internal/isa"
 )
 
-// This file defines the low-level, JADX-style value IR used by the acyclic
+// This file defines the low-level, JADX-style value IR used by the structured
 // backend. It is deliberately independent of the emitter's symbolic
 // environment: every accumulator/register write creates a distinct value, and
 // def-use links are explicit. Blocks carry their CFG successors and
@@ -138,6 +138,17 @@ func (b *irBlock) predIndex(pred *irBlock) int {
 	return -1
 }
 
+// irLoopInfo records a natural loop of the lifted CFG in IR block terms.
+// Backedges maps every backedge predecessor block index to true, so code
+// generation can tell a loop-header Phi initialization on a preheader edge
+// from a Phi update on a backedge.
+type irLoopInfo struct {
+	Header    int
+	End       int
+	Body      []bool // indexed by block index; true for natural-loop members
+	Backedges map[int]bool
+}
+
 // irMethod is the lowered form of one method.
 type irMethod struct {
 	f      *abc.File
@@ -146,6 +157,8 @@ type irMethod struct {
 	Entry  *irBlock
 	block  *irBlock // block receiving lifted instructions
 	Values []*irValue
+	// Loops maps a loop header block index to its natural-loop metadata.
+	Loops map[int]*irLoopInfo
 
 	nextID   irValueID
 	nextInsn int

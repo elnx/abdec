@@ -20,7 +20,7 @@ var irBranchOps = map[string]bool{
 	"jstricteq": true, "jnstricteq": true,
 }
 
-// irSupportedOps is the acyclic whitelist. It names base mnemonics:
+// irSupportedOps is the structured-IR whitelist. It names base mnemonics:
 // baseMnemonic strips wide./deprecated. prefixes. It covers instructions whose
 // lowering is a local expression or a local store, plus the branch mnemonics
 // the CFG-driven lifter consumes. Anything that needs a loop or try structure, a
@@ -121,7 +121,7 @@ var irRejectedDeprecated = map[string]bool{
 }
 
 // irSupportedMnemonic reports whether one decoded instruction belongs to the
-// acyclic whitelist. throw.* guards are safe no-ops, matching the old emitter's
+// structured-IR whitelist. throw.* guards are safe no-ops, matching the old emitter's
 // note-only handling.
 func irSupportedMnemonic(raw string) bool {
 	if strings.HasPrefix(raw, "callruntime.") {
@@ -142,10 +142,10 @@ func irSupportedMnemonic(raw string) bool {
 
 // irPrecheck applies the part of the support contract that the decoded
 // bytecode alone can answer: no try table, no undecodable or non-whitelisted
-// instruction, and no backward jump (an edge that does not strictly increase
-// the offset makes the method cyclic). It lets decompileIR reject most
-// unsupported methods before paying for a CFG. irCheckCFG then verifies the
-// structural contract on the built CFG.
+// instruction, and every jump target must be an instruction offset. Backward
+// jumps are allowed; natural loops are validated on the built CFG and region
+// tree. It lets decompileIR reject most unsupported methods before paying for
+// a CFG.
 func irPrecheck(m *abc.Method) (string, bool) {
 	if m == nil || m.Code == nil || len(m.Code.Bytes) == 0 {
 		return "no code", false
@@ -173,9 +173,6 @@ func irPrecheck(m *abc.Method) (string, bool) {
 		if !in.Insn.Jump {
 			continue
 		}
-		if in.Target <= in.Offset {
-			return "backward jump", false
-		}
 		if !offsets[in.Target] {
 			return "jump target", false
 		}
@@ -191,20 +188,17 @@ func irPrecheck(m *abc.Method) (string, bool) {
 }
 
 // irCheckCFG applies the structural support contract to a built CFG. A method
-// is accepted only when every reachable block is acyclic with forward-only
-// edges, no loop, try, handler, lexical environment or generator/async feature
-// is present, every opcode is whitelisted, and the region tree structures the
-// method without an opaque fallback. regions may be nil; the checker builds the
-// tree then.
+// is accepted when it has no try table or handler, no lexical environment or
+// generator/async feature, every reachable block is structured by the region
+// tree with no opaque or try region, every opcode is whitelisted, and any
+// cycle is a reducible natural loop with at least one preheader. Natural loops
+// are allowed; irreducible cycles and self-loops fail closed.
 func irCheckCFG(c *cfg, regions *region) (string, bool) {
 	if c == nil || len(c.blocks) == 0 {
 		return "no code", false
 	}
 	if len(c.handlers) != 0 || len(c.tries) != 0 {
 		return "exception handlers", false
-	}
-	if len(c.loops) != 0 {
-		return "loops", false
 	}
 	features := classifyCFG(c)
 	if features.Generator || features.Async || features.HasLexEnv {
@@ -218,8 +212,14 @@ func irCheckCFG(c *cfg, regions *region) (string, bool) {
 			return "branch", false
 		}
 		for _, s := range b.succ {
-			if s <= i {
-				return "backward edge", false
+			if s == i {
+				return "self loop", false
+			}
+			// A backward edge in layout order is a backedge only when its
+			// target dominates the source; otherwise the cycle is irreducible
+			// and has no natural-loop header to materialize Phis on.
+			if s < i && !c.dom[i].has(s) {
+				return "irreducible loop", false
 			}
 		}
 		for j := range b.insts {
@@ -248,13 +248,38 @@ func irCheckCFG(c *cfg, regions *region) (string, bool) {
 			}
 		}
 	}
+	if _, ok := buildIRLoopInfo(c); !ok {
+		return "loop shape", false
+	}
 	if regions == nil {
 		regions = buildRegionTree(c)
 	}
-	if regions.hasFallback() {
+	switch regionUnsupportedReason(regions) {
+	case "try":
+		return "try region", false
+	case "opaque":
 		return "opaque region", false
 	}
 	return "", true
+}
+
+// regionUnsupportedReason reports the first try or opaque region in the tree.
+// Loops and conditionals are structured; anything else means the IR emitter
+// cannot prove the shape and must fail closed.
+func regionUnsupportedReason(r *region) string {
+	reason := ""
+	r.walk(func(x *region) {
+		if reason != "" {
+			return
+		}
+		switch x.kind {
+		case regionTry:
+			reason = "try"
+		case regionOpaque:
+			reason = "opaque"
+		}
+	})
+	return reason
 }
 
 // irSupportReason applies the deterministic support check. It returns a short
@@ -289,6 +314,10 @@ type irLifter struct {
 	// undef is the shared value of an accumulator that was never written on a
 	// predecessor path.
 	undef *irValue
+
+	// loopPhis records the header Phis whose backedge incoming values are
+	// filled after every block exit state exists.
+	loopPhis []irPendingLoopPhi
 }
 
 // liftIR lowers the method of d after the support check has passed. It returns
@@ -322,10 +351,20 @@ func liftIR(d *dctx) (*irMethod, bool) {
 	if len(order) != n {
 		return nil, false
 	}
+	loops, ok := buildIRLoopInfo(d.cfg)
+	if !ok {
+		return nil, false
+	}
+	meth.Loops = loops
 	l := &irLifter{d: d, meth: meth, initial: map[uint32]*irValue{}}
 	exits := make([]*irState, n)
 	for _, bi := range order {
-		entry, ok := l.entryState(bi, exits)
+		var entry *irState
+		if info := meth.Loops[bi]; info != nil {
+			entry, ok = l.loopHeaderState(bi, exits, info)
+		} else {
+			entry, ok = l.entryState(bi, exits)
+		}
 		if !ok {
 			return nil, false
 		}
@@ -336,6 +375,9 @@ func liftIR(d *dctx) (*irMethod, bool) {
 			return nil, false
 		}
 		exits[bi] = &irState{regs: copyRegState(l.regs), acc: l.acc}
+	}
+	if !l.fillLoopPhis(exits) {
+		return nil, false
 	}
 	return meth, true
 }

@@ -5,11 +5,14 @@ import "maps"
 import "github.com/elnx/abdec/internal/isa"
 
 // This file lifts the CFG into the value IR. Blocks are processed in reverse
-// postorder, so every predecessor's exit state is known before a join needs
-// it. A join block gets one Phi per register that is live on entry and whose
-// incoming values differ, plus one for the accumulator when it is live.
-// Registers that no lifted write overwrote keep one shared source-level value
-// for the whole method, so an untouched register never creates a Phi.
+// postorder, so every non-backedge predecessor's exit state is known before a
+// join needs it. A join block gets one Phi per register that is live on entry
+// and whose incoming values differ, plus one for the accumulator when it is
+// live. Natural-loop headers get their live-in Phis before the body is lifted
+// and their backedge incoming values are filled after every block exit state
+// exists (see ir_loop.go). Registers that no lifted write overwrote keep one
+// shared source-level value for the whole method, so an untouched register
+// never creates a Phi.
 
 // irState is the value of every tracked register and of the accumulator at a
 // block boundary. A missing register entry means the register still holds its
@@ -26,11 +29,13 @@ func copyRegState(in map[uint32]*irValue) map[uint32]*irValue {
 	return out
 }
 
-// irRPO returns the reverse-postorder block indices of an acyclic CFG. Every
-// predecessor precedes its successors, which is exactly the order entry-state
-// construction needs. A CFG with an unreachable block or a cycle is rejected by
-// the support check; the returned length then differs from the block count and
-// the caller fails closed.
+// irRPO returns the reverse-postorder block indices of the reachable CFG.
+// Correctness does not require acyclicity: DFS ignores already seen blocks, so
+// a loop backedge simply points at an earlier entry in the order. Every
+// non-backedge predecessor precedes its successor, which is the order needed to
+// build entry states; a loop header's backedge incoming values are filled after
+// all blocks are lifted. An unreachable block makes the returned length differ
+// from the block count and the caller fails closed.
 func irRPO(c *cfg) []int {
 	n := len(c.blocks)
 	order := make([]int, 0, n)

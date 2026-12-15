@@ -20,6 +20,11 @@ type irEmitter struct {
 	// shares the join from declaring the variable in an inner scope.
 	seedFor  map[*region]*irPhi
 	seedDone map[*irPhi]bool
+
+	// loop is the innermost loop region being emitted; its parent chain
+	// follows nested loops. It turns backedge/exit edges into continue/break
+	// statements with the right Phi writes.
+	loop *irLoopCtx
 }
 
 // emitIR materializes the planned values and emits the effect statements of
@@ -149,6 +154,20 @@ func irPlanMaterialization(meth *irMethod) {
 					break
 				}
 			}
+		}
+	}
+	// A property read or conversion that feeds a loop-header Phi from its
+	// backedge can stay inline when it is defined in the latch block with no
+	// later statement on that edge; the arm-end rule above is for acyclic
+	// joins. Processing in reverse definition order lets a later value in the
+	// same block relax first so the earlier check sees the final decisions.
+	for i := len(meth.Values) - 1; i >= 0; i-- {
+		v := meth.Values[i]
+		if v == nil || !v.ordered || !v.materialize || v.Def == nil || v.Def.effect {
+			continue
+		}
+		if irOrderedLoopPhiSafe(meth, v, v.Def) {
+			v.materialize = false
 		}
 	}
 }

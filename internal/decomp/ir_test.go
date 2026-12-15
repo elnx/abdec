@@ -101,14 +101,13 @@ func TestIRRejectsControlFlowAndFeatures(t *testing.T) {
 	cases := []struct {
 		path, method string
 	}{
-		{"../../testdata/control_flow.abc", "#*#sum"},      // backward jump / loop
-		{"../../testdata/flow_fallback.abc", "#*#labeled"}, // loop
-		{"../../testdata/try_nested.abc", "#*#nested"},     // try blocks
-		{"../../testdata/temp_reduce.abc", "#*#awaitUse"},  // async
-		{"../../testdata/sendable_ops.abc", "func_main_0"}, // sendable runtime
-		{"../../testdata/opcodes_value.abc", "#*#nsUse"},   // lex env
-		{"../../testdata/control_flow.abc", "#*#pick"},     // unreachable block
-		{"../../testdata/short_circuit.abc", "#*#andIf"},   // no join, opaque region
+		{"../../testdata/flow_fallback.abc", "#*#switchLoop"}, // switch dispatch / opaque region
+		{"../../testdata/try_nested.abc", "#*#nested"},        // try blocks
+		{"../../testdata/temp_reduce.abc", "#*#awaitUse"},     // async
+		{"../../testdata/sendable_ops.abc", "func_main_0"},    // sendable runtime
+		{"../../testdata/opcodes_value.abc", "#*#nsUse"},      // lex env
+		{"../../testdata/control_flow.abc", "#*#pick"},        // unreachable block
+		{"../../testdata/short_circuit.abc", "#*#andIf"},      // no join, opaque region
 	}
 	for _, tc := range cases {
 		t.Run(tc.method, func(t *testing.T) {
@@ -967,5 +966,643 @@ func TestIROptDeadPhiWithOrderedIncomingKept(t *testing.T) {
 	}
 	if len(value.Uses) == 0 {
 		t.Fatal("ordered read lost its Phi use marker")
+	}
+}
+
+// irTestBlockUn appends a unary instruction to block b.
+func irTestBlockUn(meth *irMethod, b *irBlock, op string, x *irValue) *irValue {
+	in := &irInsn{index: meth.nextInsn, op: irOpUn, name: op}
+	meth.nextInsn++
+	in.use(x)
+	v := meth.newValue()
+	in.setResult(v)
+	b.Insns = append(b.Insns, in)
+	return v
+}
+
+// irTestBlockBin appends a binary instruction to block b.
+func irTestBlockBin(meth *irMethod, b *irBlock, op string, l, r *irValue) *irValue {
+	in := &irInsn{index: meth.nextInsn, op: irOpBin, name: op}
+	meth.nextInsn++
+	in.use(l)
+	in.use(r)
+	v := meth.newValue()
+	in.setResult(v)
+	b.Insns = append(b.Insns, in)
+	return v
+}
+
+// irTestLoopPhi adds a loop-header Phi to header and returns its result value.
+func irTestLoopPhi(meth *irMethod, header *irBlock, reg uint32, incoming []*irValue) *irValue {
+	v := meth.newValue()
+	header.Phis = append(header.Phis, &irPhi{Result: v, Incoming: incoming, Reg: reg})
+	meth.phiUse(incoming)
+	return v
+}
+
+// irTestReturn appends a return instruction using v (nil returns undefined).
+func irTestReturn(meth *irMethod, b *irBlock, v *irValue) {
+	in := &irInsn{index: meth.nextInsn, op: irOpReturn, effect: true}
+	meth.nextInsn++
+	if v != nil {
+		in.use(v)
+	}
+	b.Insns = append(b.Insns, in)
+}
+
+// TestIRLoopWhileAndResultAfterLoop builds a cyclic IR with a loop-header Phi,
+// a While condition, a backedge update and a return after the loop.
+func TestIRLoopWhileAndResultAfterLoop(t *testing.T) {
+	d := irTestRegionCtx(4, nil)
+	meth := newIRMethod(d.f, d.m)
+	meth.Blocks = nil
+	b0 := irTestBlock(meth, 0)
+	b1 := irTestBlock(meth, 1)
+	b2 := irTestBlock(meth, 2)
+	b3 := irTestBlock(meth, 3)
+
+	initI := irTestBlockConst(meth, b0, intExpr(0))
+	n := irTestBlockConst(meth, b0, varExpr("n"))
+
+	phi := meth.newValue()
+	condNeq := irTestBlockBin(meth, b1, "!==", phi, n)
+	headCond := irTestBlockUn(meth, b1, "!", condNeq)
+	b1.Cond = headCond
+	b1.Target = 3
+
+	one := irTestBlockConst(meth, b2, intExpr(1))
+	nextI := irTestBlockBin(meth, b2, "+", phi, one)
+	irTestReturn(meth, b3, phi)
+
+	b1.Phis = append(b1.Phis, &irPhi{Result: phi, Incoming: []*irValue{initI, nextI}, Reg: 0})
+	meth.phiUse([]*irValue{initI, nextI})
+
+	irTestEdge(b0, b1)
+	irTestEdge(b1, b3)
+	irTestEdge(b1, b2)
+	irTestEdge(b2, b1)
+
+	meth.Loops = map[int]*irLoopInfo{
+		1: {Header: 1, End: 3, Body: []bool{false, true, true, false}, Backedges: map[int]bool{2: true}},
+	}
+	loopIf := &region{
+		kind: regionIf, lo: 1, hi: 3, cond: 1, join: 3,
+		head: &region{kind: regionBlock, lo: 1, hi: 2},
+		els:  &region{kind: regionBlock, lo: 2, hi: 3},
+	}
+	loopNode := &region{kind: regionLoop, lo: 1, hi: 3, loop: &loop{header: 1, latch: 2, end: 3}, body: loopIf}
+	root := &region{
+		kind: regionSeq, lo: 0, hi: 4,
+		children: []*region{
+			{kind: regionBlock, lo: 0, hi: 1},
+			loopNode,
+			{kind: regionBlock, lo: 3, hi: 4},
+		},
+	}
+	d.regions = root
+
+	if !emitIR(d, meth) {
+		t.Fatal("emitIR failed")
+	}
+	want := "let v0 = 0;\n" +
+		"while (v0 !== n) {\n  v0 = v0 + 1;\n}\n" +
+		"return v0;\n"
+	if got := StmtsToString(d.stmts); got != want {
+		t.Fatalf("output:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// TestIRLoopNested builds two nested loops, each with a header Phi initialized
+// inside its enclosing body, and returns the outer induction variable after
+// both loops.
+func TestIRLoopNested(t *testing.T) {
+	d := irTestRegionCtx(7, nil)
+	meth := newIRMethod(d.f, d.m)
+	meth.Blocks = nil
+	b0 := irTestBlock(meth, 0)
+	b1 := irTestBlock(meth, 1)
+	b2 := irTestBlock(meth, 2)
+	b3 := irTestBlock(meth, 3)
+	b4 := irTestBlock(meth, 4)
+	b5 := irTestBlock(meth, 5)
+	b6 := irTestBlock(meth, 6)
+
+	initI := irTestBlockConst(meth, b0, intExpr(0))
+	n := irTestBlockConst(meth, b0, varExpr("n"))
+	m := irTestBlockConst(meth, b0, varExpr("m"))
+
+	outer := meth.newValue()
+	outerHead := irTestBlockUn(meth, b1, "!", irTestBlockBin(meth, b1, "!==", outer, n))
+	b1.Cond = outerHead
+	b1.Target = 6
+
+	initJ := irTestBlockConst(meth, b2, intExpr(0))
+
+	inner := meth.newValue()
+	innerHead := irTestBlockUn(meth, b3, "!", irTestBlockBin(meth, b3, "!==", inner, m))
+	b3.Cond = innerHead
+	b3.Target = 5
+
+	oneJ := irTestBlockConst(meth, b4, intExpr(1))
+	nextJ := irTestBlockBin(meth, b4, "+", inner, oneJ)
+
+	oneI := irTestBlockConst(meth, b5, intExpr(1))
+	nextI := irTestBlockBin(meth, b5, "+", outer, oneI)
+	irTestReturn(meth, b6, outer)
+
+	b1.Phis = append(b1.Phis, &irPhi{Result: outer, Incoming: []*irValue{initI, nextI}, Reg: 0})
+	meth.phiUse([]*irValue{initI, nextI})
+	b3.Phis = append(b3.Phis, &irPhi{Result: inner, Incoming: []*irValue{initJ, nextJ}, Reg: 1})
+	meth.phiUse([]*irValue{initJ, nextJ})
+
+	irTestEdge(b0, b1)
+	irTestEdge(b1, b6)
+	irTestEdge(b1, b2)
+	irTestEdge(b2, b3)
+	irTestEdge(b3, b5)
+	irTestEdge(b3, b4)
+	irTestEdge(b4, b3)
+	irTestEdge(b5, b1)
+
+	meth.Loops = map[int]*irLoopInfo{
+		1: {Header: 1, End: 6, Body: []bool{false, true, true, true, true, true, false}, Backedges: map[int]bool{5: true}},
+		3: {Header: 3, End: 5, Body: []bool{false, false, false, true, true, false, false}, Backedges: map[int]bool{4: true}},
+	}
+	innerIf := &region{
+		kind: regionIf, lo: 3, hi: 5, cond: 3, join: 5,
+		head: &region{kind: regionBlock, lo: 3, hi: 4},
+		els:  &region{kind: regionBlock, lo: 4, hi: 5},
+	}
+	innerLoop := &region{kind: regionLoop, lo: 3, hi: 5, loop: &loop{header: 3, latch: 4, end: 5}, body: innerIf}
+	outerBody := &region{
+		kind: regionSeq, lo: 2, hi: 6,
+		children: []*region{
+			{kind: regionBlock, lo: 2, hi: 3},
+			innerLoop,
+			{kind: regionBlock, lo: 5, hi: 6},
+		},
+	}
+	outerIf := &region{
+		kind: regionIf, lo: 1, hi: 6, cond: 1, join: 6,
+		head: &region{kind: regionBlock, lo: 1, hi: 2},
+		els:  outerBody,
+	}
+	outerLoop := &region{kind: regionLoop, lo: 1, hi: 6, loop: &loop{header: 1, latch: 5, end: 6}, body: outerIf}
+	root := &region{
+		kind: regionSeq, lo: 0, hi: 7,
+		children: []*region{
+			{kind: regionBlock, lo: 0, hi: 1},
+			outerLoop,
+			{kind: regionBlock, lo: 6, hi: 7},
+		},
+	}
+	d.regions = root
+
+	if !emitIR(d, meth) {
+		t.Fatal("emitIR failed")
+	}
+	want := "let v0 = 0;\n" +
+		"while (v0 !== n) {\n" +
+		"  let v1 = 0;\n" +
+		"  while (v1 !== m) {\n    v1 = v1 + 1;\n  }\n" +
+		"  v0 = v0 + 1;\n" +
+		"}\n" +
+		"return v0;\n"
+	if got := StmtsToString(d.stmts); got != want {
+		t.Fatalf("output:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// TestIRLoopEarlyReturn builds a loop whose body has an early-return guard;
+// the exit path returns a constant after the loop.
+func TestIRLoopEarlyReturn(t *testing.T) {
+	d := irTestRegionCtx(6, nil)
+	meth := newIRMethod(d.f, d.m)
+	meth.Blocks = nil
+	b0 := irTestBlock(meth, 0)
+	b1 := irTestBlock(meth, 1)
+	b2 := irTestBlock(meth, 2)
+	b3 := irTestBlock(meth, 3)
+	b4 := irTestBlock(meth, 4)
+	b5 := irTestBlock(meth, 5)
+
+	initI := irTestBlockConst(meth, b0, intExpr(0))
+	n := irTestBlockConst(meth, b0, varExpr("n"))
+	k := irTestBlockConst(meth, b0, varExpr("k"))
+
+	i := meth.newValue()
+	b1.Cond = irTestBlockUn(meth, b1, "!", irTestBlockBin(meth, b1, "!==", i, n))
+	b1.Target = 5
+
+	// The guard falls through to the terminal return block and jumps to the
+	// latch continuation when the early-return condition is false.
+	b2.Cond = irTestBlockUn(meth, b2, "!", irTestBlockBin(meth, b2, "===", i, k))
+	b2.Target = 4
+
+	irTestReturn(meth, b3, i)
+	one := irTestBlockConst(meth, b4, intExpr(1))
+	nextI := irTestBlockBin(meth, b4, "+", i, one)
+	irTestReturn(meth, b5, irTestBlockConst(meth, b5, intExpr(99)))
+
+	b1.Phis = append(b1.Phis, &irPhi{Result: i, Incoming: []*irValue{initI, nextI}, Reg: 0})
+	meth.phiUse([]*irValue{initI, nextI})
+
+	irTestEdge(b0, b1)
+	irTestEdge(b1, b5)
+	irTestEdge(b1, b2)
+	irTestEdge(b2, b4)
+	irTestEdge(b2, b3)
+	irTestEdge(b4, b1)
+
+	meth.Loops = map[int]*irLoopInfo{
+		1: {Header: 1, End: 5, Body: []bool{false, true, true, false, true, false}, Backedges: map[int]bool{4: true}},
+	}
+	earlyIf := &region{
+		kind: regionIf, lo: 2, hi: 4, cond: 2, join: 4,
+		head: &region{kind: regionBlock, lo: 2, hi: 3},
+		els:  &region{kind: regionBlock, lo: 3, hi: 4},
+	}
+	bodySeq := &region{
+		kind: regionSeq, lo: 2, hi: 5,
+		children: []*region{
+			earlyIf,
+			{kind: regionBlock, lo: 4, hi: 5},
+		},
+	}
+	headIf := &region{
+		kind: regionIf, lo: 1, hi: 5, cond: 1, join: 5,
+		head: &region{kind: regionBlock, lo: 1, hi: 2},
+		els:  bodySeq,
+	}
+	loopNode := &region{kind: regionLoop, lo: 1, hi: 5, loop: &loop{header: 1, latch: 4, end: 5}, body: headIf}
+	root := &region{
+		kind: regionSeq, lo: 0, hi: 6,
+		children: []*region{
+			{kind: regionBlock, lo: 0, hi: 1},
+			loopNode,
+			{kind: regionBlock, lo: 5, hi: 6},
+		},
+	}
+	d.regions = root
+
+	if !emitIR(d, meth) {
+		t.Fatal("emitIR failed")
+	}
+	want := "let v0 = 0;\n" +
+		"while (v0 !== n) {\n" +
+		"  if (v0 === k) {\n    return v0;\n  }\n" +
+		"  v0 = v0 + 1;\n" +
+		"}\n" +
+		"return 99;\n"
+	if got := StmtsToString(d.stmts); got != want {
+		t.Fatalf("output:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// TestIRLoopBreakPhiWrite builds a loop whose break edge carries a Phi write to
+// the exit join, so the value returned after the loop reflects the last
+// iteration on both the normal exit and the break path.
+func TestIRLoopBreakPhiWrite(t *testing.T) {
+	d := irTestRegionCtx(6, nil)
+	meth := newIRMethod(d.f, d.m)
+	meth.Blocks = nil
+	b0 := irTestBlock(meth, 0)
+	b1 := irTestBlock(meth, 1)
+	b2 := irTestBlock(meth, 2)
+	b3 := irTestBlock(meth, 3)
+	b4 := irTestBlock(meth, 4)
+	b5 := irTestBlock(meth, 5)
+
+	initI := irTestBlockConst(meth, b0, intExpr(0))
+	n := irTestBlockConst(meth, b0, varExpr("n"))
+	k := irTestBlockConst(meth, b0, varExpr("k"))
+
+	i := meth.newValue()
+	b1.Cond = irTestBlockUn(meth, b1, "!", irTestBlockBin(meth, b1, "!==", i, n))
+	b1.Target = 5
+
+	one := irTestBlockConst(meth, b2, intExpr(1))
+	nextI := irTestBlockBin(meth, b2, "+", i, one)
+
+	b3.Cond = irTestBlockBin(meth, b3, "===", nextI, k)
+	b3.Target = 5
+
+	// b4 is the latch: it only carries the edge back to the loop header.
+	retVal := meth.newValue()
+	irTestReturn(meth, b5, retVal)
+
+	b1.Phis = append(b1.Phis, &irPhi{Result: i, Incoming: []*irValue{initI, nextI}, Reg: 0})
+	meth.phiUse([]*irValue{initI, nextI})
+	b5.Phis = append(b5.Phis, &irPhi{Result: retVal, Incoming: []*irValue{i, nextI}, Reg: 0})
+	meth.phiUse([]*irValue{i, nextI})
+
+	irTestEdge(b0, b1)
+	irTestEdge(b1, b5)
+	irTestEdge(b1, b2)
+	irTestEdge(b2, b3)
+	irTestEdge(b3, b5)
+	irTestEdge(b3, b4)
+	irTestEdge(b4, b1)
+
+	meth.Loops = map[int]*irLoopInfo{
+		1: {Header: 1, End: 5, Body: []bool{false, true, true, true, true, false}, Backedges: map[int]bool{4: true}},
+	}
+	guardIf := &region{
+		kind: regionIf, lo: 3, hi: 5, cond: 3, join: 5,
+		head: &region{kind: regionBlock, lo: 3, hi: 4},
+		els:  &region{kind: regionBlock, lo: 4, hi: 5},
+	}
+	bodySeq := &region{
+		kind: regionSeq, lo: 2, hi: 5,
+		children: []*region{
+			{kind: regionBlock, lo: 2, hi: 3},
+			guardIf,
+		},
+	}
+	headIf := &region{
+		kind: regionIf, lo: 1, hi: 5, cond: 1, join: 5,
+		head: &region{kind: regionBlock, lo: 1, hi: 2},
+		els:  bodySeq,
+	}
+	loopNode := &region{kind: regionLoop, lo: 1, hi: 5, loop: &loop{header: 1, latch: 4, end: 5}, body: headIf}
+	root := &region{
+		kind: regionSeq, lo: 0, hi: 6,
+		children: []*region{
+			{kind: regionBlock, lo: 0, hi: 1},
+			loopNode,
+			{kind: regionBlock, lo: 5, hi: 6},
+		},
+	}
+	d.regions = root
+
+	if !emitIR(d, meth) {
+		t.Fatal("emitIR failed")
+	}
+	want := "let v0 = 0;\n" +
+		"while (v0 !== n) {\n" +
+		"  if (v0 + 1 === k) {\n    v0 = v0 + 1;\n    break;\n  }\n" +
+		"  v0 = v0 + 1;\n" +
+		"}\n" +
+		"return v0;\n"
+	if got := StmtsToString(d.stmts); got != want {
+		t.Fatalf("output:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// TestIRLoopFixtures covers the accepted loop fixtures end to end through the
+// Method entry point and checks the loop-header Phi construction and the
+// source-level loop shape emitted without the legacy recovery passes.
+func TestIRLoopFixtures(t *testing.T) {
+	t.Run("repeatA", func(t *testing.T) {
+		f := irOpenFixture(t, "../../testdata/repeatA.abc")
+		m := irFixtureMethod(t, f, "#*#repeatA")
+		res, err := Method(f, m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !res.IR {
+			t.Fatal("repeatA did not use the IR backend")
+		}
+		want := "let v0: number = 0;\n" +
+			"let v1: string = \"\";\n" +
+			"for (; v0 < a3; v0 = Number(v0) + 1, v1 = \"A\" + v1) {\n}\n" +
+			"return v1;\n"
+		if got := StmtsToString(res.Stmts); got != want {
+			t.Fatalf("output:\n%s\nwant:\n%s", got, want)
+		}
+		var loop *For
+		for _, s := range res.Stmts {
+			if lp, ok := s.(*For); ok {
+				loop = lp
+			}
+		}
+		if loop == nil || len(loop.Post) != 2 || !strings.Contains(inlineStmt(loop.Post[1]), "v1") {
+			t.Fatalf("repeatA loop shape: %s", StmtsToString(res.Stmts))
+		}
+		// The header Phi on block 1 merges the preheader and backedge states.
+		d := newDctx(f, m)
+		meth, ok := liftIR(d)
+		if !ok {
+			t.Fatal("liftIR failed")
+		}
+		header := meth.Blocks[1]
+		if len(header.Phis) != 2 {
+			t.Fatalf("header Phis = %d, want 2", len(header.Phis))
+		}
+		seenRegs := map[uint32]bool{}
+		for _, phi := range header.Phis {
+			seenRegs[phi.Reg] = true
+			if len(phi.Incoming) != len(header.Pred) {
+				t.Fatalf("Phi reg %d incoming %d, preds %d", phi.Reg, len(phi.Incoming), len(header.Pred))
+			}
+			for i, v := range phi.Incoming {
+				if v == nil {
+					t.Fatalf("Phi reg %d incoming[%d] is nil", phi.Reg, i)
+				}
+			}
+		}
+		if !seenRegs[0] || !seenRegs[1] {
+			t.Fatalf("header Phi regs = %v, want 0 and 1", seenRegs)
+		}
+	})
+
+	t.Run("sum", func(t *testing.T) {
+		f := irOpenFixture(t, "../../testdata/control_flow.abc")
+		m := irFixtureMethod(t, f, "#*#sum")
+		res, err := Method(f, m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !res.IR {
+			t.Fatal("sum did not use the IR backend")
+		}
+		got := StmtsToString(res.Stmts)
+		for _, want := range []string{
+			"for (i = 0; i < a4; i = Number(i) + 1) {",
+			"s = a3[i] + s;",
+			"return s;",
+		} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("output missing %q:\n%s", want, got)
+			}
+		}
+		if strings.Contains(got, "while (") {
+			t.Fatalf("counting loop was not emitted as for:\n%s", got)
+		}
+		d := newDctx(f, m)
+		meth, ok := liftIR(d)
+		if !ok {
+			t.Fatal("liftIR failed")
+		}
+		header := meth.Blocks[1]
+		if len(header.Phis) == 0 {
+			t.Fatal("loop header has no Phi")
+		}
+		for _, phi := range header.Phis {
+			if len(phi.Incoming) != len(header.Pred) {
+				t.Fatalf("Phi reg %d incoming %d, preds %d", phi.Reg, len(phi.Incoming), len(header.Pred))
+			}
+			for i, v := range phi.Incoming {
+				if v == nil {
+					t.Fatalf("Phi reg %d incoming[%d] is nil", phi.Reg, i)
+				}
+			}
+		}
+	})
+
+	t.Run("labeled", func(t *testing.T) {
+		f := irOpenFixture(t, "../../testdata/flow_fallback.abc")
+		m := irFixtureMethod(t, f, "#*#labeled")
+		res, err := Method(f, m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !res.IR {
+			t.Fatal("labeled did not use the IR backend")
+		}
+		got := StmtsToString(res.Stmts)
+		want := "let v0: number = 0;\n" +
+			"while (true) {\n" +
+			"  if (a3) {\n    v0 = Number(v0) + 1;\n    continue;\n  }\n" +
+			"  if (a4) {\n    break;\n  }\n" +
+			"  v0 = Number(v0) - 1;\n" +
+			"}\n" +
+			"return v0;\n"
+		if got != want {
+			t.Fatalf("output:\n%s\nwant:\n%s", got, want)
+		}
+	})
+}
+
+// TestIRLoopDeadCarriedPhiPruned verifies a dead loop-carried header Phi is
+// removed by irOptimize while the live loop Phi and its backedge update stay.
+func TestIRLoopDeadCarriedPhiPruned(t *testing.T) {
+	d := irTestRegionCtx(4, nil)
+	meth := newIRMethod(d.f, d.m)
+	meth.Blocks = nil
+	b0 := irTestBlock(meth, 0)
+	b1 := irTestBlock(meth, 1)
+	b2 := irTestBlock(meth, 2)
+	b3 := irTestBlock(meth, 3)
+
+	initI := irTestBlockConst(meth, b0, intExpr(0))
+	initDead := irTestBlockConst(meth, b0, intExpr(7))
+	n := irTestBlockConst(meth, b0, varExpr("n"))
+
+	live := meth.newValue()
+	b1.Cond = irTestBlockUn(meth, b1, "!", irTestBlockBin(meth, b1, "!==", live, n))
+	b1.Target = 3
+
+	dead := meth.newValue()
+	one := irTestBlockConst(meth, b2, intExpr(1))
+	nextLive := irTestBlockBin(meth, b2, "+", live, one)
+	nextDead := irTestBlockBin(meth, b2, "+", dead, one)
+	irTestReturn(meth, b3, live)
+
+	b1.Phis = append(b1.Phis,
+		&irPhi{Result: live, Incoming: []*irValue{initI, nextLive}, Reg: 0},
+		&irPhi{Result: dead, Incoming: []*irValue{initDead, nextDead}, Reg: 1},
+	)
+	meth.phiUse([]*irValue{initI, nextLive})
+	meth.phiUse([]*irValue{initDead, nextDead})
+
+	irTestEdge(b0, b1)
+	irTestEdge(b1, b3)
+	irTestEdge(b1, b2)
+	irTestEdge(b2, b1)
+
+	irOptimize(meth)
+
+	if len(b1.Phis) != 1 || b1.Phis[0].Result != live {
+		t.Fatalf("surviving header Phis = %+v, want only the live Phi", b1.Phis)
+	}
+	if nextDead.Def != nil || initDead.Def != nil {
+		t.Fatalf("dead loop-carried values survived: init=%v next=%v", initDead.Def, nextDead.Def)
+	}
+	if live.Def != nil || nextLive.Def == nil {
+		t.Fatalf("live loop-carried values were removed")
+	}
+}
+
+// TestIRLoopInsideIf builds a loop inside the taken arm of an if and checks
+// the header-Phi initialization, the arm's else assignment, and the merged
+// value visible after the if.
+func TestIRLoopInsideIf(t *testing.T) {
+	d := irTestRegionCtx(5, nil)
+	meth := newIRMethod(d.f, d.m)
+	meth.Blocks = nil
+	b0 := irTestBlock(meth, 0)
+	b1 := irTestBlock(meth, 1)
+	b2 := irTestBlock(meth, 2)
+	b3 := irTestBlock(meth, 3)
+	b4 := irTestBlock(meth, 4)
+
+	c := irTestBlockConst(meth, b0, varExpr("c"))
+	b0.Cond = c
+	b0.Target = 2
+
+	n := irTestBlockConst(meth, b0, varExpr("n"))
+	elseVal := irTestBlockConst(meth, b1, intExpr(5))
+
+	// Argument register 4 renders as a0 and needs no declaration.
+	initA := meth.newValue()
+	initInsn := &irInsn{index: meth.nextInsn, op: irOpReg, name: "a0"}
+	meth.nextInsn++
+	initInsn.setResult(initA)
+
+	loopVal := meth.newValue()
+	b2.Cond = irTestBlockUn(meth, b2, "!", irTestBlockBin(meth, b2, "!==", loopVal, n))
+	b2.Target = 4
+	one := irTestBlockConst(meth, b3, intExpr(1))
+	nextA := irTestBlockBin(meth, b3, "+", loopVal, one)
+
+	joinVal := meth.newValue()
+	irTestReturn(meth, b4, joinVal)
+
+	b2.Phis = append(b2.Phis, &irPhi{Result: loopVal, Incoming: []*irValue{initA, nextA}, Reg: 4})
+	meth.phiUse([]*irValue{initA, nextA})
+	b4.Phis = append(b4.Phis, &irPhi{Result: joinVal, Incoming: []*irValue{elseVal, loopVal}, Reg: 4})
+	meth.phiUse([]*irValue{elseVal, loopVal})
+
+	irTestEdge(b0, b2)
+	irTestEdge(b0, b1)
+	irTestEdge(b1, b4)
+	irTestEdge(b2, b4)
+	irTestEdge(b2, b3)
+	irTestEdge(b3, b2)
+
+	meth.Loops = map[int]*irLoopInfo{
+		2: {Header: 2, End: 4, Body: []bool{false, false, true, true, false, false}, Backedges: map[int]bool{3: true}},
+	}
+	loopIf := &region{
+		kind: regionIf, lo: 2, hi: 4, cond: 2, join: 4,
+		head: &region{kind: regionBlock, lo: 2, hi: 3},
+		els:  &region{kind: regionBlock, lo: 3, hi: 4},
+	}
+	loopNode := &region{kind: regionLoop, lo: 2, hi: 4, loop: &loop{header: 2, latch: 3, end: 4}, body: loopIf}
+	ifNode := &region{
+		kind: regionIf, lo: 0, hi: 4, cond: 0, join: 4,
+		head: &region{kind: regionBlock, lo: 0, hi: 1},
+		then: loopNode,
+		els:  &region{kind: regionBlock, lo: 1, hi: 2},
+	}
+	root := &region{
+		kind: regionSeq, lo: 0, hi: 5,
+		children: []*region{
+			ifNode,
+			{kind: regionBlock, lo: 4, hi: 5},
+		},
+	}
+	d.regions = root
+
+	if !emitIR(d, meth) {
+		t.Fatal("emitIR failed")
+	}
+	want := "if (c) {\n" +
+		"  while (a0 !== n) {\n    a0 = a0 + 1;\n  }\n" +
+		"} else {\n  a0 = 5;\n}\n" +
+		"return a0;\n"
+	if got := StmtsToString(d.stmts); got != want {
+		t.Fatalf("output:\n%s\nwant:\n%s", got, want)
 	}
 }
