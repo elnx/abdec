@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/elnx/abdec/internal/abc"
+	"github.com/elnx/abdec/internal/isa"
 )
 
 func openControlFlowForMethod(t *testing.T, name string) (*abc.File, *abc.Method) {
@@ -71,7 +72,7 @@ func TestRecoverForMovesInit(t *testing.T) {
 		&Assign{Target: varExpr("v5"), Value: &Bin{Op: "+", L: varExpr("v5"), R: varExpr("v8")}},
 		&Assign{Target: varExpr("v8"), Value: &Bin{Op: "+", L: varExpr("v8"), R: intExpr(1)}},
 	}
-	st := d.recoverFor(&While{Cond: &Bin{Op: "<", L: varExpr("v8"), R: varExpr("a4")}, Body: body})
+	st := d.recoverFor(&While{Cond: &Bin{Op: "<", L: varExpr("v8"), R: varExpr("a4")}, Body: body}, nil)
 	f, ok := st.(*For)
 	if !ok {
 		t.Fatalf("got %T, want *For", st)
@@ -104,7 +105,7 @@ func TestRecoverForDoesNotStealUnrelatedInit(t *testing.T) {
 		&Assign{Target: varExpr("v5"), Value: &Bin{Op: "+", L: varExpr("v5"), R: varExpr("v8")}},
 		&Assign{Target: varExpr("v8"), Value: &Bin{Op: "+", L: varExpr("v8"), R: intExpr(1)}},
 	}
-	st := d.recoverFor(&While{Cond: &Bin{Op: "<", L: varExpr("v8"), R: varExpr("a4")}, Body: body})
+	st := d.recoverFor(&While{Cond: &Bin{Op: "<", L: varExpr("v8"), R: varExpr("a4")}, Body: body}, nil)
 	f, ok := st.(*For)
 	if !ok {
 		t.Fatalf("got %T, want *For", st)
@@ -129,7 +130,7 @@ func TestRecoverForDropsDeadMaterialization(t *testing.T) {
 		&Assign{Target: varExpr("v9"), Value: &Call{Callee: varExpr("Number"), Args: []Expr{varExpr("v8")}}},
 		&Assign{Target: varExpr("v10"), Value: varExpr("a3")},
 	}
-	st := d.recoverFor(&While{Cond: &Bin{Op: "<", L: varExpr("v8"), R: varExpr("a4")}, Body: body})
+	st := d.recoverFor(&While{Cond: &Bin{Op: "<", L: varExpr("v8"), R: varExpr("a4")}, Body: body}, nil)
 	f, ok := st.(*For)
 	if !ok {
 		t.Fatalf("got %T, want *For", st)
@@ -153,7 +154,7 @@ func TestRecoverForKeepsLiveMaterialization(t *testing.T) {
 		&Assign{Target: varExpr("v8"), Value: &Bin{Op: "+", L: varExpr("v8"), R: intExpr(1)}},
 		&Assign{Target: varExpr("v9"), Value: varExpr("v8")},
 	}
-	st := d.recoverFor(&While{Cond: &Bin{Op: "<", L: varExpr("v8"), R: varExpr("a4")}, Body: body})
+	st := d.recoverFor(&While{Cond: &Bin{Op: "<", L: varExpr("v8"), R: varExpr("a4")}, Body: body}, nil)
 	f, ok := st.(*For)
 	if !ok {
 		t.Fatalf("got %T, want *For", st)
@@ -191,9 +192,138 @@ func TestRecoverForRejectsNonLoops(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			d := &dctx{}
-			if got := d.recoverFor(tc.st); got != tc.st {
+			if got := d.recoverFor(tc.st, nil); got != tc.st {
 				t.Fatalf("converted to %T:\n%s", got, StmtsToString([]Stmt{got}))
 			}
 		})
+	}
+}
+
+// repeatALoopCFG models the repeatA loop at instruction level:
+//
+//	header: read i, branch to body or exit
+//	body:   write s and a dead temporary, jump back to header
+//	exit:   read s and return
+//
+// Liveness therefore keeps s live across the loop but not the dead temporary.
+func repeatALoopCFG(t *testing.T) *cfg {
+	t.Helper()
+	c := testCFG(
+		[]isa.Inst{probeInst(t, "lda", 8)},
+		[]isa.Inst{
+			probeInst(t, "lda", 8),
+			probeInst(t, "sta", 5),
+			probeInst(t, "lda", 8),
+			probeInst(t, "sta", 9),
+		},
+		[]isa.Inst{probeInst(t, "lda", 5), probeInst(t, "return")},
+	)
+	linkCFG(c, 0, 1)
+	linkCFG(c, 0, 2)
+	linkCFG(c, 1, 0)
+	return c
+}
+
+func repeatALoopDctx(t *testing.T, c *cfg) *dctx {
+	t.Helper()
+	return &dctx{
+		m:    &abc.Method{Code: &abc.Code{NumVRegs: 10}},
+		cfg:  c,
+		env:  &env{reg: map[uint32]Expr{}},
+		used: map[uint32]bool{},
+		stmts: []Stmt{
+			&Let{Name: "v8", Value: intExpr(0), Decl: true},
+		},
+	}
+}
+
+// TestRecoverForKeepsLoopCarriedCopy is the repeatA regression: the materialized
+// accumulator update is the only statement that carries s into the next
+// iteration and its value is read after the loop, so liveness must keep it even
+// though no already-emitted statement reads v5.
+func TestRecoverForKeepsLoopCarriedCopy(t *testing.T) {
+	d := repeatALoopDctx(t, repeatALoopCFG(t))
+	body := []Stmt{
+		&Assign{Target: varExpr("v8"), Value: &Bin{Op: "+", L: varExpr("v8"), R: intExpr(1)}},
+		&Assign{Target: varExpr("v5"), Value: &Bin{Op: "+", L: varExpr("v5"), R: stringExpr("A")}},
+	}
+	l := &loop{header: 0, latch: 1, end: 2}
+	st := d.recoverFor(&While{Cond: &Bin{Op: "<", L: varExpr("v8"), R: varExpr("a4")}, Body: body}, l)
+	f, ok := st.(*For)
+	if !ok {
+		t.Fatalf("got %T, want *For", st)
+	}
+	if len(f.Post) != 2 {
+		t.Fatalf("post = %s, want counter update and loop-carried copy", StmtsToString(f.Post))
+	}
+	if got, want := inlineStmt(f.Post[1]), `v5 = v5 + "A"`; got != want {
+		t.Fatalf("loop-carried copy = %q, want %q", got, want)
+	}
+}
+
+// TestRecoverForDropsDeadCopyWithLiveness proves the optimization still fires
+// when the liveness model is available: v9 is written on the backedge but never
+// read at the loop header or after the exit.
+func TestRecoverForDropsDeadCopyWithLiveness(t *testing.T) {
+	d := repeatALoopDctx(t, repeatALoopCFG(t))
+	body := []Stmt{
+		&Assign{Target: varExpr("v8"), Value: &Bin{Op: "+", L: varExpr("v8"), R: intExpr(1)}},
+		&Assign{Target: varExpr("v9"), Value: varExpr("v8")},
+	}
+	l := &loop{header: 0, latch: 1, end: 2}
+	st := d.recoverFor(&While{Cond: &Bin{Op: "<", L: varExpr("v8"), R: varExpr("a4")}, Body: body}, l)
+	f, ok := st.(*For)
+	if !ok {
+		t.Fatalf("got %T, want *For", st)
+	}
+	if len(f.Body) != 0 {
+		t.Fatalf("body = %s, want empty", StmtsToString(f.Body))
+	}
+	if len(f.Post) != 1 {
+		t.Fatalf("post = %s, want only the counter update", StmtsToString(f.Post))
+	}
+}
+
+// TestRecoverForRepeatAFixture decompiles the reported repeatA shape end to
+// end. The fixture is compiled without debug info, so the accumulator stays v1
+// and is eligible for the backedge-copy optimization that used to delete it.
+func TestRecoverForRepeatAFixture(t *testing.T) {
+	data, err := os.ReadFile("../../testdata/repeatA.abc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := abc.Open(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m *abc.Method
+	for _, c := range f.Classes {
+		for _, mm := range c.Methods {
+			if mm.Name == "#*#repeatA" {
+				m = mm
+			}
+		}
+	}
+	if m == nil {
+		t.Fatal("repeatA method not found")
+	}
+	res, err := Method(f, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var loop *For
+	for _, st := range res.Stmts {
+		if lp, ok := st.(*For); ok {
+			loop = lp
+		}
+	}
+	if loop == nil {
+		t.Fatalf("no for loop:\n%s", StmtsToString(res.Stmts))
+	}
+	if len(loop.Post) != 2 {
+		t.Fatalf("post = %s, want counter update and loop-carried accumulator", StmtsToString(loop.Post))
+	}
+	if got := inlineStmt(loop.Post[1]); !strings.Contains(got, "v1") {
+		t.Fatalf("loop-carried accumulator = %q, want an assignment to v1", got)
 	}
 }

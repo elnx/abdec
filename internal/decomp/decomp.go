@@ -1063,7 +1063,7 @@ func (d *dctx) emitLoop(l *loop) {
 		}
 	}
 	st := loopStatement(body)
-	st = d.recoverFor(st)
+	st = d.recoverFor(st, l)
 	st = d.recoverForOf(st)
 	if headerLabel {
 		d.emitLabel(l.header, "")

@@ -2,6 +2,7 @@ package decomp
 
 import (
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -21,7 +22,12 @@ import (
 // header, moves the counter update into the post clause, and drops copies whose
 // temporaries have no other reader. Anything that is not a clear numeric loop
 // is returned unchanged.
-func (d *dctx) recoverFor(st Stmt) Stmt {
+//
+// l is the loop the while was emitted for, or nil when recoverFor is called
+// without CFG context. It lets the copy elimination consult method liveness,
+// because a register that is live at the loop header or after the loop exit can
+// be read by instructions that have not been emitted yet.
+func (d *dctx) recoverFor(st Stmt, l *loop) Stmt {
 	w, ok := st.(*While)
 	if !ok || w.Cond == nil {
 		return st
@@ -70,7 +76,7 @@ func (d *dctx) recoverFor(st Stmt) Stmt {
 	// case rather than risk dropping a live value.
 	dropSafe := !forExprHasRaw(cond) && !forStmtsHaveRaw(body) && !forStmtsHaveRaw(d.stmts)
 	for _, s := range body[upd+1:] {
-		if dropSafe && d.forCanDropCopy(s, f.Body, body[upd], body[upd+1:], cond, loopVar) {
+		if dropSafe && d.forCanDropCopy(s, f.Body, body[upd], body[upd+1:], cond, loopVar, l) {
 			continue
 		}
 		// Keeping an unprovably dead copy in the post clause preserves the
@@ -299,14 +305,20 @@ func forExprHasRaw(e Expr) bool {
 
 // forCanDropCopy reports whether a backedge materialization can be deleted.
 // The target must be a register temporary that nothing else reads, and the
-// value must be an effect-free copy or numeric conversion.
-func (d *dctx) forCanDropCopy(s Stmt, body []Stmt, update Stmt, tail []Stmt, cond Expr, loopVar string) bool {
+// value must be an effect-free copy or numeric conversion. A register the
+// liveness model reports live at the loop header or exit is never dropped: its
+// value is read either by the next iteration or by code after the loop, which
+// use counting over already-emitted statements cannot see.
+func (d *dctx) forCanDropCopy(s Stmt, body []Stmt, update Stmt, tail []Stmt, cond Expr, loopVar string, l *loop) bool {
 	a, ok := s.(*Assign)
 	if !ok {
 		return false
 	}
 	tv, ok := a.Target.(*Var)
 	if !ok || tv.Name == loopVar || !forLooksLikeTemp(tv.Name) || !forDroppableValue(a.Value) {
+		return false
+	}
+	if reg, ok := d.forCopyReg(tv.Name); ok && d.forCopyLive(l, reg) {
 		return false
 	}
 	uses := map[string]int{}
@@ -324,6 +336,42 @@ func (d *dctx) forCanDropCopy(s Stmt, body []Stmt, update Stmt, tail []Stmt, con
 		collectUses(st, uses)
 	}
 	return uses[tv.Name] == 0
+}
+
+// forCopyReg maps a materialization target back to the local register it
+// writes. Only the vN placeholders regName emits for local registers are
+// mapped; $t temporaries are decompiler-level locals with no register liveness
+// and keep the textual use-count fallback.
+func (d *dctx) forCopyReg(name string) (uint32, bool) {
+	if d.m == nil || d.m.Code == nil || len(name) < 2 || name[0] != 'v' {
+		return 0, false
+	}
+	n, err := strconv.ParseUint(name[1:], 10, 32)
+	if err != nil || n >= uint64(d.m.Code.NumVRegs) {
+		return 0, false
+	}
+	r := uint32(n)
+	// A stable debug name would have changed regName and therefore the
+	// emitted target, so a mismatch means the name is not this register.
+	if d.regName(r) != name {
+		return 0, false
+	}
+	return r, true
+}
+
+// forCopyLive reports whether the register written by a backedge copy may still
+// be read at the loop header or after the loop exit. Without a loop or CFG the
+// model cannot answer, so the caller keeps the textual use-count behavior. A
+// register beyond the model's tracked range stays conservatively live.
+func (d *dctx) forCopyLive(l *loop, r uint32) bool {
+	if l == nil || d.cfg == nil {
+		return false
+	}
+	model := d.liveness()
+	if int(r) >= model.regCount() {
+		return true
+	}
+	return model.regLiveIn(l.header, r) || model.regLiveIn(l.end, r)
 }
 
 // forDroppableValue allows values whose evaluation has no observable effect.
