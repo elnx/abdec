@@ -1,0 +1,404 @@
+package decomp
+
+// This file makes escaping local declarations explicit at method entry.
+//
+// The emitters materialize a register at its first store, which can sit inside
+// a branch, a loop body or a handler. ArkTS `let` is block scoped, so a later
+// read of that name outside the block neither sees the stored value nor, when
+// no outer declaration exists, resolves at all. The pass hoists one
+// declaration to method entry and rewrites the declaring `Let` into an
+// assignment. The value expression stays where it was emitted, so conditional
+// evaluation and effect order are unchanged; only the binding becomes
+// method-scoped.
+//
+// The analysis follows the emitted statement order and is conservative:
+//   - a declaration escapes when its name is read after the declaring list in
+//     an enclosing list, in a later sibling of that list (the else branch of an
+//     if, a later switch clause, a catch/finally handler), or by raw text that
+//     may mention it;
+//   - loop bodies additionally treat condition and post expressions as later,
+//     because a body block is not visible there;
+//   - `for` initializer declarations keep their header scope, so reads in the
+//     condition, body or post do not force a hoist.
+//
+// Reads that occur only before a declaration are not fixed: the pass never
+// moves a binding backwards past its first possible definition. The same holds
+// for loop bindings (`for (const x of ...)`), which cannot be hoisted without
+// rewriting the loop.
+
+// escapedLet collects the hoist metadata for one escaping name.
+type escapedLet struct {
+	typ      string
+	conflict bool
+}
+
+// scopeCheck is the state of one hoisting pass.
+type scopeCheck struct {
+	// decls holds every `let` declaration name in the method. Raw text is
+	// matched against it, so only names a hoist could be about are tracked.
+	decls map[string]bool
+	// predeclared names are already declared before the body by the caller
+	// (renderer entry declarations, arguments). They are never hoisted or
+	// rewritten: the existing declaration already makes later reads legal.
+	predeclared map[string]bool
+	// esc maps an escaping name to the hoist metadata.
+	esc map[string]*escapedLet
+	// nodes records the exact declarations to turn into assignments. A name
+	// can also be declared in a block where it does not escape, so rewrites
+	// are keyed by node rather than by name.
+	nodes map[*Let]bool
+}
+
+// hoistEscapingLets returns stmts with every declaration that is read outside
+// its lexical block made explicit at method entry. Each such nested `let`
+// becomes an assignment; one `let` declaration is prepended per escaping name
+// unless the name is already declared by a direct method-level `let` or by
+// predeclared.
+//
+// predeclared may be nil. It lists names the caller declares before stmts
+// (arguments and renderer-provided locals); those names are left untouched.
+// The pass preserves every statement and never moves a value expression, so a
+// branch-local initializer still only runs when the branch runs.
+func hoistEscapingLets(stmts []Stmt, predeclared map[string]bool) []Stmt {
+	if len(stmts) == 0 {
+		return stmts
+	}
+	names := make(map[string]bool)
+	forEachStmt(stmts, func(s Stmt) {
+		if l, ok := s.(*Let); ok && l.Decl && l.Name != "" {
+			names[l.Name] = true
+		}
+	})
+	if len(names) == 0 {
+		return stmts
+	}
+	// A direct method-level `let` already covers later reads; hoisting another
+	// declaration with the same name would declare it twice in one scope.
+	top := make(map[string]bool)
+	for _, s := range stmts {
+		if l, ok := s.(*Let); ok && l.Decl && l.Name != "" {
+			top[l.Name] = true
+		}
+	}
+	c := &scopeCheck{
+		decls:       names,
+		predeclared: predeclared,
+		esc:         make(map[string]*escapedLet),
+		nodes:       make(map[*Let]bool),
+	}
+	c.scanList(stmts, nil)
+	if len(c.esc) == 0 {
+		return stmts
+	}
+	c.splitEscapingForInit(stmts)
+	var prefix []Stmt
+	seen := make(map[string]bool, len(c.esc))
+	forEachStmt(stmts, func(s Stmt) {
+		l, ok := s.(*Let)
+		if !ok || !l.Decl || l.Name == "" || !c.nodes[l] {
+			return
+		}
+		name := l.Name
+		if seen[name] || top[name] {
+			return
+		}
+		e := c.esc[name]
+		if e == nil {
+			// A forced for-header declaration whose name the caller already
+			// declares before the body needs no hoist.
+			return
+		}
+		seen[name] = true
+		typ := e.typ
+		if e.conflict {
+			// Two escaping declarations of the same name disagree on the
+			// recovered type; a bare declaration is the only safe common one.
+			typ = ""
+		}
+		prefix = append(prefix, &Let{Name: name, Type: typ, Decl: true})
+	})
+	forEachStmt(stmts, func(s Stmt) {
+		if l, ok := s.(*Let); ok && c.nodes[l] {
+			l.Decl = false
+			l.Type = ""
+		}
+	})
+	if len(prefix) == 0 {
+		return stmts
+	}
+	return append(prefix, stmts...)
+}
+
+// splitEscapingForInit handles a for header that mixes declarations with the
+// assignments produced by the rewrite. writeInlineStmts joins the clauses with
+// commas, so after one declaration becomes an expression the remaining `let`
+// clauses would be invalid or would shadow the hoisted name. Every declaration
+// in such a header is hoisted and turned into an assignment instead.
+func (c *scopeCheck) splitEscapingForInit(stmts []Stmt) {
+	forEachStmt(stmts, func(s Stmt) {
+		f, ok := s.(*For)
+		if !ok {
+			return
+		}
+		split := false
+		for _, init := range f.Init {
+			if l, ok := init.(*Let); ok && c.nodes[l] {
+				split = true
+				break
+			}
+		}
+		if !split {
+			return
+		}
+		for _, init := range f.Init {
+			l, ok := init.(*Let)
+			if !ok || !l.Decl || l.Name == "" {
+				continue
+			}
+			c.nodes[l] = true
+			if !c.predeclared[l.Name] {
+				c.noteHoist(l)
+			}
+		}
+	})
+}
+
+// scanList marks declarations in list whose name is read after list. outside
+// holds the names read after the list in the enclosing context; later is the
+// same set extended with reads of the following siblings in list.
+func (c *scopeCheck) scanList(list []Stmt, outside map[string]bool) {
+	if len(list) == 0 {
+		return
+	}
+	later := c.cloneReads(outside)
+	for i := len(list) - 1; i >= 0; i-- {
+		s := list[i]
+		if l, ok := s.(*Let); ok {
+			// A read later in the same list is in scope: the declaration only
+			// escapes to the enclosing context.
+			if l.Decl && l.Name != "" && outside[l.Name] {
+				c.markEscaping(l)
+			}
+		} else {
+			c.scanNested(s, later)
+		}
+		c.addStmtReads(s, later)
+	}
+}
+
+// markEscaping records l as a declaration to hoist. Names the caller already
+// declares before the body need no rewrite.
+func (c *scopeCheck) markEscaping(l *Let) {
+	if c.predeclared[l.Name] {
+		return
+	}
+	c.nodes[l] = true
+	c.noteHoist(l)
+}
+
+// noteHoist records the declaration metadata for name. The first non-empty
+// type wins; conflicting types leave the hoisted declaration untyped.
+func (c *scopeCheck) noteHoist(l *Let) {
+	e := c.esc[l.Name]
+	if e == nil {
+		c.esc[l.Name] = &escapedLet{typ: l.Type}
+		return
+	}
+	if l.Type == "" {
+		return
+	}
+	if e.typ == "" {
+		e.typ = l.Type
+	} else if e.typ != l.Type {
+		e.conflict = true
+	}
+}
+
+// scanNested scans the child statement lists of s. later holds the names read
+// after s in its own list; a child block does not see those, so they are part
+// of its outside context.
+func (c *scopeCheck) scanNested(s Stmt, later map[string]bool) {
+	switch x := s.(type) {
+	case *If:
+		thenOut := later
+		if len(x.Else) > 0 {
+			// The else branch is a later sibling, so its reads are outside the
+			// then block. Reads in the then branch stay untouched for the else
+			// block: they precede the declaration.
+			thenOut = c.mergeReads(later, c.readsOfStmts(x.Else))
+		}
+		c.scanList(x.Then, thenOut)
+		c.scanList(x.Else, later)
+	case *While:
+		// The condition runs again after every iteration, outside the body
+		// block.
+		c.scanList(x.Body, c.mergeReads(later, c.readsOfExpr(x.Cond)))
+	case *DoWhile:
+		c.scanList(x.Body, c.mergeReads(later, c.readsOfExpr(x.Cond)))
+	case *For:
+		// A declaration in the initializer is visible in the condition, body
+		// and post clause, so only reads after the loop make it escape.
+		c.scanList(x.Init, later)
+		c.scanList(x.Post, later)
+		bodyOut := c.mergeReads(later, c.readsOfExpr(x.Cond), c.readsOfStmts(x.Post))
+		c.scanList(x.Body, bodyOut)
+	case *ForOf:
+		// The loop variable is its own binding and cannot be hoisted.
+		c.scanList(x.Body, later)
+	case *Switch:
+		for i := range x.Cases {
+			out := c.cloneReads(later)
+			for j := i + 1; j < len(x.Cases); j++ {
+				c.addExprReads(x.Cases[j].Value, out)
+				c.addStmtsReads(x.Cases[j].Body, out)
+			}
+			c.scanList(x.Cases[i].Body, out)
+		}
+	case *Try:
+		// Handlers and the finally block run after the try body.
+		finally := c.readsOfStmts(x.Finally)
+		catches := make(map[string]bool)
+		for i := range x.Catches {
+			c.addStmtsReads(x.Catches[i].Body, catches)
+		}
+		c.scanList(x.Body, c.mergeReads(later, catches, finally))
+		for i := range x.Catches {
+			out := c.cloneReads(later)
+			for j := i + 1; j < len(x.Catches); j++ {
+				c.addStmtsReads(x.Catches[j].Body, out)
+			}
+			c.addReads(out, finally)
+			c.scanList(x.Catches[i].Body, out)
+		}
+		c.scanList(x.Finally, later)
+	}
+}
+
+// addStmtsReads adds every name read in list to out.
+func (c *scopeCheck) addStmtsReads(list []Stmt, out map[string]bool) {
+	for _, s := range list {
+		c.addStmtReads(s, out)
+	}
+}
+
+// addStmtReads adds every name read in s to out. Declaration names are not
+// reads; raw statements and raw expressions are matched against the method's
+// declaration names, because their text may mention any of them.
+func (c *scopeCheck) addStmtReads(s Stmt, out map[string]bool) {
+	switch x := s.(type) {
+	case *Let:
+		c.addExprReads(x.Value, out)
+	case *Assign:
+		c.addExprReads(x.Target, out)
+		c.addExprReads(x.Value, out)
+	case *ExprStmt:
+		c.addExprReads(x.Value, out)
+	case *Return:
+		c.addExprReads(x.Value, out)
+	case *Throw:
+		c.addExprReads(x.Value, out)
+	case *If:
+		c.addExprReads(x.Cond, out)
+		c.addStmtsReads(x.Then, out)
+		c.addStmtsReads(x.Else, out)
+	case *While:
+		c.addExprReads(x.Cond, out)
+		c.addStmtsReads(x.Body, out)
+	case *DoWhile:
+		c.addExprReads(x.Cond, out)
+		c.addStmtsReads(x.Body, out)
+	case *For:
+		c.addExprReads(x.Cond, out)
+		c.addStmtsReads(x.Init, out)
+		c.addStmtsReads(x.Post, out)
+		c.addStmtsReads(x.Body, out)
+	case *ForOf:
+		c.addExprReads(x.Iterable, out)
+		c.addStmtsReads(x.Body, out)
+	case *Switch:
+		c.addExprReads(x.Discriminant, out)
+		for _, cl := range x.Cases {
+			c.addExprReads(cl.Value, out)
+			c.addStmtsReads(cl.Body, out)
+		}
+	case *Try:
+		c.addStmtsReads(x.Body, out)
+		for _, cl := range x.Catches {
+			c.addStmtsReads(cl.Body, out)
+		}
+		c.addStmtsReads(x.Finally, out)
+	case *RawStmt:
+		c.addRawReads(x.Text, out)
+	}
+}
+
+// addExprReads adds every variable read in e to out.
+func (c *scopeCheck) addExprReads(e Expr, out map[string]bool) {
+	if e == nil {
+		return
+	}
+	forOfWalkExpr(e, func(x Expr) {
+		switch v := x.(type) {
+		case *Var:
+			out[v.Name] = true
+		case *Raw:
+			c.addRawReads(v.Text, out)
+		}
+	})
+}
+
+// addRawReads treats raw text as a mention of every declared name it contains
+// as a whole identifier. Raw statements and expressions are emitted verbatim,
+// so a name in one cannot be assumed unused.
+func (c *scopeCheck) addRawReads(text string, out map[string]bool) {
+	for name := range c.decls {
+		if mentionsIdent(text, name) {
+			out[name] = true
+		}
+	}
+}
+
+func (c *scopeCheck) readsOfStmts(list []Stmt) map[string]bool {
+	if len(list) == 0 {
+		return nil
+	}
+	out := make(map[string]bool)
+	c.addStmtsReads(list, out)
+	return out
+}
+
+func (c *scopeCheck) readsOfExpr(e Expr) map[string]bool {
+	if e == nil {
+		return nil
+	}
+	out := make(map[string]bool)
+	c.addExprReads(e, out)
+	return out
+}
+
+// cloneReads copies src into a non-nil set that the scan can extend.
+func (c *scopeCheck) cloneReads(src map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(src)+4)
+	for name := range src {
+		out[name] = true
+	}
+	return out
+}
+
+// mergeReads returns a new set with every name from base and extra.
+func (c *scopeCheck) mergeReads(base map[string]bool, extra ...map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(base)+8)
+	for name := range base {
+		out[name] = true
+	}
+	for _, m := range extra {
+		c.addReads(out, m)
+	}
+	return out
+}
+
+func (c *scopeCheck) addReads(dst, src map[string]bool) {
+	for name := range src {
+		dst[name] = true
+	}
+}
