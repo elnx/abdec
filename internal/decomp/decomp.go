@@ -79,9 +79,13 @@ type dctx struct {
 	exportNames  map[uint8]string
 	// Shared method-level analysis derived from the decoded CFG.
 	features methodFeatures
-	// regions is the CFG-derived structured view. It is used by the try and
-	// fallback layers; normal emission still uses the specialized block emitters.
+	// regions is the CFG-derived structured view. It drives the structured
+	// emission hooks and the explicit fallback.
 	regions *region
+	// regionByStart maps the first block of a structured region to its node,
+	// so the block walk can dispatch to the region emitter without rescanning
+	// the tree for every block.
+	regionByStart map[int]*region
 	// Generator/async lowering state; see generator_ops.go.
 	generatorPending string
 	generatorAwaitN  int
@@ -149,12 +153,14 @@ func Method(f *abc.File, m *abc.Method) (res *Result, err error) {
 // gets its own maps, so a second pass with pre-seeded labels starts clean.
 func newDctx(f *abc.File, m *abc.Method) *dctx {
 	c := buildCFG(f, m.Code.Bytes, m.Code.TryBlocks)
+	regions := buildRegionTree(c)
 	return &dctx{
 		f:             f,
 		m:             m,
 		cfg:           c,
 		features:      classifyCFG(c),
-		regions:       buildRegionTree(c),
+		regions:       regions,
+		regionByStart: indexRegionStarts(regions),
 		env:           &env{reg: map[uint32]Expr{}, lex: [][]Expr{{}}},
 		decls:         map[string]bool{},
 		need:          map[string]bool{},
@@ -429,6 +435,33 @@ func (d *dctx) emitRange(lo, hi int, lp *loop) {
 		}
 		if d.emitted[i] || !d.cfg.reachable[i] {
 			i++
+			continue
+		}
+		// Region-driven structured emission. Each hook only claims its own
+		// region kind and declines otherwise, so the specialized emitters below
+		// remain the fallback for shapes the region tree marked opaque.
+		if next, ok := d.emitRegionIfAt(i, hi, lp); ok {
+			if next > i {
+				i = next
+			} else {
+				i++
+			}
+			continue
+		}
+		if next, ok := d.emitRegionLoopAt(i, hi, lp); ok {
+			if next > i {
+				i = next
+			} else {
+				i++
+			}
+			continue
+		}
+		if next, ok := d.emitRegionSwitchAt(i, hi, lp); ok {
+			if next > i {
+				i = next
+			} else {
+				i++
+			}
 			continue
 		}
 		if next, ok := d.recoverSwitch(i, hi, lp); ok {

@@ -311,6 +311,57 @@ func enforceRegionCoverage(c *cfg, root *region) *region {
 	return root
 }
 
+// regionAt returns the structured region that starts at block i, or nil when
+// the block is owned by a region that starts earlier.
+func (d *dctx) regionAt(i int) *region {
+	if d == nil || d.regionByStart == nil {
+		return nil
+	}
+	return d.regionByStart[i]
+}
+
+// indexRegionStarts maps each structured region's first block to its node.
+// Block and opaque leaves are deliberately not indexed: only constructs with a
+// dedicated emitter (if, loop, switch) are dispatched by start block.
+func indexRegionStarts(root *region) map[int]*region {
+	out := map[int]*region{}
+	root.walk(func(r *region) {
+		switch r.kind {
+		case regionIf:
+			out[r.cond] = r
+		case regionLoop:
+			if r.loop != nil {
+				out[r.loop.header] = r
+			}
+		}
+	})
+	return out
+}
+
+func (d *dctx) emitRegionIfAt(i, hi int, lp *loop) (int, bool) {
+	r := d.regionAt(i)
+	if r == nil || r.kind != regionIf || r.join > hi {
+		return 0, false
+	}
+	return d.emitRegionIf(r, i, hi, lp)
+}
+
+func (d *dctx) emitRegionLoopAt(i, hi int, lp *loop) (int, bool) {
+	r := d.regionAt(i)
+	if r == nil || r.kind != regionLoop || r.loop == nil || r.loop.header != i || r.loop.end > hi {
+		return 0, false
+	}
+	return d.emitRegionLoop(r, i, hi, lp)
+}
+
+func (d *dctx) emitRegionSwitchAt(i, hi int, lp *loop) (int, bool) {
+	r := d.regionAt(i)
+	if r == nil {
+		return 0, false
+	}
+	return d.emitRegionSwitch(r, i, hi, lp)
+}
+
 // walk visits r and all descendant regions in source order.
 func (r *region) walk(fn func(*region)) {
 	if r == nil {
