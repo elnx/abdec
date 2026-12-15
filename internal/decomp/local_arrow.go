@@ -1,0 +1,1108 @@
+package decomp
+
+import (
+	"sort"
+	"strings"
+
+	"github.com/elnx/abdec/internal/abc"
+)
+
+// local_arrow.go reconstructs lifted local arrow functions inside the method
+// that defines them. ArkTS compiles a local `const f = (...) => ...` into a
+// separate lambda method defined by the enclosing function; when the arrow
+// captures enclosing locals its standalone top-level rendering leaves those
+// names free. This pass recovers a local declaration in the defining method
+// and suppresses the lifted function.
+
+type localArrowCand struct {
+	m     *abc.Method
+	rec   *abc.Class
+	name  string
+	order int
+}
+
+type localArrowOcc struct {
+	scope *localArrowScope
+}
+
+type localArrowScope struct {
+	parent   *localArrowScope
+	depth    int
+	bindings map[string]bool
+	target   *[]Stmt // nil when declarations cannot be inserted in this scope
+}
+
+func (s *localArrowScope) addBinding(name string) {
+	if s == nil || name == "" {
+		return
+	}
+	if s.bindings == nil {
+		s.bindings = map[string]bool{}
+	}
+	s.bindings[name] = true
+}
+
+type parentScopeAnalysis struct {
+	root          *localArrowScope
+	bindingScopes map[string][]*localArrowScope
+	occ           map[string][]localArrowOcc
+	writes        map[string]bool
+}
+
+func newLocalArrowAnalysis(pe *methodEntry, parent *abc.Method, pw bodyRewrite) *parentScopeAnalysis {
+	a := &parentScopeAnalysis{
+		bindingScopes: map[string][]*localArrowScope{},
+		occ:           map[string][]localArrowOcc{},
+		writes:        map[string]bool{},
+	}
+	root := &localArrowScope{depth: 0, bindings: map[string]bool{}, target: &pe.res.Stmts}
+	a.root = root
+	if parent != nil && parent.Code != nil {
+		n := int(parent.Code.NumArgs)
+		hidden := hiddenArgCount(parent, n)
+		for i := hidden; i < n; i++ {
+			if i == pw.skipArg {
+				continue
+			}
+			a.bindScope(root, argVarName(i))
+		}
+	}
+	if pe != nil && pe.res != nil {
+		for _, d := range pe.res.Decls {
+			if d == "" || isArgVarName(d) || pw.aliases[d] || strings.HasPrefix(d, "$capture_") {
+				continue
+			}
+			a.bindScope(root, d)
+		}
+		a.walkStmts(pe.res.Stmts, root)
+	}
+	return a
+}
+
+func (a *parentScopeAnalysis) bindScope(scope *localArrowScope, name string) {
+	if a == nil || scope == nil || name == "" {
+		return
+	}
+	scope.addBinding(name)
+	for _, existing := range a.bindingScopes[name] {
+		if existing == scope {
+			return
+		}
+	}
+	a.bindingScopes[name] = append(a.bindingScopes[name], scope)
+}
+
+func (a *parentScopeAnalysis) addOcc(name string, scope *localArrowScope, write bool) {
+	if a == nil || name == "" || scope == nil {
+		return
+	}
+	a.occ[name] = append(a.occ[name], localArrowOcc{scope: scope})
+	if write {
+		a.writes[name] = true
+	}
+}
+
+func (a *parentScopeAnalysis) walkStmts(stmts []Stmt, scope *localArrowScope) {
+	for _, s := range stmts {
+		a.walkStmt(s, scope)
+	}
+}
+
+func (a *parentScopeAnalysis) walkStmt(s Stmt, scope *localArrowScope) {
+	switch x := s.(type) {
+	case *Let:
+		if x.Decl {
+			a.bindScope(scope, x.Name)
+		} else if x.Name != "" {
+			a.addOcc(x.Name, scope, true)
+		}
+		a.walkExpr(x.Value, scope)
+	case *Assign:
+		if v, ok := x.Target.(*Var); ok {
+			a.addOcc(v.Name, scope, true)
+		} else {
+			a.walkExpr(x.Target, scope)
+		}
+		a.walkExpr(x.Value, scope)
+	case *ExprStmt:
+		a.walkExpr(x.Value, scope)
+	case *Return:
+		a.walkExpr(x.Value, scope)
+	case *Throw:
+		a.walkExpr(x.Value, scope)
+	case *If:
+		a.walkExpr(x.Cond, scope)
+		thenScope := &localArrowScope{parent: scope, depth: scope.depth + 1, bindings: map[string]bool{}, target: &x.Then}
+		a.walkStmts(x.Then, thenScope)
+		if len(x.Else) > 0 {
+			elseScope := &localArrowScope{parent: scope, depth: scope.depth + 1, bindings: map[string]bool{}, target: &x.Else}
+			a.walkStmts(x.Else, elseScope)
+		}
+	case *While:
+		a.walkExpr(x.Cond, scope)
+		body := &localArrowScope{parent: scope, depth: scope.depth + 1, bindings: map[string]bool{}, target: &x.Body}
+		a.walkStmts(x.Body, body)
+	case *DoWhile:
+		body := &localArrowScope{parent: scope, depth: scope.depth + 1, bindings: map[string]bool{}, target: &x.Body}
+		a.walkStmts(x.Body, body)
+		a.walkExpr(x.Cond, scope)
+	case *For:
+		loop := &localArrowScope{parent: scope, depth: scope.depth + 1, bindings: map[string]bool{}}
+		a.walkStmts(x.Init, loop)
+		a.walkExpr(x.Cond, loop)
+		a.walkStmts(x.Post, loop)
+		body := &localArrowScope{parent: loop, depth: loop.depth + 1, bindings: map[string]bool{}, target: &x.Body}
+		a.walkStmts(x.Body, body)
+	case *ForOf:
+		a.walkExpr(x.Iterable, scope)
+		body := &localArrowScope{parent: scope, depth: scope.depth + 1, bindings: map[string]bool{}, target: &x.Body}
+		if x.Decl != "" {
+			a.bindScope(body, x.Decl)
+		}
+		a.walkStmts(x.Body, body)
+	case *Switch:
+		a.walkExpr(x.Discriminant, scope)
+		for i := range x.Cases {
+			a.walkExpr(x.Cases[i].Value, scope)
+			cs := &localArrowScope{parent: scope, depth: scope.depth + 1, bindings: map[string]bool{}, target: &x.Cases[i].Body}
+			a.walkStmts(x.Cases[i].Body, cs)
+		}
+	case *Try:
+		body := &localArrowScope{parent: scope, depth: scope.depth + 1, bindings: map[string]bool{}, target: &x.Body}
+		a.walkStmts(x.Body, body)
+		for i := range x.Catches {
+			cscope := &localArrowScope{parent: scope, depth: scope.depth + 1, bindings: map[string]bool{}, target: &x.Catches[i].Body}
+			if x.Catches[i].Param != "" {
+				a.bindScope(cscope, x.Catches[i].Param)
+			}
+			a.walkStmts(x.Catches[i].Body, cscope)
+		}
+		if len(x.Finally) > 0 {
+			fin := &localArrowScope{parent: scope, depth: scope.depth + 1, bindings: map[string]bool{}, target: &x.Finally}
+			a.walkStmts(x.Finally, fin)
+		}
+	}
+}
+
+func (a *parentScopeAnalysis) walkExpr(e Expr, scope *localArrowScope) {
+	if e == nil || scope == nil {
+		return
+	}
+	switch x := e.(type) {
+	case *Var:
+		a.addOcc(x.Name, scope, false)
+	case *Prop:
+		a.walkExpr(x.Obj, scope)
+	case *Index:
+		a.walkExpr(x.Obj, scope)
+		a.walkExpr(x.Idx, scope)
+	case *Call:
+		a.walkExpr(x.Callee, scope)
+		for _, arg := range x.Args {
+			a.walkExpr(arg, scope)
+		}
+	case *New:
+		a.walkExpr(x.Callee, scope)
+		for _, arg := range x.Args {
+			a.walkExpr(arg, scope)
+		}
+	case *Bin:
+		a.walkExpr(x.L, scope)
+		a.walkExpr(x.R, scope)
+	case *Un:
+		a.walkExpr(x.X, scope)
+	case *Ternary:
+		a.walkExpr(x.Cond, scope)
+		a.walkExpr(x.Then, scope)
+		a.walkExpr(x.Else, scope)
+	case *ObjectLit:
+		for _, f := range x.Fields {
+			a.walkExpr(f.Value, scope)
+		}
+	case *ArrayLit:
+		for _, el := range x.Elems {
+			a.walkExpr(el, scope)
+		}
+	case *Await:
+		a.walkExpr(x.X, scope)
+	case *Cast:
+		a.walkExpr(x.X, scope)
+	case *ProtocolExpr:
+		a.walkExpr(x.Target, scope)
+	case *Arrow:
+		inner := &localArrowScope{parent: scope, depth: scope.depth + 1, bindings: map[string]bool{}}
+		if x.Result == nil {
+			inner.target = &x.Body
+		}
+		for _, p := range x.Params {
+			a.bindScope(inner, p)
+		}
+		if x.Result != nil {
+			a.walkExpr(x.Result, inner)
+		}
+		a.walkStmts(x.Body, inner)
+	}
+}
+
+type localNameEnv struct {
+	target    map[string]string
+	ambiguous map[string]bool
+}
+
+func newLocalNameEnv() *localNameEnv {
+	return &localNameEnv{target: map[string]string{}, ambiguous: map[string]bool{}}
+}
+
+func (e *localNameEnv) add(raw, rendered string) {
+	if e == nil || raw == "" || rendered == "" || rendered == "this" ||
+		rendered == "args" || rendered == "arguments" || strings.HasPrefix(rendered, "$") {
+		return
+	}
+	if e.ambiguous[rendered] {
+		return
+	}
+	if prev, ok := e.target[rendered]; ok {
+		if prev != raw {
+			delete(e.target, rendered)
+			e.ambiguous[rendered] = true
+		}
+		return
+	}
+	e.target[rendered] = raw
+}
+
+func localArrowParentEnv(parent *abc.Method, pe *methodEntry, pw bodyRewrite, analysis *parentScopeAnalysis) *localNameEnv {
+	env := newLocalNameEnv()
+	for raw, rendered := range pw.renames {
+		env.add(raw, rendered)
+	}
+	if parent != nil && parent.Code != nil {
+		n := int(parent.Code.NumArgs)
+		hidden := hiddenArgCount(parent, n)
+		for i := hidden; i < n; i++ {
+			if i == pw.skipArg {
+				continue
+			}
+			raw := argVarName(i)
+			rendered := raw
+			if r, ok := pw.renames[raw]; ok {
+				rendered = r
+			}
+			env.add(raw, rendered)
+		}
+	}
+	if pe != nil && pe.res != nil {
+		for _, d := range pe.res.Decls {
+			if d == "" || isArgVarName(d) || pw.aliases[d] || strings.HasPrefix(d, "$capture_") {
+				continue
+			}
+			env.add(d, renameBinding(d, pw.renames))
+		}
+	}
+	if analysis != nil {
+		for raw := range analysis.bindingScopes {
+			if isArgVarName(raw) {
+				continue
+			}
+			rendered := renameBinding(raw, pw.renames)
+			env.add(raw, rendered)
+		}
+	}
+	return env
+}
+
+type localArrowPlan struct {
+	cand        *localArrowCand
+	arrow       *Arrow
+	required    map[string]bool
+	deps        []string
+	insertScope *localArrowScope
+}
+
+func reconstructLocalArrowsInGroup(f *abc.File, records []*abc.Class, methodInfo map[*abc.Method]lambdaMethodInfo,
+	allMethods []*abc.Method, cache *methodCache, globals map[string]bool,
+	graph *lambdaCodeGraph, arkuiRec map[*abc.Class]bool, arkuiBuilder map[*abc.Method]bool) {
+	if f == nil || cache == nil || len(allMethods) == 0 {
+		return
+	}
+	order := map[*abc.Method]int{}
+	for i, m := range allMethods {
+		order[m] = i
+	}
+	var cands []*localArrowCand
+	for _, m := range allMethods {
+		if m == nil || m.Code == nil || cache.inlined[m] {
+			continue
+		}
+		info, ok := methodInfo[m]
+		if !ok || info.name == "" || methodNameSkipped(m) || m.IsConstructor() {
+			continue
+		}
+		if arkuiRec[info.rec] && (arkuiBuilder[m] || info.name == "build" || info.name == "initialRender") {
+			continue
+		}
+		if !methodIsLambda(m) {
+			continue
+		}
+		name := info.name
+		if !validIdent(name) || isReservedWord(name) || name == "this" || isArgVarName(name) || strings.HasPrefix(name, "$") {
+			continue
+		}
+		parent, ok := localArrowParentOf(f, m, info, methodInfo, allMethods, cache, graph)
+		if !ok || parent == m {
+			continue
+		}
+		if pinfo, ok := methodInfo[parent]; !ok || pinfo.name == "" || methodNameSkipped(parent) ||
+			isTopLevelModuleMethod(parent) && strings.HasPrefix(parent.Name, "#*@") {
+			continue
+		}
+		if pinfo, ok := methodInfo[parent]; ok && (pinfo.name == "initialRender" || pinfo.name == "build") {
+			continue
+		}
+		if arkuiRec[methodInfo[parent].rec] && (arkuiBuilder[parent] || methodIsLambda(parent)) {
+			// ArkUI builder/component lambdas are consumed by the page
+			// reconstruction pass; mutating their statement trees would make
+			// that parser fail closed.
+			continue
+		}
+		if cache.inlined[parent] {
+			continue
+		}
+		cands = append(cands, &localArrowCand{m: m, rec: info.rec, name: name, order: order[m]})
+	}
+	if len(cands) == 0 {
+		return
+	}
+	groups := map[*abc.Method][]*localArrowCand{}
+	for _, c := range cands {
+		parent, _ := localArrowParentOf(f, c.m, methodInfo[c.m], methodInfo, allMethods, cache, graph)
+		if parent != nil {
+			groups[parent] = append(groups[parent], c)
+		}
+	}
+	// Process innermost parent groups first so a local arrow nested inside
+	// another lifted arrow is already present when the outer arrow is built.
+	heights := map[*abc.Method]int{}
+	heightState := map[*abc.Method]int{}
+	var groupHeight func(*abc.Method) (int, bool)
+	groupHeight = func(p *abc.Method) (int, bool) {
+		if heightState[p] == 1 {
+			return 0, false
+		}
+		if heightState[p] == 2 {
+			return heights[p], true
+		}
+		heightState[p] = 1
+		h := 0
+		for _, c := range groups[p] {
+			if len(groups[c.m]) == 0 {
+				continue
+			}
+			ch, ok := groupHeight(c.m)
+			if !ok {
+				heightState[p] = 0
+				return 0, false
+			}
+			if ch+1 > h {
+				h = ch + 1
+			}
+		}
+		heightState[p] = 2
+		heights[p] = h
+		return h, true
+	}
+	type parentGroup struct {
+		parent *abc.Method
+		height int
+		id     uint32
+		name   string
+	}
+	var pgs []parentGroup
+	for p, list := range groups {
+		h, ok := groupHeight(p)
+		if !ok {
+			continue
+		}
+		list := list
+		sort.SliceStable(list, func(i, j int) bool {
+			li, lj := localArrowSourceLine(list[i].m), localArrowSourceLine(list[j].m)
+			if li > 0 && lj > 0 && li != lj {
+				return li < lj
+			}
+			if list[i].order != list[j].order {
+				return list[i].order < list[j].order
+			}
+			return list[i].name < list[j].name
+		})
+		pgs = append(pgs, parentGroup{parent: p, height: h, id: p.ID, name: methodInfo[p].name})
+	}
+	sort.SliceStable(pgs, func(i, j int) bool {
+		if pgs[i].height != pgs[j].height {
+			return pgs[i].height < pgs[j].height
+		}
+		if pgs[i].id != pgs[j].id {
+			return pgs[i].id < pgs[j].id
+		}
+		return pgs[i].name < pgs[j].name
+	})
+	for _, pg := range pgs {
+		list := groups[pg.parent]
+		processLocalArrowGroup(f, pg.parent, list, methodInfo, cache, globals, arkuiRec)
+	}
+}
+
+func localArrowSourceLine(m *abc.Method) int {
+	if m == nil || m.DebugInfo == nil {
+		return 0
+	}
+	if m.DebugInfo.LineStart > 0 {
+		return int(m.DebugInfo.LineStart)
+	}
+	for _, entry := range m.DebugInfo.Lines {
+		if entry.Line > 0 {
+			return int(entry.Line)
+		}
+	}
+	return 0
+}
+
+func localArrowParentOf(f *abc.File, m *abc.Method, info lambdaMethodInfo, methodInfo map[*abc.Method]lambdaMethodInfo,
+	allMethods []*abc.Method, cache *methodCache, graph *lambdaCodeGraph) (*abc.Method, bool) {
+	if graph != nil && graph.hasCode {
+		if m.ID == 0 || graph.defCount[m.ID] != 1 {
+			return nil, false
+		}
+		defs := graph.definers[m.ID]
+		if len(defs) != 1 || defs[0] == nil || defs[0] == m {
+			return nil, false
+		}
+		parent := defs[0]
+		pinfo, ok := methodInfo[parent]
+		if !ok || pinfo.rec != info.rec || pinfo.name == "" {
+			return nil, false
+		}
+		if graph.refs[parent] == nil || graph.refs[parent][m.ID] == 0 {
+			return nil, false
+		}
+		total := 0
+		for caller, refs := range graph.refs {
+			if n := refs[m.ID]; n > 0 {
+				if caller != parent {
+					return nil, false
+				}
+				total += n
+			}
+		}
+		if total == 0 || total != graph.refCount[m.ID] {
+			return nil, false
+		}
+		return parent, true
+	}
+	// Synthetic fixture fallback: prefer the unique ordinary method that
+	// references the lambda; sibling lifted lambdas may also reference it.
+	var parent, lambdaParent *abc.Method
+	for _, caller := range allMethods {
+		if caller == nil || caller == m || caller.Code == nil {
+			continue
+		}
+		e := cache.get(f, caller)
+		if e == nil || e.err != nil || e.res == nil {
+			continue
+		}
+		if rawMentionsTarget(e.res.Stmts, info.name) {
+			return nil, false
+		}
+		if countNamedVarRefs(e.res.Stmts, info.name) == 0 {
+			continue
+		}
+		if _, ok := methodInfo[caller]; !ok {
+			continue
+		}
+		if methodIsLambda(caller) {
+			if lambdaParent != nil && lambdaParent != caller {
+				lambdaParent = nil
+				break
+			}
+			lambdaParent = caller
+			continue
+		}
+		if parent != nil && parent != caller {
+			return nil, false
+		}
+		parent = caller
+	}
+	if parent != nil {
+		return parent, true
+	}
+	if lambdaParent != nil {
+		return lambdaParent, true
+	}
+	return nil, false
+}
+
+func processLocalArrowGroup(f *abc.File, parent *abc.Method, list []*localArrowCand,
+	methodInfo map[*abc.Method]lambdaMethodInfo, cache *methodCache, globals map[string]bool, arkuiRec map[*abc.Class]bool) {
+	pe := cache.get(f, parent)
+	if pe == nil || pe.err != nil || pe.res == nil || len(pe.res.Stmts) == 0 {
+		return
+	}
+	pw := cachedBodyRewrite(parent, pe)
+	parentHasThis := callerUsesThis(parent, pe, pw)
+	analysis := newLocalArrowAnalysis(pe, parent, pw)
+	env := localArrowParentEnv(parent, pe, pw, analysis)
+
+	siblings := map[string]bool{}
+	var usable []*localArrowCand
+	for _, c := range list {
+		if c == nil || c.m == nil || cache.inlined[c.m] {
+			continue
+		}
+		if localArrowNameCollides(c.name, analysis, env, pe) {
+			continue
+		}
+		siblings[c.name] = true
+		usable = append(usable, c)
+	}
+	if len(usable) == 0 {
+		return
+	}
+
+	var plans []*localArrowPlan
+	for _, c := range usable {
+		le := cache.get(f, c.m)
+		if le == nil || le.err != nil || le.res == nil {
+			continue
+		}
+		p, ok := buildLocalArrowPlan(f, parent, pe, pw, parentHasThis, env, analysis, siblings, c.m, le, c, globals, cache)
+		if !ok {
+			continue
+		}
+		if !placeLocalArrowPlan(analysis, p) {
+			continue
+		}
+		plans = append(plans, p)
+	}
+	if len(plans) == 0 {
+		return
+	}
+	accepted := map[string]*localArrowPlan{}
+	for _, p := range plans {
+		accepted[p.cand.name] = p
+	}
+	for {
+		var drop []string
+		for _, p := range plans {
+			name := p.cand.name
+			if accepted[name] != p {
+				continue
+			}
+			for _, dep := range p.deps {
+				sp, ok := accepted[dep]
+				if !ok || dep == name {
+					continue
+				}
+				if !scopeAncestor(sp.insertScope, p.insertScope) {
+					drop = append(drop, name)
+					break
+				}
+			}
+		}
+		if len(drop) == 0 {
+			break
+		}
+		for _, name := range drop {
+			delete(accepted, name)
+		}
+	}
+	if len(accepted) == 0 {
+		return
+	}
+	var acceptedPlans []*localArrowPlan
+	for _, p := range plans {
+		if accepted[p.cand.name] == p {
+			acceptedPlans = append(acceptedPlans, p)
+		}
+	}
+	applyLocalArrowInsertions(acceptedPlans)
+	if cache.inlined == nil {
+		cache.inlined = map[*abc.Method]bool{}
+	}
+	for _, p := range acceptedPlans {
+		cache.inlined[p.cand.m] = true
+	}
+	pe.rewrite = nil
+	pe.types = nil
+}
+
+func localArrowNameCollides(name string, analysis *parentScopeAnalysis, env *localNameEnv, pe *methodEntry) bool {
+	if name == "" {
+		return true
+	}
+	if analysis != nil {
+		if len(analysis.bindingScopes[name]) > 0 || analysis.writes[name] {
+			return true
+		}
+	}
+	if env != nil {
+		if _, ok := env.target[name]; ok || env.ambiguous[name] {
+			return true
+		}
+	}
+	if pe != nil && pe.res != nil && rawMentionsTarget(pe.res.Stmts, name) {
+		return true
+	}
+	return false
+}
+
+func buildLocalArrowPlan(f *abc.File, parent *abc.Method, pe *methodEntry, pw bodyRewrite,
+	parentHasThis bool, env *localNameEnv, analysis *parentScopeAnalysis, siblings map[string]bool,
+	lm *abc.Method, le *methodEntry, cand *localArrowCand, globals map[string]bool, cache *methodCache) (*localArrowPlan, bool) {
+	if lm == nil || lm.Code == nil || le == nil || le.res == nil {
+		return nil, false
+	}
+	if lambdaHasUnsupported(le.res.Stmts) {
+		return nil, false
+	}
+	lw := cachedBodyRewrite(lm, le)
+	if lw.skipArg >= 0 {
+		return nil, false
+	}
+	for _, to := range lw.renames {
+		if to == "this" {
+			return nil, false
+		}
+	}
+	stmts := le.res.Stmts
+	if len(lw.aliases) > 0 {
+		stmts = dropReceiverAliasStmts(stmts, lw.aliases)
+	}
+	stmts = renameStmts(stmts, lw.renames)
+
+	n := int(lm.Code.NumArgs)
+	hidden := hiddenArgCount(lm, n)
+	sourceCount := n - hidden
+	if sourceCount < 0 || sourceCount > 12 {
+		return nil, false
+	}
+	mt := methodTypesForEntry(f, lm, le)
+	rawRefs := referencedNames(le.res.Stmts)
+	afterRefs := referencedNames(stmts)
+	usedNames := bodyIdentNames(le.res.Stmts)
+	usedNames["this"] = true
+	var params, paramTypes []string
+	if lw.realParams {
+		if len(lw.params) != sourceCount {
+			return nil, false
+		}
+		for _, p := range lw.params {
+			if p.name == "" || !validIdent(p.name) || isReservedWord(p.name) || strings.HasPrefix(p.name, "$") || isArgVarName(p.name) {
+				return nil, false
+			}
+			if containsString(params, p.name) {
+				return nil, false
+			}
+			params = append(params, p.name)
+			typ := p.typ
+			if typ == "" && hidden+len(params)-1 < len(mt.Params) {
+				typ = mt.Params[hidden+len(params)-1]
+			}
+			if typ == "" {
+				typ = mt.Types[argVarName(hidden+len(params)-1)]
+			}
+			paramTypes = append(paramTypes, typ)
+		}
+	} else {
+		mapped := make([]string, sourceCount)
+		allMapped := sourceCount > 0
+		for i := range sourceCount {
+			raw := argVarName(hidden + i)
+			name := lw.renames[raw]
+			if name == "" || name == "this" || !validIdent(name) || isReservedWord(name) || strings.HasPrefix(name, "$") || isArgVarName(name) {
+				allMapped = false
+				continue
+			}
+			mapped[i] = name
+		}
+		if allMapped {
+			params = append(params, mapped...)
+		} else {
+			maxNeeded := -1
+			for i := range sourceCount {
+				raw := argVarName(hidden + i)
+				if rawRefs[raw] || (mapped[i] != "" && afterRefs[mapped[i]]) {
+					maxNeeded = i
+				}
+			}
+			if maxNeeded >= 0 {
+				for i := 0; i <= maxNeeded; i++ {
+					name := mapped[i]
+					if name == "" || usedNames[name] {
+						name = uniqueGenericParam(i, usedNames)
+					}
+					params = append(params, name)
+					usedNames[name] = true
+				}
+			}
+		}
+		for i := range params {
+			typ := ""
+			if hidden+i < len(mt.Params) {
+				typ = mt.Params[hidden+i]
+			}
+			if typ == "" {
+				typ = mt.Types[argVarName(hidden+i)]
+			}
+			paramTypes = append(paramTypes, typ)
+		}
+	}
+	for i, p := range params {
+		for j := range i {
+			if params[j] == p {
+				return nil, false
+			}
+		}
+	}
+	extraRenames := map[string]string{}
+	for i := 0; i < len(params) && i < sourceCount; i++ {
+		raw := argVarName(hidden + i)
+		if lw.renames[raw] == params[i] {
+			continue
+		}
+		extraRenames[raw] = params[i]
+	}
+	if len(extraRenames) > 0 {
+		stmts = renameStmts(stmts, extraRenames)
+	}
+	combinedRenames := map[string]string{}
+	for k, v := range lw.renames {
+		combinedRenames[k] = v
+	}
+	for k, v := range extraRenames {
+		combinedRenames[k] = v
+	}
+
+	aliasSet := collectCaptureAliases(stmts, le.res.Decls)
+	if !captureAliasesSafe(stmts, aliasSet) {
+		return nil, false
+	}
+	stmts = dropCaptureDecls(stmts, aliasSet)
+	var declNames []string
+	for _, d := range le.res.Decls {
+		if d == "" || aliasSet[d] || isLambdaArgName(d, n) {
+			continue
+		}
+		declNames = append(declNames, d)
+	}
+	stmts = applyRewrittenCasts(f, lm, stmts, mt, combinedRenames)
+	free, boundFlat, ok := analyzeLambdaFreeNames(stmts, params, declNames)
+	if !ok {
+		return nil, false
+	}
+	for name := range free {
+		if boundFlat[name] {
+			return nil, false
+		}
+	}
+	for name := range boundFlat {
+		if callerEnvReserved(name, parent, pw, pe) {
+			return nil, false
+		}
+	}
+	names := make([]string, 0, len(free))
+	for name := range free {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	sub := map[string]string{}
+	required := map[string]bool{}
+	var deps []string
+	hasLocalRef := false
+	for _, fname := range names {
+		if fname == "this" {
+			if !parentHasThis {
+				return nil, false
+			}
+			hasLocalRef = true
+			continue
+		}
+		if fname == "arguments" || fname == "args" {
+			return nil, false
+		}
+		if isLambdaArgName(fname, n) {
+			return nil, false
+		}
+		if strings.HasPrefix(fname, "$capture_") {
+			raw, pok := resolveCaptureAliasTarget(fname, parent, env.target, parentHasThis)
+			if !pok {
+				return nil, false
+			}
+			if raw == "this" {
+				if !parentHasThis {
+					return nil, false
+				}
+				if raw != fname {
+					sub[fname] = "this"
+				}
+				hasLocalRef = true
+				continue
+			}
+			if raw == "" || len(analysis.bindingScopes[raw]) == 0 {
+				return nil, false
+			}
+			if raw != fname {
+				if boundFlat[fname] || boundFlat[raw] {
+					return nil, false
+				}
+				sub[fname] = raw
+			}
+			required[raw] = true
+			hasLocalRef = true
+			continue
+		}
+		if strings.HasPrefix(fname, "$") {
+			return nil, false
+		}
+		if siblings[fname] {
+			if _, clash := env.target[fname]; clash {
+				return nil, false
+			}
+			if fname != cand.name {
+				deps = append(deps, fname)
+			}
+			hasLocalRef = true
+			continue
+		}
+		if raw, exists := env.target[fname]; exists {
+			if env.ambiguous[fname] || raw == "" {
+				return nil, false
+			}
+			if raw == "this" {
+				if !parentHasThis {
+					return nil, false
+				}
+				hasLocalRef = true
+				continue
+			}
+			if len(analysis.bindingScopes[raw]) == 0 {
+				return nil, false
+			}
+			if raw != fname {
+				if boundFlat[fname] || boundFlat[raw] {
+					return nil, false
+				}
+				sub[fname] = raw
+			} else if boundFlat[fname] {
+				return nil, false
+			}
+			required[raw] = true
+			hasLocalRef = true
+			continue
+		}
+		if globals[fname] {
+			continue
+		}
+		if callerAllowsCapturePassThrough(f, parent, pe, fname) {
+			hasLocalRef = true
+			continue
+		}
+		return nil, false
+	}
+	if !hasLocalRef {
+		return nil, false
+	}
+	if len(sub) > 0 {
+		stmts = renameStmts(stmts, sub)
+	}
+	if len(declNames) > 0 {
+		prefix := make([]Stmt, 0, len(declNames))
+		for _, d := range declNames {
+			prefix = append(prefix, &Let{Name: d, Type: le.res.DeclTypes[d], Decl: true})
+		}
+		combined := make([]Stmt, 0, len(prefix)+len(stmts))
+		combined = append(combined, prefix...)
+		combined = append(combined, stmts...)
+		stmts = combined
+	} else {
+		stmts = append([]Stmt(nil), stmts...)
+	}
+	async := stmtsHaveAwait(stmts)
+	stmts = trimArrowTrailingReturn(stmts)
+	retType := methodReturnAnnotation(f, lm, cache, mt)
+	if retType == "any" {
+		retType = ""
+	}
+	arrow := &Arrow{Async: async, Params: params, ParamTypes: paramTypes, ReturnType: retType}
+	if len(stmts) == 1 {
+		if r, ok := stmts[0].(*Return); ok && r.Value != nil {
+			arrow.Result = r.Value
+			return &localArrowPlan{cand: cand, arrow: arrow, required: required, deps: deps}, true
+		}
+	}
+	arrow.Body = stmts
+	return &localArrowPlan{cand: cand, arrow: arrow, required: required, deps: deps}, true
+}
+
+func placeLocalArrowPlan(analysis *parentScopeAnalysis, p *localArrowPlan) bool {
+	if analysis == nil || p == nil {
+		return false
+	}
+	refs := analysis.occ[p.cand.name]
+	var lca *localArrowScope
+	if len(refs) > 0 {
+		lca = refs[0].scope
+		for _, ref := range refs[1:] {
+			lca = lcaLocalArrowScope(lca, ref.scope)
+			if lca == nil {
+				return false
+			}
+		}
+	} else {
+		lca = analysis.root
+	}
+	var bindScope *localArrowScope
+	for raw := range p.required {
+		scopes := analysis.bindingScopes[raw]
+		if len(scopes) != 1 {
+			return false
+		}
+		sc := scopes[0]
+		if !scopeAncestor(sc, lca) {
+			return false
+		}
+		if bindScope == nil || sc.depth > bindScope.depth {
+			bindScope = sc
+		}
+	}
+	if bindScope == nil {
+		bindScope = analysis.root
+	}
+	// Collect the chain from lca up through bindScope. The declaration should
+	// be created once in the shallowest scope where every captured binding is
+	// visible, not inside whichever branch happens to reference it.
+	var chain []*localArrowScope
+	for cur := lca; cur != nil; cur = cur.parent {
+		chain = append(chain, cur)
+		if cur == bindScope {
+			break
+		}
+	}
+	if len(chain) == 0 || chain[len(chain)-1] != bindScope {
+		return false
+	}
+	for i := len(chain) - 1; i >= 0; i-- {
+		cur := chain[i]
+		if cur.target != nil {
+			p.insertScope = cur
+			return true
+		}
+	}
+	return false
+}
+
+func lcaLocalArrowScope(a, b *localArrowScope) *localArrowScope {
+	for a != nil && b != nil {
+		if a == b {
+			return a
+		}
+		if a.depth > b.depth {
+			a = a.parent
+		} else if b.depth > a.depth {
+			b = b.parent
+		} else {
+			a = a.parent
+			b = b.parent
+		}
+	}
+	return nil
+}
+
+func scopeAncestor(ancestor, desc *localArrowScope) bool {
+	for cur := desc; cur != nil; cur = cur.parent {
+		if cur == ancestor {
+			return true
+		}
+	}
+	return false
+}
+
+func applyLocalArrowInsertions(plans []*localArrowPlan) {
+	type scopedPlans struct {
+		scope *localArrowScope
+		plans []*localArrowPlan
+	}
+	byScope := map[*localArrowScope]*scopedPlans{}
+	var order []*scopedPlans
+	for _, p := range plans {
+		if p == nil || p.insertScope == nil || p.insertScope.target == nil {
+			continue
+		}
+		sp := byScope[p.insertScope]
+		if sp == nil {
+			sp = &scopedPlans{scope: p.insertScope}
+			byScope[p.insertScope] = sp
+			order = append(order, sp)
+		}
+		sp.plans = append(sp.plans, p)
+	}
+	for _, sp := range order {
+		stmts := *sp.scope.target
+		type entry struct {
+			idx   int
+			line  int
+			order int
+			stmt  Stmt
+		}
+		entries := make([]entry, 0, len(sp.plans))
+		for _, p := range sp.plans {
+			entries = append(entries, entry{
+				idx:   localArrowInsertPosition(stmts, p.required),
+				line:  localArrowSourceLine(p.cand.m),
+				order: p.cand.order,
+				stmt:  &Let{Name: p.cand.name, Value: p.arrow, Decl: true},
+			})
+		}
+		sort.SliceStable(entries, func(i, j int) bool {
+			if entries[i].idx != entries[j].idx {
+				return entries[i].idx < entries[j].idx
+			}
+			if entries[i].line > 0 && entries[j].line > 0 && entries[i].line != entries[j].line {
+				return entries[i].line < entries[j].line
+			}
+			if entries[i].order != entries[j].order {
+				return entries[i].order < entries[j].order
+			}
+			return false
+		})
+		out := make([]Stmt, 0, len(stmts)+len(entries))
+		ei := 0
+		for pos := 0; pos <= len(stmts); pos++ {
+			for ei < len(entries) && entries[ei].idx <= pos {
+				out = append(out, entries[ei].stmt)
+				ei++
+			}
+			if pos < len(stmts) {
+				out = append(out, stmts[pos])
+			}
+		}
+		for ei < len(entries) {
+			out = append(out, entries[ei].stmt)
+			ei++
+		}
+		*sp.scope.target = out
+	}
+}
+
+func localArrowInsertPosition(stmts []Stmt, required map[string]bool) int {
+	idx := 0
+	for idx < len(stmts) {
+		l, ok := stmts[idx].(*Let)
+		if !ok || !l.Decl {
+			break
+		}
+		if l.Value == nil && !required[l.Name] {
+			break
+		}
+		idx++
+	}
+	return idx
+}

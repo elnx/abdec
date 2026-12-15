@@ -6,10 +6,12 @@ import "strings"
 // anonymous compiler lambda. Result carries a concise expression body when
 // non-nil (for example `(x) => x + 1`); otherwise Body is a block body.
 type Arrow struct {
-	Async  bool
-	Params []string
-	Result Expr
-	Body   []Stmt
+	Async      bool
+	Params     []string
+	ParamTypes []string
+	ReturnType string
+	Result     Expr
+	Body       []Stmt
 }
 
 func (a *Arrow) prec() int { return int(precArrow) }
@@ -28,8 +30,17 @@ func (a *Arrow) write(b *strings.Builder, parent int) {
 			b.WriteString(", ")
 		}
 		b.WriteString(p)
+		if i < len(a.ParamTypes) && a.ParamTypes[i] != "" {
+			b.WriteString(": ")
+			b.WriteString(a.ParamTypes[i])
+		}
 	}
-	b.WriteString(") => ")
+	b.WriteByte(')')
+	if a.ReturnType != "" {
+		b.WriteString(": ")
+		b.WriteString(a.ReturnType)
+	}
+	b.WriteString(" => ")
 	if a.Result != nil {
 		if _, ok := a.Result.(*ObjectLit); ok {
 			b.WriteByte('(')

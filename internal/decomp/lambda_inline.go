@@ -128,9 +128,6 @@ func inlineLambdasInGroup(f *abc.File, classes []*abc.Class, cache *methodCache)
 		}
 		return cands[i].name < cands[j].name
 	})
-	if len(cands) == 0 {
-		return
-	}
 	// Count how many methods in the group render each name. A name that
 	// collides across class-group namespaces cannot be attributed by AST text
 	// alone when multiple callers mention it.
@@ -143,6 +140,7 @@ func inlineLambdasInGroup(f *abc.File, classes []*abc.Class, cache *methodCache)
 	for _, cand := range cands {
 		tryInlineLambda(f, cand, records, methodInfo, allMethods, cache, globals, graph, nameCount, arkuiRec)
 	}
+	reconstructLocalArrowsInGroup(f, records, methodInfo, allMethods, cache, globals, graph, arkuiRec, arkuiBuilder)
 }
 
 // anonymousLambdaMethod recognizes compiler-emitted anonymous arrow methods by
@@ -1607,11 +1605,6 @@ func buildInlinedArrow(f *abc.File, caller *abc.Method, ce *methodEntry, w bodyR
 	if !ok {
 		return nil, false
 	}
-	for name := range free {
-		if boundFlat[name] {
-			return nil, false
-		}
-	}
 	// Parameter/local bindings must not collide with the caller's recoverable
 	// parameter names, otherwise invalidating and recomputing the caller's
 	// rewrite could lose source parameter recovery.
@@ -1655,6 +1648,9 @@ func buildInlinedArrow(f *abc.File, caller *abc.Method, ce *methodEntry, w bodyR
 				targetOwner[raw] = name
 			}
 			if raw != name {
+				if boundFlat[name] {
+					return nil, false
+				}
 				sub[name] = raw
 			}
 			continue
@@ -1676,6 +1672,9 @@ func buildInlinedArrow(f *abc.File, caller *abc.Method, ce *methodEntry, w bodyR
 				targetOwner[raw] = name
 			}
 			if raw != name {
+				if boundFlat[name] {
+					return nil, false
+				}
 				sub[name] = raw
 			}
 			continue
@@ -1684,6 +1683,9 @@ func buildInlinedArrow(f *abc.File, caller *abc.Method, ce *methodEntry, w bodyR
 			continue
 		}
 		if callerAllowsCapturePassThrough(f, caller, ce, name) {
+			continue
+		}
+		if callerAllowsUnresolvedFree(f, caller, lm, le, ce, name) {
 			continue
 		}
 		if lm.Name == "#*@1*#^e" || lm.Name == "#*@1*#^f" {
@@ -1740,6 +1742,41 @@ func callerAllowsCapturePassThrough(f *abc.File, caller *abc.Method, ce *methodE
 		return true
 	}
 	return false
+}
+
+// callerAllowsUnresolvedFree permits a lifted top-level lambda to keep an
+// unresolved free name when it is inlined into a top-level module function and
+// the name is neither bound nor captured by the caller. Both methods share the
+// module scope, so an otherwise-unbound name (for example a decompiler-created
+// catch-register artifact) resolves identically after inlining. Captured names
+// remain fail-closed because they must bind through the caller's environment.
+func callerAllowsUnresolvedFree(f *abc.File, caller, lm *abc.Method, le *methodEntry, ce *methodEntry, name string) bool {
+	if caller == nil || lm == nil || ce == nil || ce.res == nil || name == "" {
+		return false
+	}
+	if !isTopLevelModuleMethod(caller) || !isTopLevelModuleMethod(lm) {
+		return false
+	}
+	if methodBoundNames(f, caller, ce, ce.res.Stmts)[name] {
+		return false
+	}
+	if ce.closure != nil && ce.closure.capturedNames(caller.ID)[name] {
+		return false
+	}
+	if graph := methodClosureGraph(f, caller); graph != nil && graph.capturedNames(caller.ID)[name] {
+		return false
+	}
+	cg := (*closureGraph)(nil)
+	if le != nil {
+		cg = le.closure
+	}
+	if cg == nil {
+		cg = methodClosureGraph(f, lm)
+	}
+	if cg != nil && cg.capturedNames(lm.ID)[name] {
+		return false
+	}
+	return true
 }
 
 // callerEnvReserved reports whether name is one of the caller's recovered
