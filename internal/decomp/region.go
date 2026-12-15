@@ -328,7 +328,12 @@ func indexRegionStarts(root *region) map[int]*region {
 	root.walk(func(r *region) {
 		switch r.kind {
 		case regionIf:
-			out[r.cond] = r
+			// A loop header is also the condition block of the loop's guard
+			// if-region. The loop must own that start so emitRegionLoopAt is
+			// reached; only index an if when no loop already claims the block.
+			if _, ok := out[r.cond]; !ok {
+				out[r.cond] = r
+			}
 		case regionLoop:
 			if r.loop != nil {
 				out[r.loop.header] = r
