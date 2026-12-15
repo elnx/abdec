@@ -69,9 +69,14 @@ type dctx struct {
 	definedLabels map[string]bool
 	depth         int
 	notes         []string
-	moduleName    map[uint8]string
-	localNames    map[uint8]string
-	exportNames   map[uint8]string
+	// forwardExits stacks the enclosing forward-conditional regions while
+	// their bodies are emitted. Branches that leave a region to its outer
+	// target become explicit gotos after committing the region's merged
+	// registers.
+	forwardExits []*forwardExitInfo
+	moduleName   map[uint8]string
+	localNames   map[uint8]string
+	exportNames  map[uint8]string
 	// Shared method-level analysis derived from the decoded CFG.
 	features methodFeatures
 	// Generator/async lowering state; see generator_ops.go.
@@ -425,6 +430,11 @@ func (d *dctx) emitRange(lo, hi int, lp *loop) {
 			if next > i && next <= hi {
 				i = next
 			} else {
+				if next > hi && d.forwardExitFor(next) != nil {
+					for _, st := range d.forwardExitStmts(next) {
+						d.emit(st)
+					}
+				}
 				i++
 			}
 			continue
@@ -450,6 +460,10 @@ func (d *dctx) emitRange(lo, hi int, lp *loop) {
 				} else if t > i && t <= hi {
 					// Blocks between i+1 and t are unreachable via this edge;
 					// emit them later only if another edge reaches them.
+				} else if d.forwardExitFor(t) != nil && t > hi {
+					for _, st := range d.forwardExitStmts(t) {
+						d.emit(st)
+					}
 				} else {
 					d.emit(&Comment{Text: fmt.Sprintf("unstructured jump to block %d", t)})
 					d.emit(d.gotoStmt(t))
@@ -459,6 +473,10 @@ func (d *dctx) emitRange(lo, hi int, lp *loop) {
 			case t > i && t <= hi:
 				// Blocks between i+1 and t are unreachable via this edge;
 				// emit them later only if another edge reaches them.
+			case d.forwardExitFor(t) != nil && t > hi:
+				for _, st := range d.forwardExitStmts(t) {
+					d.emit(st)
+				}
 			default:
 				d.emit(&Comment{Text: fmt.Sprintf("unstructured jump to block %d", t)})
 				d.emit(d.gotoStmt(t))
@@ -529,18 +547,25 @@ func (d *dctx) emitConditional(b *block, i, hi int, lp *loop, last isa.Inst) int
 	}
 	// Early-exit guard: one successor returns/throws and the other falls
 	// through. This shape is common for error checks and try/catch entry.
-	if t == f+1 && d.immediateTerminal(f) {
+	if t == f+1 && f < hi && !d.emitted[f] && d.immediateTerminal(f) {
 		body := d.capture(func() { d.emitBlock(d.cfg.blocks[f], false) })
 		d.emitted[f] = true
 		d.emit(&If{Cond: negate(cond), Then: body})
 		d.setAcc(undefinedExpr())
 		return t
 	}
-	if f == t+1 && d.immediateTerminal(t) {
+	if f == t+1 && t < hi && !d.emitted[t] && d.immediateTerminal(t) {
 		body := d.capture(func() { d.emitBlock(d.cfg.blocks[t], false) })
 		d.emitted[t] = true
 		d.emit(&If{Cond: cond, Then: body})
 		d.setAcc(undefinedExpr())
+		return f
+	}
+	// A branch out of the enclosing forward-conditional body to its outer
+	// target keeps the condition visible without falling back to an
+	// unstructured marker.
+	if d.forwardExitFor(t) != nil && t > hi && f == i+1 {
+		d.emit(&If{Cond: cond, Then: d.forwardExitStmts(t)})
 		return f
 	}
 	join := d.cfg.ipdom[i]

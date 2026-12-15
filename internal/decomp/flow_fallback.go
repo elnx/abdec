@@ -236,17 +236,61 @@ func (d *dctx) flushPath(cond Expr, t, f, hi int, lp *loop) int {
 	return -1
 }
 
+// forwardExitInfo describes the forward targets outside a structured
+// conditional region that the region may jump to.
+type forwardExitInfo struct {
+	targets map[int]bool
+	regs    map[uint32]bool
+	acc     string
+}
+
+// forwardExitFor returns the outermost active forward-conditional region that
+// can leave to target. Outer regions cover all registers of nested ones, so
+// committing the outer region's state is sufficient for the jump.
+func (d *dctx) forwardExitFor(target int) *forwardExitInfo {
+	for _, fx := range d.forwardExits {
+		if fx.targets[target] {
+			return fx
+		}
+	}
+	return nil
+}
+
+// forwardExitStmts commits the enclosing forward-conditional region's merged
+// registers and accumulator before jumping out to target.
+func (d *dctx) forwardExitStmts(target int) []Stmt {
+	fx := d.forwardExitFor(target)
+	if fx == nil {
+		return []Stmt{d.gotoStmt(target)}
+	}
+	var out []Stmt
+	for _, rr := range scope(fx.regs) {
+		name := d.regName(rr)
+		cur, ok := d.env.reg[rr]
+		if ok && !isVar(cur, name) {
+			out = append(out, &Assign{Target: varExpr(name), Value: cur})
+		}
+	}
+	if d.env.acc != nil && !isVar(d.env.acc, fx.acc) {
+		out = append(out, &Assign{Target: varExpr(fx.acc), Value: d.env.acc})
+	}
+	out = append(out, d.gotoStmt(target))
+	return out
+}
+
 // emitForwardConditional structures "branch to t, else fall through the body"
 // as if (!cond) { body } when [f,t) is a closed region owned by this branch.
 // The body must not be entered from outside, must not contain try handler
 // entries or protected-range starts, must be fully reachable and unemitted,
-// and must only leave to t. Any uncertainty keeps the diagnostic fallback.
+// and may only leave to t, to enclosing loop continue/break targets, or to
+// forward outer targets. Any uncertainty keeps the diagnostic fallback.
 func (d *dctx) emitForwardConditional(cond Expr, i, t, hi int, lp *loop) (int, bool) {
 	f := i + 1
 	if t <= f || t > hi || t >= len(d.cfg.blocks) {
 		return 0, false
 	}
-	if !d.ownedForwardRange(f, t, i) {
+	outers, ok := d.ownedForwardRange(f, t, i, hi, lp)
+	if !ok {
 		return 0, false
 	}
 	if !d.cfg.reachable[t] || d.emitted[t] {
@@ -260,7 +304,12 @@ func (d *dctx) emitForwardConditional(cond Expr, i, t, hi int, lp *loop) (int, b
 	base := d.env.clone()
 	base.acc = varExpr(accName)
 	d.env = base.clone()
+	oldExits := len(d.forwardExits)
+	if len(outers) > 0 {
+		d.forwardExits = append(d.forwardExits, &forwardExitInfo{targets: outers, regs: regs, acc: accName})
+	}
 	body := d.capture(func() { d.emitRange(f, t, lp) })
+	d.forwardExits = d.forwardExits[:oldExits]
 	if !endsTerminal(body) {
 		for _, rr := range scope(regs) {
 			name := d.regName(rr)
@@ -287,21 +336,26 @@ func (d *dctx) emitForwardConditional(cond Expr, i, t, hi int, lp *loop) (int, b
 // ownedForwardRange reports whether [lo,hi) is entered only from the branch at
 // from and the branch at from is its only fallthrough entry, contains no
 // handler entries, protected starts, or already-emitted blocks, and only exits
-// to hi. This keeps the rewrite conservative for nested loops and try/catch.
-func (d *dctx) ownedForwardRange(lo, hi, from int) bool {
+// to hi, to the enclosing loop's continue/break targets, or to forward targets
+// beyond hi within limit (or to a target already claimed by an enclosing
+// forward region). The returned set holds those outer targets; it is empty
+// when every exit goes to hi or the loop. This keeps the rewrite conservative
+// for nested loops and try/catch.
+func (d *dctx) ownedForwardRange(lo, hi, from, limit int, lp *loop) (map[int]bool, bool) {
 	n := len(d.cfg.blocks)
 	if lo < 0 || hi <= lo || hi > n || from < 0 || from >= lo {
-		return false
+		return nil, false
 	}
+	var outers map[int]bool
 	for b := lo; b < hi; b++ {
 		if !d.cfg.reachable[b] || d.emitted[b] {
-			return false
+			return nil, false
 		}
 		if _, ok := d.cfg.handlerAt[b]; ok {
-			return false
+			return nil, false
 		}
 		if _, ok := d.cfg.tryAt[b]; ok {
-			return false
+			return nil, false
 		}
 		for _, p := range d.cfg.blocks[b].pred {
 			if p < 0 || p >= n || !d.cfg.reachable[p] {
@@ -313,7 +367,7 @@ func (d *dctx) ownedForwardRange(lo, hi, from int) bool {
 			if p >= lo && p < hi {
 				continue
 			}
-			return false
+			return nil, false
 		}
 		for _, s := range d.cfg.blocks[b].succ {
 			if s == hi {
@@ -322,10 +376,25 @@ func (d *dctx) ownedForwardRange(lo, hi, from int) bool {
 			if s >= lo && s < hi {
 				continue
 			}
-			return false
+			if lp != nil && (s == lp.header || s == lp.end) {
+				continue
+			}
+			if s > hi && s < n && d.cfg.reachable[s] && !d.emitted[s] {
+				if _, ok := d.cfg.handlerAt[s]; ok {
+					return nil, false
+				}
+				if s <= limit || d.forwardExitFor(s) != nil {
+					if outers == nil {
+						outers = map[int]bool{}
+					}
+					outers[s] = true
+					continue
+				}
+			}
+			return nil, false
 		}
 	}
-	return true
+	return outers, true
 }
 
 // emitExplicitConditional renders a conditional whose edges the linear walk

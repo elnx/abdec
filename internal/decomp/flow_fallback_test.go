@@ -490,3 +490,183 @@ func TestDeepNestedIfRendersAndCleans(t *testing.T) {
 		t.Fatalf("deep chain lost its body:\n%s", got[:min(len(got), 300)])
 	}
 }
+
+func negIPDom(n int) []int {
+	out := make([]int, n)
+	for i := range out {
+		out[i] = -1
+	}
+	return out
+}
+
+// TestForwardConditionalAllowsOuterExit covers a closed fallthrough region
+// that also exits forward to a target beyond the branch join. The branch to
+// the outer target must become an explicit goto and both the goto and fallthrough
+// paths must remain structured.
+func TestForwardConditionalAllowsOuterExit(t *testing.T) {
+	jnez := flowInsn("jnez")
+	ret := flowInsn("return")
+	blocks := []*block{
+		{index: 0, start: 0, insts: []isa.Inst{{Offset: 0, Insn: jnez, Target: 2}}, succ: []int{2, 1}},
+		{index: 1, start: 1, insts: []isa.Inst{{Offset: 1, Insn: jnez, Target: 3}}, pred: []int{0}, succ: []int{3, 2}},
+		{index: 2, start: 2, insts: []isa.Inst{{Offset: 2, Insn: ret}}, pred: []int{0, 1}},
+		{index: 3, start: 3, insts: []isa.Inst{{Offset: 3, Insn: ret}}, pred: []int{1}},
+	}
+	d := loopTestCtx(blocks)
+	d.cfg.ipdom = negIPDom(len(blocks))
+	d.env.acc = varExpr("c")
+	d.emitRange(0, len(blocks), nil)
+	got := StmtsToString(d.stmts)
+	if strings.Contains(got, "unstructured") {
+		t.Fatalf("outer exit was not structured:\n%s", got)
+	}
+	if !strings.Contains(got, "goto $L3;") {
+		t.Fatalf("outer exit goto missing:\n%s", got)
+	}
+	labels := stmtTreeLabelNames(d.stmts)
+	if !labels["$L3"] {
+		t.Fatalf("outer exit label missing:\n%s", got)
+	}
+	if !d.emitted[1] {
+		t.Fatalf("fallthrough region was not emitted:\n%s", got)
+	}
+}
+
+// TestForwardConditionalUnconditionalOuterExit covers a region whose only
+// path leaves to an outer target, without falling through to the branch join.
+func TestForwardConditionalUnconditionalOuterExit(t *testing.T) {
+	jnez := flowInsn("jnez")
+	jmp := flowInsn("jmp")
+	ret := flowInsn("return")
+	blocks := []*block{
+		{index: 0, start: 0, insts: []isa.Inst{{Offset: 0, Insn: jnez, Target: 2}}, succ: []int{2, 1}},
+		{index: 1, start: 1, insts: []isa.Inst{{Offset: 1, Insn: jmp, Target: 3}}, pred: []int{0}, succ: []int{3}},
+		{index: 2, start: 2, insts: []isa.Inst{{Offset: 2, Insn: ret}}, pred: []int{0}},
+		{index: 3, start: 3, insts: []isa.Inst{{Offset: 3, Insn: ret}}, pred: []int{1}},
+	}
+	d := loopTestCtx(blocks)
+	d.cfg.ipdom = negIPDom(len(blocks))
+	d.env.acc = varExpr("c")
+	d.emitRange(0, len(blocks), nil)
+	got := StmtsToString(d.stmts)
+	if strings.Contains(got, "unstructured") {
+		t.Fatalf("unconditional outer exit was not structured:\n%s", got)
+	}
+	if !strings.Contains(got, "goto $L3;") || !stmtTreeLabelNames(d.stmts)["$L3"] {
+		t.Fatalf("outer exit label or goto missing:\n%s", got)
+	}
+}
+
+// TestForwardConditionalAllowsLoopContinue lets a forward conditional body
+// leave through the enclosing loop header; the loop-aware emitter turns that
+// edge into a continue instead of an unstructured backward jump.
+func TestForwardConditionalAllowsLoopContinue(t *testing.T) {
+	jnez := flowInsn("jnez")
+	ret := flowInsn("return")
+	blocks := []*block{
+		{index: 0, start: 0, insts: []isa.Inst{{Offset: 0, Insn: jnez, Target: 2}}, succ: []int{2, 1}},
+		{index: 1, start: 1, insts: []isa.Inst{{Offset: 1, Insn: jnez, Target: 0}}, pred: []int{0}, succ: []int{0, 2}},
+		{index: 2, start: 2, insts: []isa.Inst{{Offset: 2, Insn: ret}}, pred: []int{0, 1}},
+	}
+	d := loopTestCtx(blocks)
+	d.cfg.ipdom = negIPDom(len(blocks))
+	d.env.acc = varExpr("c")
+	body := newBitset(len(blocks))
+	for i := range blocks {
+		body.set(i)
+	}
+	lp := &loop{header: 0, latch: 1, end: 3, body: body}
+	d.emitRange(0, len(blocks), lp)
+	got := StmtsToString(d.stmts)
+	if strings.Contains(got, "unstructured") {
+		t.Fatalf("loop exit was not structured:\n%s", got)
+	}
+	if !strings.Contains(got, "continue;") {
+		t.Fatalf("loop header exit did not become continue:\n%s", got)
+	}
+}
+
+// TestNestedForwardConditionalSharesOuterExit covers a nested closed region
+// that leaves through its parent's outer target, as produced by lookup chains
+// and loop state machines.
+func TestNestedForwardConditionalSharesOuterExit(t *testing.T) {
+	jnez := flowInsn("jnez")
+	ret := flowInsn("return")
+	blocks := []*block{
+		{index: 0, start: 0, insts: []isa.Inst{{Offset: 0, Insn: jnez, Target: 3}}, succ: []int{3, 1}},
+		{index: 1, start: 1, insts: []isa.Inst{{Offset: 1, Insn: jnez, Target: 3}}, pred: []int{0}, succ: []int{3, 2}},
+		{index: 2, start: 2, insts: []isa.Inst{{Offset: 2, Insn: jnez, Target: 4}}, pred: []int{1}, succ: []int{4, 3}},
+		{index: 3, start: 3, insts: []isa.Inst{{Offset: 3, Insn: ret}}, pred: []int{0, 1, 2}},
+		{index: 4, start: 4, insts: []isa.Inst{{Offset: 4, Insn: ret}}, pred: []int{2}},
+	}
+	d := loopTestCtx(blocks)
+	d.cfg.ipdom = negIPDom(len(blocks))
+	d.env.acc = varExpr("c")
+	d.emitRange(0, len(blocks), nil)
+	got := StmtsToString(d.stmts)
+	if strings.Contains(got, "unstructured") {
+		t.Fatalf("nested outer exit was not structured:\n%s", got)
+	}
+	if !strings.Contains(got, "goto $L4;") || !stmtTreeLabelNames(d.stmts)["$L4"] {
+		t.Fatalf("nested outer exit goto or label missing:\n%s", got)
+	}
+	if n := strings.Count(got, "if ("); n < 2 {
+		t.Fatalf("nested conditionals were not both structured (%d ifs):\n%s", n, got)
+	}
+}
+
+// TestForwardConditionalOuterExitCommitsRegisters checks that a branch leaving
+// the region to an outer target writes the region's merged registers and
+// accumulator before the explicit goto.
+func TestForwardConditionalOuterExitCommitsRegisters(t *testing.T) {
+	jnez := flowInsn("jnez")
+	ldai := flowInsn("ldai")
+	sta := flowInsn("sta")
+	ret := flowInsn("return")
+	blocks := []*block{
+		{index: 0, start: 0, insts: []isa.Inst{{Offset: 0, Insn: jnez, Target: 2}}, succ: []int{2, 1}},
+		{index: 1, start: 1, insts: []isa.Inst{
+			{Offset: 1, Insn: ldai, Values: []isa.Value{{Kind: isa.Imm, I: 1}}},
+			{Offset: 2, Insn: sta, Values: []isa.Value{regOperand(0)}},
+			{Offset: 3, Insn: jnez, Target: 3},
+		}, pred: []int{0}, succ: []int{3, 2}},
+		{index: 2, start: 2, insts: []isa.Inst{{Offset: 2, Insn: ret}}, pred: []int{0, 1}},
+		{index: 3, start: 3, insts: []isa.Inst{{Offset: 3, Insn: ret}}, pred: []int{1}},
+	}
+	d := loopTestCtx(blocks)
+	d.cfg.ipdom = negIPDom(len(blocks))
+	d.env.acc = varExpr("c")
+	d.emitRange(0, len(blocks), nil)
+	got := StmtsToString(d.stmts)
+	if strings.Contains(got, "unstructured") {
+		t.Fatalf("outer exit with register write was not structured:\n%s", got)
+	}
+	assign := strings.Index(got, "v0 = 1;")
+	gotoIdx := strings.Index(got, "goto $L3;")
+	if assign < 0 || gotoIdx < 0 || assign > gotoIdx {
+		t.Fatalf("register commit missing before outer goto:\n%s", got)
+	}
+	if !stmtTreeLabelNames(d.stmts)["$L3"] {
+		t.Fatalf("outer exit label missing:\n%s", got)
+	}
+}
+
+// TestEarlyExitGuardDoesNotConsumeBoundaryBlock keeps the early-exit guard
+// from emitting a terminal successor outside the current emission range. The
+// terminal block remains available to the enclosing linear walk.
+func TestEarlyExitGuardDoesNotConsumeBoundaryBlock(t *testing.T) {
+	jnez := flowInsn("jnez")
+	ret := flowInsn("return")
+	blocks := []*block{
+		{index: 0, start: 0, insts: []isa.Inst{{Offset: 0, Insn: jnez, Target: 2}}, succ: []int{2, 1}},
+		{index: 1, start: 1, insts: []isa.Inst{{Offset: 1, Insn: ret}}, pred: []int{0}},
+		{index: 2, start: 2, insts: []isa.Inst{{Offset: 2, Insn: ret}}, pred: []int{0}},
+	}
+	d := loopTestCtx(blocks)
+	d.cfg.ipdom = negIPDom(len(blocks))
+	d.env.acc = varExpr("c")
+	d.emitConditional(blocks[0], 0, 1, nil, blocks[0].insts[0])
+	if d.emitted[1] {
+		t.Fatalf("early-exit guard consumed block 1 outside its range:\n%s", StmtsToString(d.stmts))
+	}
+}
