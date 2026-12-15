@@ -678,15 +678,20 @@ func renderClass(b *strings.Builder, f *abc.File, c *abc.Class, seen map[string]
 		name = fmt.Sprintf("%s_%d", name, n)
 	}
 	fmt.Fprintf(b, "// record: %s (0x%x)\n", c.Descriptor, c.ID)
+	arkui := arkuiClassInfoFor(f, c)
+	writeArkUIDecorators(b, arkui)
 	b.WriteString("export ")
 	if c.AccessFlags&accessAbstract != 0 {
 		b.WriteString("abstract ")
 	}
-	b.WriteString("class ")
+	b.WriteString(arkuiClassKeyword(arkui))
+	b.WriteString(" ")
 	b.WriteString(name)
-	if super := f.ClassAt(c.SuperID); super != nil && super.Name != "" && super.Name != "Object" {
-		b.WriteString(" extends ")
-		b.WriteString(super.Name)
+	if !arkui.Struct {
+		if super := f.ClassAt(c.SuperID); super != nil && super.Name != "" && super.Name != "Object" {
+			b.WriteString(" extends ")
+			b.WriteString(super.Name)
+		}
 	}
 	var ifaces []string
 	for _, id := range c.Interfaces {
