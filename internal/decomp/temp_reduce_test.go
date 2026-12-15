@@ -458,7 +458,7 @@ func TestReduceTempsFixture(t *testing.T) {
 	}
 
 	got := methodOutput(t, path, "#*#accCond")
-	if !strings.Contains(got, "if (!!a3) {") || !strings.Contains(got, "v0 = false;") {
+	if !strings.Contains(got, "v0 = !!a3 ? false : true;") || !strings.Contains(got, "if (v0) {") {
 		t.Fatalf("dead accumulator removal changed the branch:\n%s", got)
 	}
 	got = methodOutput(t, path, "func_main_0")

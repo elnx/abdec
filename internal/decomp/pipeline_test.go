@@ -12,6 +12,7 @@ func TestPostPassOrder(t *testing.T) {
 		"recoverForOfStmts",
 		"cleanup",
 		"recoverShortCircuit",
+		"foldBranchValues",
 		"reduceTemps",
 	}
 	passes := postPasses()

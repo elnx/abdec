@@ -17,6 +17,7 @@ var methodPostPasses = []methodPass{
 	{name: "recoverForOfStmts", run: func(d *dctx) []Stmt { return d.recoverForOfStmts(d.stmts) }},
 	{name: "cleanup", run: func(d *dctx) []Stmt { return cleanup(d.stmts) }},
 	{name: "recoverShortCircuit", run: func(d *dctx) []Stmt { return d.recoverShortCircuit(d.stmts) }},
+	{name: "foldBranchValues", run: func(d *dctx) []Stmt { return foldBranchValues(d.stmts) }},
 	{name: "reduceTemps", run: func(d *dctx) []Stmt { return d.reduceTemps(d.stmts) }},
 }
 
