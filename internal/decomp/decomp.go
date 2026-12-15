@@ -191,10 +191,12 @@ func decompileMethod(f *abc.File, m *abc.Method) *dctx {
 	return d
 }
 
-// emitAll runs the structured walk and then the coverage pass that emits every
-// reachable block left out of the structured reconstruction.
+// emitAll runs the structured walk, then the region fallback that emits what
+// the structured regions could not express, and finally the coverage pass that
+// catches every reachable block still left out.
 func (d *dctx) emitAll() {
 	d.emitRange(0, len(d.cfg.blocks), nil)
+	d.emitRegionFallback()
 	d.emitCoverage()
 	d.verifyCoverage()
 }

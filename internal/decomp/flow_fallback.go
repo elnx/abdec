@@ -91,22 +91,117 @@ func (d *dctx) emitLabel(index int, note string) {
 	d.emit(&Label{Name: name, Note: note})
 }
 
+// remainingBlocks returns, in source order, the reachable blocks that no
+// emission pass has claimed yet. It is the coverage invariant exposed as data:
+// an empty result means every reachable block was emitted exactly once.
+func (d *dctx) remainingBlocks() []int {
+	var out []int
+	for i := range d.cfg.blocks {
+		if d.cfg.reachable[i] && !d.emitted[i] {
+			out = append(out, i)
+		}
+	}
+	return out
+}
+
+// emitRegionFallback is the region-tree driven fallback. Every opaque region
+// the structured rebuild could not express contributes its unemitted reachable
+// blocks in source order: each gets a unique label, and its successors are
+// expressed with explicit gotos, so reachable code is never silently dropped.
+// Blocks the structured walk already emitted are left alone, which keeps the
+// pass idempotent with emitCoverage; the coverage pass remains the safety net
+// for any block no region owns.
+//
+// The diagnostic note names the opaque range only on the first block the region
+// actually contributes. A region whose blocks were all structured emits
+// nothing, so a fully structured method gains no fallback markers.
+func (d *dctx) emitRegionFallback() {
+	if d.regions == nil {
+		return
+	}
+	n := len(d.cfg.blocks)
+	for _, r := range d.regions.opaqueRegions() {
+		pending := d.regionPendingBlocks(r, n)
+		hi := r.hi
+		if hi <= 0 || hi > n {
+			hi = n
+		}
+		noted := false
+		for _, i := range pending {
+			if d.emitted[i] {
+				// A loop emitted from an earlier block of this region may have
+				// claimed this one; changing blocks twice would duplicate code.
+				continue
+			}
+			note := ""
+			if !noted {
+				note = regionFallbackNote(pending)
+				noted = true
+			}
+			d.emitFallbackBlock(i, hi, note)
+		}
+	}
+}
+
+// regionPendingBlocks returns the reachable blocks an opaque region owns that
+// the structured walk has not emitted, in source order. The region's block
+// list is its ownership record; a region built from a bare range falls back to
+// [lo,hi).
+func (d *dctx) regionPendingBlocks(r *region, n int) []int {
+	if r == nil {
+		return nil
+	}
+	var out []int
+	add := func(i int) {
+		if i < 0 || i >= n || !d.cfg.reachable[i] || d.emitted[i] {
+			return
+		}
+		out = append(out, i)
+	}
+	if len(r.blocks) == 0 {
+		for i := max(r.lo, 0); i < min(r.hi, n); i++ {
+			add(i)
+		}
+		return out
+	}
+	for _, i := range r.blocks {
+		add(i)
+	}
+	return out
+}
+
+// regionFallbackNote describes the span an opaque region contributes. One note
+// per region is enough: the individual blocks are visible as labeled entries,
+// and a note on every block would bury the reconstructed code.
+func regionFallbackNote(blocks []int) string {
+	if len(blocks) == 1 {
+		return fmt.Sprintf("unstructured region block %d", blocks[0])
+	}
+	return fmt.Sprintf("unstructured region blocks %d-%d", blocks[0], blocks[len(blocks)-1])
+}
+
+// emitFallbackBlock emits one reachable block the structured walk did not
+// claim. A block that starts a loop ending at or before hi is emitted as a
+// structured loop, so a coarse fallback region degrades to the linear coverage
+// behaviour instead of flattening loops; everything else is emitted flat with
+// explicit edges. note is attached to the block's label.
+func (d *dctx) emitFallbackBlock(i, hi int, note string) {
+	d.markJumpTarget(i)
+	d.emitLabel(i, note)
+	if l := d.cfg.loops[i]; l != nil && l.header == i && l.end > i && l.end <= hi {
+		d.emitLoop(l)
+		return
+	}
+	d.emitFlatBlock(i)
+}
+
 // emitCoverage emits every reachable block the structured walk left out. Each
 // block gets an explicit label and entry marker, and its successors are
 // expressed with gotos, so reachable code is never silently dropped.
 func (d *dctx) emitCoverage() {
 	n := len(d.cfg.blocks)
-	for i := range n {
-		if !d.cfg.reachable[i] || d.emitted[i] {
-			continue
-		}
-		d.markJumpTarget(i)
-		d.emitLabel(i, "unstructured entry")
-		if l := d.cfg.loops[i]; l != nil && l.header == i && l.end > i && l.end <= n {
-			d.emitLoop(l)
-			continue
-		}
-		d.emitFlatBlock(i)
+	for _, i := range d.remainingBlocks() {
+		d.emitFallbackBlock(i, n, "unstructured entry")
 	}
 }
 

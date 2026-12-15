@@ -2,6 +2,7 @@ package decomp
 
 import (
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -873,5 +874,211 @@ func TestForwardGuardKeepsIteratorCloseCondition(t *testing.T) {
 	got := StmtsToString(d.stmts)
 	if !strings.Contains(got, "// unstructured conditional jump:") {
 		t.Fatalf("iterator-close guard was structured:\n%s", got)
+	}
+}
+
+// TestRegionFallbackEmitsOpaqueRangeOnce covers the region-tree fallback: a
+// handcrafted opaque range emits every unemitted reachable block exactly once,
+// with a unique label, explicit edges, and a single range note.
+func TestRegionFallbackEmitsOpaqueRangeOnce(t *testing.T) {
+	blocks := []*block{jumpBlock(0, 1), jumpBlock(1, 2), jumpBlock(2, 3), jumpBlock(3, 3)}
+	d := loopTestCtx(blocks)
+	d.emitted[0] = true // the structured walk already owns the entry block
+	d.regions = &region{kind: regionSeq, lo: 0, hi: len(blocks), children: []*region{
+		{kind: regionOpaque, lo: 1, hi: len(blocks)},
+	}}
+	if !d.regions.hasFallback() {
+		t.Fatal("opaque region was not reported as fallback")
+	}
+	d.emitRegionFallback()
+	for _, i := range []int{1, 2, 3} {
+		if !d.emitted[i] {
+			t.Fatalf("block %d was not emitted by the region fallback:\n%s", i, StmtsToString(d.stmts))
+		}
+	}
+	if rem := d.remainingBlocks(); len(rem) != 0 {
+		t.Fatalf("remainingBlocks = %v, want none", rem)
+	}
+	got := StmtsToString(d.stmts)
+	if want := "$L1: // unstructured region blocks 1-3\n"; !strings.Contains(got, want) {
+		t.Fatalf("missing region note %q in:\n%s", want, got)
+	}
+	if n := strings.Count(got, "unstructured region"); n != 1 {
+		t.Fatalf("region note emitted %d times, want once:\n%s", n, got)
+	}
+	// Blocks are emitted once: block 1 jumps to 2 once, blocks 2 and 3 jump
+	// to 3.
+	if n := strings.Count(got, "goto $L2;"); n != 1 {
+		t.Fatalf("goto $L2 emitted %d times, want once:\n%s", n, got)
+	}
+	if n := strings.Count(got, "goto $L3;"); n != 2 {
+		t.Fatalf("goto $L3 emitted %d times, want twice:\n%s", n, got)
+	}
+	labels := stmtTreeLabelNames(d.stmts)
+	for _, name := range []string{"$L1", "$L2", "$L3"} {
+		if n := strings.Count(got, name+":"); n != 1 {
+			t.Fatalf("label %s defined %d times, want once:\n%s", name, n, got)
+		}
+	}
+	for _, target := range stmtTreeGotoNames(d.stmts) {
+		if !labels[target] {
+			t.Fatalf("goto %s has no label:\n%s", target, got)
+		}
+	}
+}
+
+// TestRegionFallbackSkipsStructuredRegions keeps the pass silent when the
+// region tree is fully structured: it must not emit or label anything, and the
+// blocks stay visible as remaining work for the structured walk.
+func TestRegionFallbackSkipsStructuredRegions(t *testing.T) {
+	blocks := []*block{jumpBlock(0, 1), jumpBlock(1, 2), jumpBlock(2, 3), jumpBlock(3, 3)}
+	d := loopTestCtx(blocks)
+	d.regions = &region{kind: regionSeq, lo: 0, hi: len(blocks), children: []*region{
+		{kind: regionBlock, lo: 0, hi: 2},
+		{kind: regionIf, lo: 2, hi: len(blocks), cond: 2},
+	}}
+	if d.regions.hasFallback() {
+		t.Fatal("structured region tree reported fallback")
+	}
+	d.emitRegionFallback()
+	if len(d.stmts) != 0 {
+		t.Fatalf("structured regions emitted fallback statements:\n%s", StmtsToString(d.stmts))
+	}
+	if rem := d.remainingBlocks(); !slices.Equal(rem, []int{0, 1, 2, 3}) {
+		t.Fatalf("remainingBlocks = %v, want every block", rem)
+	}
+}
+
+// TestRegionFallbackCoverageCompleteAndLabelsUnique checks the safety net: the
+// region fallback emits only the blocks its opaque regions own, the coverage
+// pass catches the rest, and every label stays unique and resolvable.
+func TestRegionFallbackCoverageCompleteAndLabelsUnique(t *testing.T) {
+	blocks := []*block{jumpBlock(0, 1), jumpBlock(1, 2), jumpBlock(2, 3), jumpBlock(3, 3)}
+	d := loopTestCtx(blocks)
+	d.regions = &region{kind: regionSeq, lo: 0, hi: len(blocks), children: []*region{
+		{kind: regionOpaque, lo: 0, hi: 2, blocks: []int{0, 1}},
+	}}
+	d.emitRegionFallback()
+	if rem := d.remainingBlocks(); !slices.Equal(rem, []int{2, 3}) {
+		t.Fatalf("remainingBlocks = %v, want [2 3]", rem)
+	}
+	if n := strings.Count(StmtsToString(d.stmts), "unstructured region"); n != 1 {
+		t.Fatalf("region note emitted %d times, want once:\n%s", n, StmtsToString(d.stmts))
+	}
+	d.emitCoverage()
+	d.verifyCoverage()
+	if rem := d.remainingBlocks(); len(rem) != 0 {
+		t.Fatalf("coverage left blocks %v unemitted", rem)
+	}
+	got := StmtsToString(d.stmts)
+	labels := stmtTreeLabelNames(d.stmts)
+	if len(labels) != len(blocks) {
+		t.Fatalf("labels = %v, want one per block:\n%s", labels, got)
+	}
+	for name := range labels {
+		if n := strings.Count(got, name+":"); n != 1 {
+			t.Fatalf("label %s defined %d times, want once:\n%s", name, n, got)
+		}
+	}
+	for _, target := range stmtTreeGotoNames(d.stmts) {
+		if !labels[target] {
+			t.Fatalf("goto %s has no label:\n%s", target, got)
+		}
+	}
+}
+
+// stripLabelNotes removes the diagnostic note from label lines so two emission
+// strategies can be compared on structure alone.
+func stripLabelNotes(src string) string {
+	lines := strings.Split(src, "\n")
+	for i, line := range lines {
+		if idx := strings.Index(line, ": //"); idx >= 0 {
+			lines[i] = line[:idx+1]
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// TestRegionFallbackDegradesToLinearCoverage pins the conservative behaviour of
+// the coarse region root: the fallback emits the same blocks, labels, and
+// edges as the linear coverage pass, differing only in the diagnostic note.
+func TestRegionFallbackDegradesToLinearCoverage(t *testing.T) {
+	blocks := []*block{jumpBlock(0, 3), jumpBlock(1, 1), jumpBlock(2, 2), jumpBlock(3, 3)}
+	newCtx := func() *dctx {
+		d := loopTestCtx(blocks)
+		d.regions = buildRegionTree(d.cfg)
+		d.emitRange(0, 2, nil)
+		return d
+	}
+	cov := newCtx()
+	cov.emitCoverage()
+	cov.verifyCoverage()
+	fb := newCtx()
+	fb.emitRegionFallback()
+	fb.emitCoverage()
+	fb.verifyCoverage()
+	for i := range blocks {
+		if cov.emitted[i] != fb.emitted[i] {
+			t.Fatalf("block %d coverage=%v fallback=%v", i, cov.emitted[i], fb.emitted[i])
+		}
+	}
+	if len(fb.remainingBlocks()) != 0 {
+		t.Fatalf("fallback left blocks %v unemitted", fb.remainingBlocks())
+	}
+	covOut := stripLabelNotes(StmtsToString(cov.stmts))
+	fbOut := stripLabelNotes(StmtsToString(fb.stmts))
+	if covOut != fbOut {
+		t.Fatalf("fallback changed the linear coverage output:\ncoverage:\n%s\nfallback:\n%s", covOut, fbOut)
+	}
+}
+
+// TestRegionFallbackKeepsFixtureBranchesAndExits guards the existing
+// unstructured fixtures: both arms and the exits of the loop/switch fixtures
+// still reach the output, every reachable block is emitted, and no label is
+// defined twice.
+func TestRegionFallbackKeepsFixtureBranchesAndExits(t *testing.T) {
+	f := openAbcFixture(t, "flow_fallback.abc")
+	want := map[string][]string{
+		"#*#labeled":    {"if (a3) {", "continue;", "if (a4) {", "break;", "return v0;"},
+		"#*#switchLoop": {"case 0:", "continue;", "case 1:", "default:", "break;", "return v6;"},
+	}
+	seen := map[string]bool{}
+	for _, c := range f.Classes {
+		for _, m := range c.Methods {
+			if m.Code == nil || len(m.Code.Bytes) == 0 {
+				continue
+			}
+			d := decompileMethod(f, m)
+			if rem := d.remainingBlocks(); len(rem) != 0 {
+				t.Fatalf("%s/%s: reachable blocks %v were not emitted", c.Name, m.Name, rem)
+			}
+			got := StmtsToString(d.stmts)
+			labels := stmtTreeLabelNames(d.stmts)
+			for name := range labels {
+				if n := strings.Count(got, name+":"); n != 1 {
+					t.Fatalf("%s/%s: label %s defined %d times:\n%s", c.Name, m.Name, name, n, got)
+				}
+			}
+			for _, target := range stmtTreeGotoNames(d.stmts) {
+				if !labels[target] {
+					t.Fatalf("%s/%s: goto %s has no label:\n%s", c.Name, m.Name, target, got)
+				}
+			}
+			if wants, ok := want[m.Name]; !ok {
+				continue
+			} else {
+				seen[m.Name] = true
+				for _, w := range wants {
+					if !strings.Contains(got, w) {
+						t.Fatalf("%s/%s: missing %q in:\n%s", c.Name, m.Name, w, got)
+					}
+				}
+			}
+		}
+	}
+	for name := range want {
+		if !seen[name] {
+			t.Fatalf("fixture method %q not found", name)
+		}
 	}
 }
