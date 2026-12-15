@@ -11,7 +11,7 @@ import (
 //
 // The pass is purely local: it never renames a variable, never moves an
 // expression across a statement boundary, and never drops an evaluation that
-// can have an effect. It runs in four linear sweeps:
+// can have an effect. It runs in five linear sweeps:
 //
 //  1. drop self assignments and adjacent duplicate assignments;
 //  2. collect load/store counts and the text of opaque (Raw) expressions;
@@ -19,7 +19,9 @@ import (
 //     non-throwing, pure values, propagating load counts so chains collapse in
 //     one pass;
 //  4. fold accumulator diamonds into ternaries and inline single-use values
-//     that cannot throw into the immediately following statement.
+//     that cannot throw into the immediately following statement;
+//  5. rewrite stores that are still dead after 4, keeping the evaluation of
+//     effectful values as statements, and propagate plain variable copies.
 func (d *dctx) reduceTemps(stmts []Stmt) []Stmt {
 	if len(stmts) == 0 {
 		return stmts
@@ -32,7 +34,10 @@ func (d *dctx) reduceTemps(stmts []Stmt) []Stmt {
 	if dead := tempDeadTemps(stats, raw); len(dead) > 0 {
 		stmts = tempDropDead(stmts, dead)
 	}
-	return tempFreshen(stmts, stats, raw)
+	stmts = tempFreshen(stmts, stats, raw)
+	// tempFreshen changes which temporaries are read, so the dead-value sweep
+	// recomputes the use summary instead of trusting the stale one above.
+	return deadValueReduce(stmts)
 }
 
 // tempInfo is the use summary of one compiler temporary. A load is a read of

@@ -172,17 +172,13 @@ func TestReduceTempsRemovesDeadPureTemporary(t *testing.T) {
 	}
 }
 
-func TestReduceTempsKeepsDeadCallTemporary(t *testing.T) {
+func TestReduceTempsConvertsDeadCallTemporary(t *testing.T) {
 	stmts := []Stmt{
 		&Let{Name: "$t0", Value: &Call{Callee: varExpr("f")}, Decl: true},
 		&Return{Value: intExpr(0)},
 	}
-	got := reduceStmts(stmts)
-	if !strings.Contains(got, "let $t0 = f();\n") {
-		t.Fatalf("dead call was dropped:\n%s", got)
-	}
-	if strings.Count(got, "f()") != 1 {
-		t.Fatalf("call count changed:\n%s", got)
+	if got, want := reduceStmts(stmts), "f();\nreturn 0;\n"; got != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
 	}
 }
 
@@ -229,21 +225,26 @@ func TestReduceTempsKeepsBranchAndLoopUses(t *testing.T) {
 	}
 }
 
-func TestReduceTempsKeepsDeleteAndPropertyInTry(t *testing.T) {
+func TestReduceTempsKeepsDeleteAndPropertyEvaluationInTry(t *testing.T) {
 	cases := []struct {
 		name  string
 		value Expr
+		want  string
 	}{
-		{"delete", &Un{Op: "delete", X: &Index{Obj: varExpr("a"), Idx: varExpr("b")}}},
-		{"property", &Prop{Obj: varExpr("a"), Name: "b"}},
+		{"delete", &Un{Op: "delete", X: &Index{Obj: varExpr("a"), Idx: varExpr("b")}}, "delete a[b];"},
+		{"property", &Prop{Obj: varExpr("a"), Name: "b"}, "a.b;"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			stmts := []Stmt{
 				&Try{Body: []Stmt{&Let{Name: "$t0", Value: tc.value, Decl: true}}},
 			}
-			if got := reduceStmts(stmts); !strings.Contains(got, "$t0") {
+			got := reduceStmts(stmts)
+			if !strings.Contains(got, tc.want) {
 				t.Fatalf("dead initializer with an observable failure was dropped:\n%s", got)
+			}
+			if strings.Contains(got, "$t0") {
+				t.Fatalf("dead initializer kept its binding:\n%s", got)
 			}
 		})
 	}
@@ -450,7 +451,7 @@ func TestReduceTempsFixture(t *testing.T) {
 	if got, want := strings.Count(afterText, "a3()"), strings.Count(beforeText, "a3()"); got != want {
 		t.Fatalf("call count changed: before=%d after=%d\n%s", want, got, afterText)
 	}
-	for _, want := range []string{"await a3();", "return a3();", "let $t0 = a3();", "return 2 * (1 + a3);"} {
+	for _, want := range []string{"await a3();", "return a3();", "a3();\nreturn 0;", "return 2 * (1 + a3);"} {
 		if !strings.Contains(afterText, want) {
 			t.Fatalf("output missing %q:\n%s", want, afterText)
 		}
@@ -512,7 +513,7 @@ func TestReduceTempsNamedFixtures(t *testing.T) {
 		}
 	}
 	got = methodOutput(t, "../../testdata/temp_reduce.abc", "#*#deadCall")
-	if !strings.Contains(got, "let $t0 = a3();") {
-		t.Fatalf("dead call temporary was dropped:\n%s", got)
+	if !strings.Contains(got, "a3();") || strings.Contains(got, "$t0") {
+		t.Fatalf("dead call temporary was not converted:\n%s", got)
 	}
 }
