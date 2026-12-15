@@ -15,6 +15,7 @@ func TestPostPassOrder(t *testing.T) {
 		"foldBranchValues",
 		"reduceTemps",
 		"dropDeadLocalStores",
+		"dropNoOpExprs",
 	}
 	passes := postPasses()
 	if len(passes) != len(want) {

@@ -20,6 +20,7 @@ var methodPostPasses = []methodPass{
 	{name: "foldBranchValues", run: func(d *dctx) []Stmt { return foldBranchValues(d.stmts) }},
 	{name: "reduceTemps", run: func(d *dctx) []Stmt { return d.reduceTemps(d.stmts) }},
 	{name: "dropDeadLocalStores", run: func(d *dctx) []Stmt { return dropDeadLocalStores(d.stmts, d.decls) }},
+	{name: "dropNoOpExprs", run: func(d *dctx) []Stmt { return dropNoOpExprs(d.stmts) }},
 }
 
 // postPasses returns the ordered pipeline. It is the single source of truth

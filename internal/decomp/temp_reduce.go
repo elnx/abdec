@@ -72,7 +72,7 @@ func tempPure(e Expr) bool {
 	case *Bin:
 		return tempPure(x.L) && tempPure(x.R)
 	case *Un:
-		switch x.Op {
+		switch strings.TrimSpace(x.Op) {
 		case "delete", "await", "++", "--", "yield":
 			return false
 		}
@@ -96,7 +96,7 @@ func tempSafe(e Expr) bool {
 	case *Bin:
 		return tempSafe(x.L) && tempSafe(x.R)
 	case *Un:
-		switch x.Op {
+		switch strings.TrimSpace(x.Op) {
 		case "delete", "await", "++", "--", "yield":
 			return false
 		}
