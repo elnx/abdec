@@ -2,6 +2,8 @@ package decomp
 
 import (
 	"fmt"
+	"slices"
+	"sort"
 	"strings"
 
 	"github.com/elnx/abdec/internal/abc"
@@ -124,10 +126,12 @@ func moduleVarsForFuncMain(f *abc.File, c *abc.Class, m *abc.Method) []*modVarDe
 	return decls
 }
 
-// moduleInitialDecls simulates the straight-line module setup in func_main_0.
-// It only accepts the initial newlexenvwithname scope-names array and
-// concrete values created by literal instructions; assignments after control
-// flow or opaque values are skipped rather than guessed.
+// moduleInitialDecls simulates the module setup in func_main_0 through its
+// normal control flow. Stores on every normal path (for example after the
+// standard module globalThis/Object prologue) are accepted; stores behind a
+// branch, inside a loop, or protected by a try table stay conditional. Values
+// are tracked with a forward dataflow that joins different path values to
+// unknown so no initializer is guessed.
 func moduleInitialDecls(f *abc.File, c *abc.Class, m *abc.Method) ([]*modVarDecl, map[int]string) {
 	if f == nil || c == nil || m == nil || m.Code == nil || len(m.Code.Bytes) == 0 {
 		return nil, nil
@@ -148,14 +152,19 @@ func moduleInitialDecls(f *abc.File, c *abc.Class, m *abc.Method) ([]*modVarDecl
 			break
 		}
 	}
-	if firstEnv < 0 {
-		return nil, nil
-	}
-	firstMnemonic := baseMnemonic(insts[firstEnv].Insn.Mnemonic)
-	for i := range firstEnv {
-		mn := baseMnemonic(insts[i].Insn.Mnemonic)
-		if insts[i].Insn.Jump || insts[i].Insn.Return || isReturn(mn) || mn == "throw" || mn == "rethrow" {
-			return nil, nil
+	startIdx := firstEnv
+	firstMnemonic := ""
+	if startIdx < 0 {
+		// A module whose bindings all live in module-variable slots has no
+		// lexical environment; start the analysis at the method entry.
+		startIdx = 0
+	} else {
+		firstMnemonic = baseMnemonic(insts[firstEnv].Insn.Mnemonic)
+		for i := range firstEnv {
+			mn := baseMnemonic(insts[i].Insn.Mnemonic)
+			if insts[i].Insn.Jump || insts[i].Insn.Return || isReturn(mn) || mn == "throw" || mn == "rethrow" {
+				return nil, nil
+			}
 		}
 	}
 	var names map[int]string
@@ -177,26 +186,16 @@ func moduleInitialDecls(f *abc.File, c *abc.Class, m *abc.Method) ([]*modVarDecl
 		return nil, nil
 	}
 	declared := moduleDeclaredNames(c)
+	imports := moduleImportSlotNames(f, c)
 
 	type moduleSlotKey struct {
 		module bool
 		slot   int
 	}
 	var (
-		order   []*modVarDecl
-		states  = map[moduleSlotKey]*modVarSlotState{}
-		regs    = map[uint32]modVarValue{}
-		acc     modVarValue
-		stack   []int
-		tainted bool
+		order  []*modVarDecl
+		states = map[moduleSlotKey]*modVarSlotState{}
 	)
-	setReg := func(r uint32, v modVarValue) {
-		if v.expr == nil {
-			delete(regs, r)
-			return
-		}
-		regs[r] = v
-	}
 	numberVal := func(e Expr) modVarValue { return modVarValue{expr: e, typ: "number"} }
 	stringVal := func(e Expr) modVarValue { return modVarValue{expr: e, typ: "string"} }
 	boolVal := func(e Expr) modVarValue { return modVarValue{expr: e, typ: "boolean"} }
@@ -234,120 +233,927 @@ func moduleInitialDecls(f *abc.File, c *abc.Class, m *abc.Method) ([]*modVarDecl
 		order = append(order, d)
 	}
 
-	for i := firstEnv; i < len(insts); i++ {
-		in := &insts[i]
+	flowInsts := insts[startIdx:]
+	blocks, flowOK := moduleFlowBlocks(flowInsts, m.Code.TryBlocks)
+	if !flowOK || len(blocks) == 0 {
+		return nil, nil
+	}
+	n := len(blocks)
+	reachable := make([]bool, n)
+	var visit func(int)
+	visit = func(i int) {
+		if i < 0 || i >= n || reachable[i] {
+			return
+		}
+		reachable[i] = true
+		for _, s := range blocks[i].succ {
+			visit(s)
+		}
+	}
+	visit(0)
+	var terminals []int
+	for i := range blocks {
+		if !reachable[i] || len(blocks[i].succ) != 0 {
+			continue
+		}
+		if moduleNormalExit(&flowInsts[blocks[i].end-1]) {
+			terminals = append(terminals, i)
+		}
+	}
+	dom := moduleBlockDominators(blocks, reachable)
+	inCycle := make([]bool, n)
+	for i := range blocks {
+		if reachable[i] {
+			inCycle[i] = moduleBlockInCycle(i, blocks, reachable)
+		}
+	}
+	unconditional := func(i int) bool {
+		if i < 0 || i >= n || !reachable[i] || inCycle[i] || len(terminals) == 0 {
+			return false
+		}
+		for _, t := range terminals {
+			if !dom[t].has(i) {
+				return false
+			}
+		}
+		return true
+	}
+
+	type moduleSlotStore struct {
+		module bool
+		slot   int
+		value  modVarValue
+	}
+	transfer := func(in *isa.Inst, st *moduleSimState) *moduleSlotStore {
+		if in == nil || in.Insn == nil {
+			return nil
+		}
 		mn := baseMnemonic(in.Insn.Mnemonic)
 		imms := immsOf(in)
-		regOperands := regsOf(in)
+		regs := regsOf(in)
+		setReg := func(r uint32, v modVarValue) {
+			if v.expr == nil {
+				delete(st.regs, r)
+				return
+			}
+			if st.regs == nil {
+				st.regs = map[uint32]modVarValue{}
+			}
+			st.regs[r] = v
+		}
 		switch mn {
 		case "nop":
 		case "newlexenv", "newlexenvwithname":
-			stack = append(stack, in.Offset)
-			acc = modVarValue{}
+			if st.stackKnown {
+				st.stack = append(st.stack, in.Offset)
+			}
+			st.acc = modVarValue{}
 		case "poplexenv":
-			if len(stack) > 0 {
-				stack = stack[:len(stack)-1]
+			if st.stackKnown && len(st.stack) > 0 {
+				st.stack = st.stack[:len(st.stack)-1]
 			}
 		case "lda":
-			acc = modVarValue{}
-			if len(regOperands) > 0 {
-				acc = regs[regOperands[0]]
+			st.acc = modVarValue{}
+			if len(regs) > 0 {
+				st.acc = st.regs[regs[0]]
 			}
 		case "sta":
-			if len(regOperands) > 0 {
-				setReg(regOperands[0], acc)
+			if len(regs) > 0 {
+				setReg(regs[0], st.acc)
 			}
 		case "mov":
-			if len(regOperands) >= 2 {
-				setReg(regOperands[0], regs[regOperands[1]])
+			if len(regs) >= 2 {
+				setReg(regs[0], st.regs[regs[1]])
 			}
 		case "ldai":
 			if len(imms) > 0 {
-				acc = numberVal(intExpr(imms[0].I))
+				st.acc = numberVal(intExpr(imms[0].I))
 			} else {
-				acc = modVarValue{}
+				st.acc = modVarValue{}
 			}
 		case "fldai":
 			if len(imms) > 0 {
-				acc = numberVal(floatExpr(imms[0].F))
+				st.acc = numberVal(floatExpr(imms[0].F))
 			} else {
-				acc = modVarValue{}
+				st.acc = modVarValue{}
 			}
 		case "lda.str":
 			if s, ok := moduleStringOperand(f, m, in); ok {
-				acc = stringVal(stringExpr(s))
+				st.acc = stringVal(stringExpr(s))
 			} else {
-				acc = modVarValue{}
+				st.acc = modVarValue{}
 			}
 		case "ldtrue":
-			acc = boolVal(boolExpr(true))
+			st.acc = boolVal(boolExpr(true))
 		case "ldfalse":
-			acc = boolVal(boolExpr(false))
+			st.acc = boolVal(boolExpr(false))
 		case "ldnull", "lda.null":
-			acc = anyVal(nullExpr())
+			st.acc = anyVal(nullExpr())
 		case "ldundefined", "lda.undefined":
-			acc = anyVal(undefinedExpr())
+			st.acc = anyVal(undefinedExpr())
 		case "ldnan":
-			acc = numberVal(&Raw{Text: "NaN"})
+			st.acc = numberVal(&Raw{Text: "NaN"})
 		case "ldinfinity":
-			acc = numberVal(&Raw{Text: "Infinity"})
+			st.acc = numberVal(&Raw{Text: "Infinity"})
 		case "ldhole":
-			acc = modVarValue{}
+			st.acc = modVarValue{}
+		case "ldglobal":
+			st.acc = anyVal(varExpr("globalThis"))
+		case "tryldglobalbyname":
+			st.acc = modVarValue{}
+			if name, ok := moduleStringOperand(f, m, in); ok && name != "" {
+				st.acc = anyVal(globalName(name))
+			}
+		case "ldexternalmodulevar":
+			st.acc = modVarValue{}
+			if len(imms) > 0 {
+				if name := imports[int(imms[0].U)]; name != "" {
+					st.acc = anyVal(varExpr(name))
+				}
+			}
 		case "createemptyobject":
-			acc = anyVal(&ObjectLit{})
+			st.acc = anyVal(&ObjectLit{})
 		case "createemptyarray":
-			acc = anyVal(&ArrayLit{})
+			st.acc = anyVal(&ArrayLit{})
 		case "createobjectwithbuffer":
-			acc = modVarValue{}
+			st.acc = modVarValue{}
 			if off, ok := moduleLiteralOffset(f, m, in); ok {
 				if e, ok := moduleLiteralObject(f, off); ok {
-					acc = anyVal(e)
+					st.acc = anyVal(e)
 				}
 			}
 		case "createarraywithbuffer":
-			acc = modVarValue{}
+			st.acc = modVarValue{}
 			if off, ok := moduleLiteralOffset(f, m, in); ok {
 				if e, ok := moduleLiteralArray(f, off); ok {
-					acc = anyVal(e)
+					st.acc = anyVal(e)
 				}
 			}
+		case "ldobjbyname":
+			obj := st.acc
+			if len(regs) > 0 {
+				obj = st.regs[regs[0]]
+			}
+			name, ok := moduleStringOperand(f, m, in)
+			if !ok || name == "" || obj.expr == nil {
+				st.acc = modVarValue{}
+			} else {
+				st.acc = anyVal(&Prop{Obj: obj.expr, Name: name})
+			}
+		case "callthis0", "callthis1", "callthis2", "callthis3":
+			if len(regs) == 0 {
+				st.acc = modVarValue{}
+				moduleInvalidateMutableLits(st)
+				break
+			}
+			callee := st.acc
+			recv := st.regs[regs[0]]
+			args := make([]Expr, 0, len(regs)-1)
+			ok := callee.expr != nil && recv.expr != nil
+			if ok {
+				for _, r := range regs[1:] {
+					v := st.regs[r]
+					if v.expr == nil {
+						ok = false
+						break
+					}
+					args = append(args, v.expr)
+				}
+			}
+			if !ok {
+				st.acc = modVarValue{}
+				moduleInvalidateMutableLits(st)
+				break
+			}
+			expr, ok := moduleCallWithReceiverExpr(callee.expr, recv.expr, args)
+			if !ok {
+				st.acc = modVarValue{}
+				moduleInvalidateMutableLits(st)
+				break
+			}
+			moduleInvalidateMutableLits(st)
+			st.acc = modVarValue{expr: expr, typ: moduleCallExprType(callee.expr)}
+		case "callarg0", "callarg1", "callarg2", "callarg3", "callargs2", "callargs3":
+			callee := st.acc
+			if callee.expr == nil {
+				st.acc = modVarValue{}
+				moduleInvalidateMutableLits(st)
+				break
+			}
+			// A property callee needs its receiver to preserve `this`; only a
+			// plain global/import function can be emitted as callee(args).
+			if _, ok := callee.expr.(*Var); !ok {
+				st.acc = modVarValue{}
+				moduleInvalidateMutableLits(st)
+				break
+			}
+			args := make([]Expr, 0, len(regs))
+			ok := true
+			for _, r := range regs {
+				v := st.regs[r]
+				if v.expr == nil {
+					ok = false
+					break
+				}
+				args = append(args, v.expr)
+			}
+			if !ok {
+				st.acc = modVarValue{}
+				moduleInvalidateMutableLits(st)
+				break
+			}
+			moduleInvalidateMutableLits(st)
+			st.acc = modVarValue{
+				expr: &Call{Callee: callee.expr, Args: args},
+				typ:  moduleCallExprType(callee.expr),
+			}
 		case "stlexvar":
-			if len(imms) < 2 {
+			if len(imms) < 2 || !st.stackKnown {
 				break
 			}
 			level, slot := int(imms[0].U), int(imms[1].U)
-			value := acc
-			if len(regOperands) > 0 {
+			if idx := len(st.stack) - 1 - level; idx != 0 {
+				break
+			}
+			value := st.acc
+			if len(regs) > 0 {
 				// deprecated.stlexvar carries the value in a register.
-				value = regs[regOperands[0]]
+				value = st.regs[regs[0]]
 			}
-			if idx := len(stack) - 1 - level; idx == 0 {
-				conditional := tainted || moduleProtectedOffset(m.Code.TryBlocks, in.Offset)
-				recordSlot(false, slot, value, conditional)
-			}
+			return &moduleSlotStore{module: false, slot: slot, value: value}
 		case "stmodulevar":
 			if len(imms) < 1 {
 				break
 			}
-			slot := int(imms[0].U)
-			conditional := tainted || moduleProtectedOffset(m.Code.TryBlocks, in.Offset)
-			recordSlot(true, slot, acc, conditional)
+			return &moduleSlotStore{module: true, slot: int(imms[0].U), value: st.acc}
+		case "stobjbyname", "stownbyname", "definepropertybyname", "definefieldbyname":
+			if len(regs) == 0 {
+				break
+			}
+			obj := st.regs[regs[0]]
+			key, ok := moduleStringOperand(f, m, in)
+			if obj.expr == nil {
+				break
+			}
+			if !ok || key == "" || st.acc.expr == nil {
+				moduleInvalidateSimExpr(st, obj.expr)
+				break
+			}
+			if updated, ok := moduleObjectLitSet(obj.expr, key, st.acc.expr); ok {
+				moduleReplaceSimExpr(st, obj.expr, updated, obj.typ)
+			} else {
+				moduleInvalidateSimExpr(st, obj.expr)
+			}
+		case "stobjbyindex", "stownbyindex":
+			if len(regs) == 0 {
+				break
+			}
+			obj := st.regs[regs[0]]
+			if obj.expr == nil {
+				break
+			}
+			idx := int(lastImm(in))
+			if st.acc.expr == nil || idx < 0 || idx > maxLiteralItems {
+				moduleInvalidateSimExpr(st, obj.expr)
+				break
+			}
+			if updated, ok := moduleArrayLitSet(obj.expr, idx, st.acc.expr); ok {
+				moduleReplaceSimExpr(st, obj.expr, updated, obj.typ)
+			} else {
+				moduleInvalidateSimExpr(st, obj.expr)
+			}
+		case "stobjbyvalue", "stownbyvalue", "definepropertybyvalue", "definefieldbyvalue":
+			if len(regs) == 0 {
+				break
+			}
+			obj := st.regs[regs[0]]
+			if obj.expr != nil {
+				// The deprecated encoding keeps the value in a register; a
+				// dynamic key cannot be folded into a literal safely.
+				moduleInvalidateSimExpr(st, obj.expr)
+			}
 		default:
-			moduleInvalidateWritten(in, regs)
-			if in.Insn.Acc == isa.AccOut || in.Insn.Acc == isa.AccInOut {
-				acc = modVarValue{}
+			if strings.HasPrefix(mn, "throw.") {
+				break
+			}
+			if op, ok := binaryOps[mn]; ok {
+				lhs := modVarValue{}
+				if len(regs) > 0 {
+					lhs = st.regs[regs[0]]
+				} else if len(imms) > 0 {
+					lhs = numberVal(numericImm(imms[0]))
+				}
+				rhs := st.acc
+				if lhs.expr == nil || rhs.expr == nil {
+					st.acc = modVarValue{}
+					break
+				}
+				st.acc = modVarValue{
+					expr: &Bin{Op: op, L: lhs.expr, R: rhs.expr},
+					typ:  moduleBinaryExprType(op, lhs.typ, rhs.typ),
+				}
+				break
+			}
+			switch mn {
+			case "neg", "not", "bnot":
+				operand := st.acc
+				if len(regs) > 0 {
+					operand = st.regs[regs[0]]
+				}
+				if operand.expr == nil {
+					st.acc = modVarValue{}
+					break
+				}
+				op := unaryOps[mn]
+				st.acc = modVarValue{
+					expr: &Un{Op: op, X: operand.expr},
+					typ:  moduleUnaryExprType(op, operand.typ),
+				}
+			case "typeof":
+				if st.acc.expr == nil {
+					st.acc = modVarValue{}
+				} else {
+					st.acc = modVarValue{expr: &Un{Op: "typeof", X: st.acc.expr}, typ: "string"}
+				}
+			case "inc", "dec":
+				operand := st.acc
+				if len(regs) > 0 {
+					operand = st.regs[regs[0]]
+				}
+				if operand.expr == nil {
+					st.acc = modVarValue{}
+					break
+				}
+				op := "+"
+				if mn == "dec" {
+					op = "-"
+				}
+				typ := "any"
+				if operand.typ == "number" {
+					typ = "number"
+				}
+				st.acc = modVarValue{expr: &Bin{Op: op, L: operand.expr, R: intExpr(1)}, typ: typ}
+			case "isin", "instanceof":
+				if len(regs) == 0 || st.regs[regs[0]].expr == nil || st.acc.expr == nil {
+					st.acc = modVarValue{}
+					break
+				}
+				op := "in"
+				if mn == "instanceof" {
+					op = "instanceof"
+				}
+				st.acc = modVarValue{
+					expr: &Bin{Op: op, L: st.regs[regs[0]].expr, R: st.acc.expr},
+					typ:  "boolean",
+				}
+			case "tonumber", "tonumeric":
+				operand := st.acc
+				if len(regs) > 0 {
+					operand = st.regs[regs[0]]
+				}
+				if operand.expr == nil {
+					st.acc = modVarValue{}
+				} else {
+					st.acc = modVarValue{expr: &Call{Callee: varExpr("Number"), Args: []Expr{operand.expr}}, typ: "number"}
+				}
+			case "tostring":
+				if st.acc.expr == nil {
+					st.acc = modVarValue{}
+				} else {
+					st.acc = modVarValue{expr: &Call{Callee: varExpr("String"), Args: []Expr{st.acc.expr}}, typ: "string"}
+				}
+			case "toboolean":
+				if st.acc.expr == nil {
+					st.acc = modVarValue{}
+				} else {
+					st.acc = modVarValue{expr: &Un{Op: "!!", X: st.acc.expr}, typ: "boolean"}
+				}
+			case "isnull", "isundefined":
+				if st.acc.expr == nil {
+					st.acc = modVarValue{}
+					break
+				}
+				other := nullExpr()
+				if mn == "isundefined" {
+					other = undefinedExpr()
+				}
+				st.acc = modVarValue{expr: &Bin{Op: "===", L: st.acc.expr, R: other}, typ: "boolean"}
+			case "callruntime.istrue", "callruntime.isfalse":
+				if st.acc.expr == nil {
+					st.acc = modVarValue{}
+					break
+				}
+				op := "!!"
+				if mn == "callruntime.isfalse" {
+					op = "!"
+				}
+				st.acc = modVarValue{expr: &Un{Op: op, X: st.acc.expr}, typ: "boolean"}
+			default:
+				moduleInvalidateMutableLits(st)
+				moduleInvalidateWritten(in, st.regs)
+				if in.Insn.Acc == isa.AccOut || in.Insn.Acc == isa.AccInOut {
+					st.acc = modVarValue{}
+				}
 			}
 		}
-		if in.Insn.Jump || in.Insn.Return || isReturn(mn) || mn == "throw" || mn == "rethrow" {
-			// Do not carry straight-line state across control flow; stores
-			// after this point are only allowed to make an earlier binding
-			// mutable, never to define a new initializer.
-			tainted = true
-			regs = map[uint32]modVarValue{}
-			acc = modVarValue{}
+		return nil
+	}
+
+	inStates := make([]*moduleSimState, n)
+	queue := make([]int, 0, n)
+	inQueue := make([]bool, n)
+	push := func(i int) {
+		if i >= 0 && i < n && !inQueue[i] {
+			inQueue[i] = true
+			queue = append(queue, i)
+		}
+	}
+	inStates[0] = &moduleSimState{regs: map[uint32]modVarValue{}, stackKnown: true}
+	push(0)
+	for len(queue) > 0 {
+		bi := queue[0]
+		queue = queue[1:]
+		inQueue[bi] = false
+		st := cloneModuleSimState(inStates[bi])
+		b := &blocks[bi]
+		for idx := b.start; idx < b.end; idx++ {
+			transfer(&flowInsts[idx], st)
+		}
+		for _, succ := range b.succ {
+			if succ < 0 || succ >= n || !reachable[succ] {
+				continue
+			}
+			if inStates[succ] == nil {
+				inStates[succ] = cloneModuleSimState(st)
+				push(succ)
+			} else if joinModuleSimState(inStates[succ], st) {
+				push(succ)
+			}
+		}
+	}
+
+	for bi := range blocks {
+		b := &blocks[bi]
+		var st *moduleSimState
+		if reachable[bi] && inStates[bi] != nil {
+			st = cloneModuleSimState(inStates[bi])
+		} else {
+			// Exception handlers and other non-normal blocks still run on
+			// some paths; their stores stay conditional and block initializers
+			// unless an earlier unconditional store already defined the slot.
+			st = &moduleSimState{regs: map[uint32]modVarValue{}}
+		}
+		uncond := unconditional(bi)
+		for idx := b.start; idx < b.end; idx++ {
+			in := &flowInsts[idx]
+			store := transfer(in, st)
+			if store == nil {
+				continue
+			}
+			conditional := !uncond || moduleProtectedOffset(m.Code.TryBlocks, in.Offset)
+			recordSlot(store.module, store.slot, store.value, conditional)
 		}
 	}
 	return order, names
+}
+
+type moduleSimState struct {
+	regs       map[uint32]modVarValue
+	acc        modVarValue
+	stack      []int
+	stackKnown bool
+}
+
+func cloneModuleSimState(st *moduleSimState) *moduleSimState {
+	out := &moduleSimState{
+		regs:       make(map[uint32]modVarValue, len(st.regs)),
+		acc:        st.acc,
+		stackKnown: st.stackKnown,
+	}
+	for r, v := range st.regs {
+		out.regs[r] = v
+	}
+	if st.stackKnown && len(st.stack) > 0 {
+		out.stack = append([]int(nil), st.stack...)
+	}
+	return out
+}
+
+func moduleObjectLitSet(e Expr, key string, val Expr) (Expr, bool) {
+	o, ok := e.(*ObjectLit)
+	if !ok {
+		return nil, false
+	}
+	fields := make([]ObjectField, len(o.Fields), len(o.Fields)+1)
+	copy(fields, o.Fields)
+	for i := range fields {
+		if fields[i].Key == key {
+			fields[i].Value = val
+			return &ObjectLit{Fields: fields}, true
+		}
+	}
+	fields = append(fields, ObjectField{Key: key, Value: val})
+	return &ObjectLit{Fields: fields}, true
+}
+
+func moduleArrayLitSet(e Expr, idx int, val Expr) (Expr, bool) {
+	a, ok := e.(*ArrayLit)
+	if !ok || idx < 0 || idx > len(a.Elems) {
+		return nil, false
+	}
+	for _, spread := range a.Spread {
+		if spread {
+			return nil, false
+		}
+	}
+	elems := make([]Expr, len(a.Elems), max(len(a.Elems), idx+1))
+	copy(elems, a.Elems)
+	if idx == len(elems) {
+		elems = append(elems, val)
+	} else {
+		elems[idx] = val
+	}
+	return &ArrayLit{Elems: elems}, true
+}
+
+func moduleReplaceSimExpr(st *moduleSimState, oldExpr, newExpr Expr, typ string) {
+	if st == nil || oldExpr == nil || newExpr == nil {
+		return
+	}
+	oldText := exprString(oldExpr)
+	for r, v := range st.regs {
+		if v.expr != nil && exprString(v.expr) == oldText {
+			st.regs[r] = modVarValue{expr: newExpr, typ: typ}
+		}
+	}
+	if st.acc.expr != nil && exprString(st.acc.expr) == oldText {
+		st.acc = modVarValue{expr: newExpr, typ: typ}
+	}
+}
+
+func moduleInvalidateSimExpr(st *moduleSimState, oldExpr Expr) {
+	if st == nil || oldExpr == nil {
+		return
+	}
+	oldText := exprString(oldExpr)
+	for r, v := range st.regs {
+		if v.expr != nil && exprString(v.expr) == oldText {
+			delete(st.regs, r)
+		}
+	}
+}
+
+func moduleMutableLiteral(e Expr) bool {
+	switch e.(type) {
+	case *ObjectLit, *ArrayLit:
+		return true
+	}
+	return false
+}
+
+// moduleInvalidateMutableLits drops tracked object/array literals whose
+// contents may have been changed by a call or an unmodeled instruction.
+func moduleInvalidateMutableLits(st *moduleSimState) {
+	if st == nil {
+		return
+	}
+	for r, v := range st.regs {
+		if v.expr != nil && moduleMutableLiteral(v.expr) {
+			delete(st.regs, r)
+		}
+	}
+	if st.acc.expr != nil && moduleMutableLiteral(st.acc.expr) {
+		st.acc = modVarValue{}
+	}
+}
+
+func moduleValEqual(a, b modVarValue) bool {
+	if a.expr == nil || b.expr == nil {
+		return a.expr == nil && b.expr == nil
+	}
+	return a.typ == b.typ && exprString(a.expr) == exprString(b.expr)
+}
+
+func joinModuleSimState(dst, src *moduleSimState) bool {
+	changed := false
+	if dst.regs == nil {
+		dst.regs = map[uint32]modVarValue{}
+	}
+	for r, v := range dst.regs {
+		sv, ok := src.regs[r]
+		if !ok || !moduleValEqual(v, sv) {
+			delete(dst.regs, r)
+			changed = true
+		}
+	}
+	if !moduleValEqual(dst.acc, src.acc) {
+		if dst.acc.expr != nil || dst.acc.typ != "" {
+			dst.acc = modVarValue{}
+			changed = true
+		}
+	}
+	if dst.stackKnown {
+		if !src.stackKnown || !slices.Equal(dst.stack, src.stack) {
+			dst.stackKnown = false
+			dst.stack = nil
+			changed = true
+		}
+	}
+	return changed
+}
+
+type moduleFlowBlock struct {
+	start int
+	end   int
+	succ  []int
+}
+
+// moduleFlowBlocks builds an acyclic-or-looping normal CFG over the decoded
+// instructions. Exception edges are deliberately absent: stores reachable only
+// through a handler are never unconditional, and try-protected stores are
+// rejected separately by offset.
+func moduleFlowBlocks(insts []isa.Inst, tries []abc.TryBlock) ([]moduleFlowBlock, bool) {
+	n := len(insts)
+	if n == 0 {
+		return nil, false
+	}
+	idxAt := make(map[int]int, n)
+	for i := range insts {
+		idxAt[insts[i].Offset] = i
+	}
+	leaders := map[int]bool{0: true}
+	for i := range insts {
+		in := &insts[i]
+		if in.Insn == nil {
+			continue
+		}
+		if in.Insn.Jump {
+			if _, ok := idxAt[in.Target]; !ok {
+				return nil, false
+			}
+			leaders[idxAt[in.Target]] = true
+			if i+1 < n {
+				leaders[i+1] = true
+			}
+		}
+		if isTerminator(*in) && i+1 < n {
+			leaders[i+1] = true
+		}
+	}
+	// Exception handlers are not normal successors, but they must be separate
+	// blocks so handler instructions never join a normal path.
+	for _, tb := range tries {
+		for _, cb := range tb.Catches {
+			if idx, ok := idxAt[int(cb.HandlerPC)]; ok {
+				leaders[idx] = true
+			}
+		}
+	}
+	starts := make([]int, 0, len(leaders))
+	for idx := range leaders {
+		starts = append(starts, idx)
+	}
+	sort.Ints(starts)
+	blocks := make([]moduleFlowBlock, 0, len(starts))
+	byStart := make(map[int]int, len(starts))
+	for i, si := range starts {
+		end := n
+		if i+1 < len(starts) {
+			end = starts[i+1]
+		}
+		if si >= end {
+			continue
+		}
+		byStart[si] = len(blocks)
+		blocks = append(blocks, moduleFlowBlock{start: si, end: end})
+	}
+	for bi := range blocks {
+		b := &blocks[bi]
+		last := &insts[b.end-1]
+		if last.Insn == nil {
+			continue
+		}
+		if last.Insn.Jump {
+			if tb, ok := byStart[idxAt[last.Target]]; ok {
+				b.succ = append(b.succ, tb)
+			}
+			if last.Insn.Cond && b.end < n {
+				if tb, ok := byStart[b.end]; ok {
+					b.succ = append(b.succ, tb)
+				}
+			}
+			continue
+		}
+		if isTerminator(*last) {
+			continue
+		}
+		if b.end < n {
+			if tb, ok := byStart[b.end]; ok {
+				b.succ = append(b.succ, tb)
+			}
+		}
+	}
+	return blocks, true
+}
+
+func moduleNormalExit(in *isa.Inst) bool {
+	if in == nil || in.Insn == nil {
+		return false
+	}
+	mn := baseMnemonic(in.Insn.Mnemonic)
+	if in.Insn.Return || mn == "return" || mn == "returnundefined" {
+		return true
+	}
+	if in.Insn.Jump || isTerminator(*in) {
+		return false
+	}
+	return true
+}
+
+func moduleBlockDominators(blocks []moduleFlowBlock, reachable []bool) []bitset {
+	n := len(blocks)
+	dom := make([]bitset, n)
+	all := newBitset(n)
+	for i := range blocks {
+		if reachable[i] {
+			all.set(i)
+		}
+	}
+	preds := make([][]int, n)
+	for i := range blocks {
+		if !reachable[i] {
+			continue
+		}
+		for _, s := range blocks[i].succ {
+			if s >= 0 && s < n && reachable[s] {
+				preds[s] = append(preds[s], i)
+			}
+		}
+	}
+	for i := range blocks {
+		dom[i] = all.clone()
+	}
+	if n > 0 {
+		dom[0] = newBitset(n)
+		dom[0].set(0)
+	}
+	for changed := true; changed; {
+		changed = false
+		for i := range blocks {
+			if i == 0 || !reachable[i] {
+				continue
+			}
+			var next bitset
+			for _, p := range preds[i] {
+				if next == nil {
+					next = dom[p].clone()
+				} else {
+					next.and(dom[p])
+				}
+			}
+			if next == nil {
+				next = newBitset(n)
+			}
+			next.set(i)
+			if !equalBits(next, dom[i]) {
+				dom[i] = next
+				changed = true
+			}
+		}
+	}
+	return dom
+}
+
+func moduleBlockInCycle(start int, blocks []moduleFlowBlock, reachable []bool) bool {
+	if start < 0 || start >= len(blocks) || !reachable[start] {
+		return false
+	}
+	seen := make([]bool, len(blocks))
+	var visit func(int) bool
+	visit = func(v int) bool {
+		if v == start {
+			return true
+		}
+		if v < 0 || v >= len(blocks) || !reachable[v] || seen[v] {
+			return false
+		}
+		seen[v] = true
+		for _, s := range blocks[v].succ {
+			if s >= 0 && s < len(blocks) && reachable[s] && visit(s) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, s := range blocks[start].succ {
+		if s >= 0 && s < len(blocks) && reachable[s] && visit(s) {
+			return true
+		}
+	}
+	return false
+}
+
+func moduleCallWithReceiverExpr(callee, recv Expr, args []Expr) (Expr, bool) {
+	if callee == nil || recv == nil {
+		return nil, false
+	}
+	switch c := callee.(type) {
+	case *Prop:
+		if exprString(c.Obj) == exprString(recv) {
+			return &Call{Callee: callee, Args: args}, true
+		}
+	case *Index:
+		if exprString(c.Obj) == exprString(recv) {
+			return &Call{Callee: callee, Args: args}, true
+		}
+	}
+	return &Call{
+		Callee: &Prop{Obj: callee, Name: "call"},
+		Args:   append([]Expr{recv}, args...),
+	}, true
+}
+
+func moduleCallExprType(callee Expr) string {
+	p, ok := callee.(*Prop)
+	if !ok {
+		return "any"
+	}
+	obj, ok := p.Obj.(*Var)
+	if !ok {
+		return "any"
+	}
+	switch obj.Name {
+	case "Date":
+		switch p.Name {
+		case "now", "parse", "UTC":
+			return "number"
+		}
+	case "Math":
+		switch p.Name {
+		case "floor", "ceil", "round", "trunc", "abs", "max", "min", "pow",
+			"sqrt", "random", "sign", "log", "log2", "log10", "exp", "sin",
+			"cos", "tan", "asin", "acos", "atan", "atan2", "hypot", "cbrt",
+			"clz32", "fround", "imul":
+			return "number"
+		}
+	case "Number":
+		return "number"
+	case "String":
+		return "string"
+	case "Boolean":
+		return "boolean"
+	}
+	return "any"
+}
+
+func moduleBinaryExprType(op, l, r string) string {
+	switch op {
+	case "==", "!=", "===", "!==", "<", "<=", ">", ">=", "in", "instanceof":
+		return "boolean"
+	case "+":
+		if l == "string" || r == "string" {
+			return "string"
+		}
+	}
+	if l == "number" && r == "number" {
+		return "number"
+	}
+	return "any"
+}
+
+func moduleUnaryExprType(op, operand string) string {
+	switch op {
+	case "!":
+		return "boolean"
+	case "-", "+", "~":
+		if operand == "number" {
+			return "number"
+		}
+	}
+	return "any"
+}
+
+// moduleImportSlotNames maps ldexternalmodulevar slots to local import names.
+func moduleImportSlotNames(f *abc.File, c *abc.Class) map[int]string {
+	if f == nil || c == nil {
+		return nil
+	}
+	md := f.ModuleDataForClass(c)
+	if md == nil {
+		return nil
+	}
+	out := map[int]string{}
+	for i, imp := range md.Imports {
+		name := imp.LocalName
+		if name == "" {
+			name = imp.ImportName
+		}
+		if name == "" || !validIdent(name) || isReservedWord(name) {
+			continue
+		}
+		out[i] = name
+	}
+	return out
 }
 
 // moduleInvalidateWritten clears registers written by an unmodeled

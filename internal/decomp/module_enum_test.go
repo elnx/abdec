@@ -364,6 +364,7 @@ func TestModuleMainEnumWiringSuppressed(t *testing.T) {
 	}
 	enumMainStmts := []Stmt{
 		&Assign{Target: &Prop{Obj: varExpr("exports"), Name: "ProbeState"}, Value: undefinedExpr()},
+		&Let{Name: "$acc0", Value: &Un{Op: "!!", X: varExpr("ProbeState")}},
 		&If{
 			Cond: varExpr("ProbeState"),
 			Then: []Stmt{&Assign{Target: varExpr("v1"), Value: varExpr("ProbeState")}},

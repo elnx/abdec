@@ -183,6 +183,36 @@ func modAssign(lit []byte, slot int) []byte {
 	return modConcat(lit, modSta(4), modLda(4), modStLex(0, slot))
 }
 
+func modLdFalse() []byte { return []byte{0x03} }
+
+func modJmp(from, target int) []byte {
+	return []byte{0x4d, byte(int8(target - from))}
+}
+
+func modJnez(from, target int) []byte {
+	return []byte{0x51, byte(int8(target - from))}
+}
+
+func modTryLdGlobal(id uint16) []byte {
+	return []byte{0x3f, 0x00, byte(id), byte(id >> 8)}
+}
+
+func modCallThis0(recv int) []byte {
+	return []byte{0x2d, 0x00, byte(recv)}
+}
+
+func modCallThis1(recv, arg int) []byte {
+	return []byte{0x2e, 0x00, byte(recv), byte(arg)}
+}
+
+func modDiv2(reg int) []byte {
+	return []byte{0x0d, 0x00, byte(reg)}
+}
+
+func modDefinePropByName(stringID uint16, reg int) []byte {
+	return []byte{0xdc, 0x00, byte(stringID), byte(stringID >> 8), byte(reg)}
+}
+
 func TestRenderModuleVarsScalarsAndSkip(t *testing.T) {
 	b, _, _ := newModVarFixture(t,
 		lexSlotFixtureMethod{name: "func_main_0", numVRegs: 6},
@@ -426,5 +456,170 @@ func TestRenderModuleVarsNoGarbageForMalformedInput(t *testing.T) {
 	}
 	if got := renderModuleVars(b.f, []*abc.Class{plain}, nil); got != "" {
 		t.Fatalf("missing scope names emitted %q", got)
+	}
+}
+
+func TestRenderModuleVarsPrologueBranchUnconditionalStore(t *testing.T) {
+	b, _, _ := newModVarFixture(t, lexSlotFixtureMethod{name: "func_main_0", numVRegs: 4})
+	scope := b.literalID(scopeNamesLit(map[int]string{0: "X"}))
+	code := modConcat(
+		modNewLexWithName(1, scope), // 0..3
+		modLdTrue(),                 // 4
+		modJnez(5, 10),              // 5..6
+		modLdFalse(),                // 7
+		modJmp(8, 10),               // 8..9
+		modAssign(modLdai(7), 0),    // 10..20, reached by both arms
+		modRet(),                    // 21
+	)
+	b.c.Methods[0].Code.Bytes = code
+	b.c.Methods[0].Code.CodeSize = uint32(len(code))
+
+	out := renderModuleVars(b.f, []*abc.Class{b.c}, nil)
+	if out != "const X: number = 7;\n\n" {
+		t.Fatalf("unconditional store after prologue branch:\n%q", out)
+	}
+}
+
+func TestRenderModuleVarsConditionalStoreBlocked(t *testing.T) {
+	b, _, _ := newModVarFixture(t, lexSlotFixtureMethod{name: "func_main_0", numVRegs: 4})
+	scope := b.literalID(scopeNamesLit(map[int]string{0: "X"}))
+	code := modConcat(
+		modNewLexWithName(1, scope), // 0..3
+		modLdTrue(),                 // 4
+		modJnez(5, 16),              // 5..6: skip the store when true
+		modLdai(5),                  // 7..11
+		modStLex(0, 0),              // 12..13
+		modJmp(14, 16),              // 14..15
+		modRet(),                    // 16
+	)
+	b.c.Methods[0].Code.Bytes = code
+	b.c.Methods[0].Code.CodeSize = uint32(len(code))
+
+	out := renderModuleVars(b.f, []*abc.Class{b.c}, nil)
+	if out != "" {
+		t.Fatalf("conditional store was emitted:\n%q", out)
+	}
+}
+
+func TestRenderModuleVarsTryProtectedStoreBlocked(t *testing.T) {
+	b, _, _ := newModVarFixture(t, lexSlotFixtureMethod{name: "func_main_0", numVRegs: 4})
+	scope := b.literalID(scopeNamesLit(map[int]string{0: "PROT"}))
+	code := modConcat(
+		modNewLexWithName(1, scope), // 0..3
+		modAssign(modLdai(9), 0),    // 4..14
+		modRet(),                    // 15
+	)
+	b.c.Methods[0].Code.Bytes = code
+	b.c.Methods[0].Code.CodeSize = uint32(len(code))
+	b.c.Methods[0].Code.TryBlocks = []abc.TryBlock{{StartPC: 4, Length: 11}}
+
+	out := renderModuleVars(b.f, []*abc.Class{b.c}, nil)
+	if out != "" {
+		t.Fatalf("try-protected store was emitted:\n%q", out)
+	}
+}
+
+func TestRenderModuleVarsGlobalChainInitializer(t *testing.T) {
+	b, _, _ := newModVarFixture(t, lexSlotFixtureMethod{name: "func_main_0", numVRegs: 4})
+	scope := b.literalID(scopeNamesLit(map[int]string{0: "START"}))
+	dateID := b.stringID("Date")
+	nowID := b.stringID("now")
+	code := modConcat(
+		modNewLexWithName(1, scope),
+		modTryLdGlobal(dateID),
+		modSta(1),
+		modLda(1),
+		lexLdObjByName(int(nowID)),
+		modSta(0),
+		modLda(0),
+		modCallThis0(1),
+		modSta(0),
+		modLda(0),
+		modStLex(0, 0),
+		modRet(),
+	)
+	b.c.Methods[0].Code.Bytes = code
+	b.c.Methods[0].Code.CodeSize = uint32(len(code))
+
+	out := renderModuleVars(b.f, []*abc.Class{b.c}, nil)
+	if out != "const START: number = Date.now();\n\n" {
+		t.Fatalf("global-chain initializer:\n%q", out)
+	}
+}
+
+func TestRenderModuleVarsGlobalArithmeticCall(t *testing.T) {
+	b, _, _ := newModVarFixture(t, lexSlotFixtureMethod{name: "func_main_0", numVRegs: 5})
+	scope := b.literalID(scopeNamesLit(map[int]string{0: "V"}))
+	mathID := b.stringID("Math")
+	floorID := b.stringID("floor")
+	code := modConcat(
+		modNewLexWithName(1, scope),
+		modTryLdGlobal(mathID),
+		modSta(1),
+		modLda(1),
+		lexLdObjByName(int(floorID)),
+		modSta(0),
+		modLdai(200000),
+		modSta(2),
+		modLdai(200000),
+		modDiv2(2),
+		modSta(3),
+		modLda(0),
+		modCallThis1(1, 3),
+		modSta(0),
+		modLda(0),
+		modStLex(0, 0),
+		modRet(),
+	)
+	b.c.Methods[0].Code.Bytes = code
+	b.c.Methods[0].Code.CodeSize = uint32(len(code))
+
+	out := renderModuleVars(b.f, []*abc.Class{b.c}, nil)
+	if out != "const V: number = Math.floor(200000 / 200000);\n\n" {
+		t.Fatalf("global arithmetic call initializer:\n%q", out)
+	}
+}
+
+func TestRenderModuleVarsWithoutLexEnv(t *testing.T) {
+	b, f, c := newModVarFixture(t, lexSlotFixtureMethod{name: "func_main_0", numVRegs: 2, numArgs: 3})
+	setModuleRecordIdentity(c, f, 0x190, "util", "L&entry/src/main/ets/util/util&;")
+	attachModuleExports(t, b, "ANSWER")
+	code := modConcat(
+		modLdai(42),
+		modStModuleVar(),
+		modRet(),
+	)
+	c.Methods[0].Code.Bytes = code
+	c.Methods[0].Code.CodeSize = uint32(len(code))
+	out := renderModuleVars(f, []*abc.Class{c}, nil)
+	if out != "const ANSWER: number = 42;\n\n" {
+		t.Fatalf("module store without lexical env:\n%q", out)
+	}
+}
+
+func TestRenderModuleVarsObjectPropertyStoreUpdatesLiteral(t *testing.T) {
+	b, _, _ := newModVarFixture(t, lexSlotFixtureMethod{name: "func_main_0", numVRegs: 3})
+	scope := b.literalID(scopeNamesLit(map[int]string{0: "CFG"}))
+	cfgLit := b.literalID([]modLit{
+		litStr("a"), litStr(""),
+		litStr("b"), litNull(),
+	})
+	keyB := b.stringID("b")
+	code := modConcat(
+		modNewLexWithName(1, scope),
+		modCreateObjBuffer(cfgLit),
+		modSta(1),
+		modLdai(-1),
+		modDefinePropByName(keyB, 1),
+		modLda(1),
+		modStLex(0, 0),
+		modRet(),
+	)
+	b.c.Methods[0].Code.Bytes = code
+	b.c.Methods[0].Code.CodeSize = uint32(len(code))
+
+	out := renderModuleVars(b.f, []*abc.Class{b.c}, nil)
+	if out != "const CFG: any = { a: \"\", b: -1 };\n\n" {
+		t.Fatalf("object property store left stale literal:\n%q", out)
 	}
 }

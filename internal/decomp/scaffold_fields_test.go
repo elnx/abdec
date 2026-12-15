@@ -293,3 +293,100 @@ func TestModuleMainUserStatementsRetainedInFixture(t *testing.T) {
 		t.Fatal("fixture moduleMain with user module wiring was not retained")
 	}
 }
+
+func TestModuleMainPureStaticWrapperSuppressedWithExportedClass(t *testing.T) {
+	b, f, c := newModVarFixture(t,
+		lexSlotFixtureMethod{name: "#~@0=#Widget", numVRegs: 0, numArgs: 3},
+		lexSlotFixtureMethod{name: "#~@0>#static_initializer", numVRegs: 0, numArgs: 3},
+		lexSlotFixtureMethod{name: "func_main_0", numVRegs: 2, numArgs: 3},
+	)
+	setModuleRecordIdentity(c, f, 0x170, "widget", "L&entry/src/main/ets/util/widget&;")
+	attachModuleExports(t, b, "Widget")
+	cache := newMethodCache()
+	for _, m := range c.Methods {
+		cache.m[m] = &methodEntry{res: &Result{}}
+	}
+	cache.m[c.Methods[0]] = &methodEntry{res: &Result{Stmts: []Stmt{
+		&Return{Value: varExpr("this")},
+	}}}
+	cache.m[c.Methods[1]] = &methodEntry{res: &Result{Stmts: []Stmt{
+		&Assign{Target: &Prop{Obj: varExpr("a2"), Name: "status"}, Value: stringExpr("INIT")},
+		&Return{Value: undefinedExpr()},
+	}}}
+	cache.m[c.Methods[2]] = &methodEntry{res: &Result{Stmts: []Stmt{
+		&ExprStmt{Value: &Call{
+			Callee: &Prop{Obj: varExpr("static_initializer"), Name: "call"},
+			Args:   []Expr{varExpr("Widget")},
+		}},
+		&Assign{Target: &Prop{Obj: varExpr("exports"), Name: "Widget"}, Value: varExpr("Widget")},
+		&Return{Value: undefinedExpr()},
+	}}}
+	if !suppressModuleMainExtra(f, c, cache) {
+		t.Fatal("pure static-initializer wrapper with class export was not suppressed")
+	}
+	layout := buildModuleLayout(c, nil)
+	if layout.failSafe {
+		t.Fatal("module layout unexpectedly fell back")
+	}
+	var out strings.Builder
+	inline := map[string]bool{}
+	renderModuleLayout(&out, f, c, layout, map[string]int{}, cache, &groupBuild{},
+		map[string]bool{"Widget": true}, inline)
+	text := out.String()
+	for _, want := range []string{
+		"export class Widget {\n",
+		"  static status: string = \"INIT\";\n",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("missing %q in:\n%s", want, text)
+		}
+	}
+	if !inline["Widget"] {
+		t.Fatalf("exported class was not marked inline: %v", inline)
+	}
+}
+
+func TestModuleMainSuppressedByRecoveredOpaqueBinding(t *testing.T) {
+	b, f, c := newModVarFixture(t,
+		lexSlotFixtureMethod{name: "#*#run", numVRegs: 2},
+		lexSlotFixtureMethod{name: "func_main_0", numVRegs: 4, numArgs: 3},
+	)
+	setModuleRecordIdentity(c, f, 0x180, "probe", "L&entry/src/main/ets/util/probe&;")
+	attachModuleExports(t, b, "run")
+	scope := b.literalID(scopeNamesLit(map[int]string{0: "START"}))
+	dateID := b.stringID("Date")
+	nowID := b.stringID("now")
+	code := modConcat(
+		modNewLexWithName(1, scope),
+		modTryLdGlobal(dateID),
+		modSta(1),
+		modLda(1),
+		lexLdObjByName(int(nowID)),
+		modSta(0),
+		modLda(0),
+		modCallThis0(1),
+		modSta(0),
+		modLda(0),
+		modStLex(0, 0),
+		modRet(),
+	)
+	c.Methods[1].Code.Bytes = code
+	c.Methods[1].Code.CodeSize = uint32(len(code))
+	cache := newMethodCache()
+	for _, m := range c.Methods {
+		cache.m[m] = &methodEntry{res: &Result{}}
+	}
+	cache.m[c.Methods[1]] = &methodEntry{res: &Result{Stmts: []Stmt{
+		&Let{Name: "START", Decl: true},
+		&Assign{Target: &Prop{Obj: varExpr("exports"), Name: "run"}, Value: varExpr("run")},
+		&ExprStmt{Value: &Call{Callee: &Prop{Obj: varExpr("Date"), Name: "now"}}},
+		&Return{Value: undefinedExpr()},
+	}}}
+	if !suppressModuleMainExtra(f, c, cache) {
+		t.Fatal("moduleMain represented by recovered opaque binding was not suppressed")
+	}
+	out := renderModuleVars(f, []*abc.Class{c}, cache)
+	if out != "const START: number = Date.now();\n\n" {
+		t.Fatalf("recovered opaque binding:\n%q", out)
+	}
+}

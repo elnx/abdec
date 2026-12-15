@@ -94,12 +94,51 @@ func (ctx *moduleMainContext) coversVarValue(name string, value Expr) bool {
 	return d != nil && d.value != nil && value != nil && exprString(d.value) == exprString(value)
 }
 
+// letRepresented recognizes a module declaration that module_vars.go recovered
+// and renderModuleVars emits at file scope. Declaration-only lets and lets
+// carrying the recovered initializer are both wiring, not user work.
+func (ctx *moduleMainContext) letRepresented(l *Let) bool {
+	if l == nil || l.Name == "" {
+		return false
+	}
+	d := ctx.byName[l.Name]
+	if d == nil {
+		return false
+	}
+	if l.Value == nil || moduleIsUndefinedExpr(l.Value) {
+		return true
+	}
+	return d.value != nil && exprString(d.value) == exprString(l.Value)
+}
+
+// exprRepresented recognizes a standalone expression that matches the
+// initializer of a recovered module binding. The emitter's dead-store cleanup
+// leaves effectful initializers as expression statements; the file-scope
+// declaration executes the same expression.
+func (ctx *moduleMainContext) exprRepresented(e Expr, budget map[string]int) bool {
+	if e == nil {
+		return false
+	}
+	s := exprString(e)
+	if budget[s] <= 0 {
+		return false
+	}
+	budget[s]--
+	return true
+}
+
 func moduleMainStmtsPure(f *abc.File, c *abc.Class, m *abc.Method, cache *methodCache) bool {
 	stmts, _, ok := normalizedMethodStmts(f, m, cache)
 	if !ok {
 		return false
 	}
 	ctx := newModuleMainContext(f, c, m, cache)
+	exprBudget := map[string]int{}
+	for _, d := range ctx.byName {
+		if d != nil && d.value != nil {
+			exprBudget[exprString(d.value)]++
+		}
+	}
 	for _, s := range stmts {
 		switch x := s.(type) {
 		case *Comment:
@@ -110,7 +149,7 @@ func moduleMainStmtsPure(f *abc.File, c *abc.Class, m *abc.Method, cache *method
 			}
 			return false
 		case *Let:
-			if !moduleTrivialWiringLet(x) {
+			if !moduleTrivialWiringLet(x) && !ctx.letRepresented(x) {
 				return false
 			}
 		case *Assign:
@@ -124,9 +163,13 @@ func moduleMainStmtsPure(f *abc.File, c *abc.Class, m *abc.Method, cache *method
 			if moduleMainStaticInitCall(f, c, x.Value, cache) {
 				continue
 			}
-			if !ctx.enumInitCall(x.Value) {
-				return false
+			if ctx.enumInitCall(x.Value) {
+				continue
 			}
+			if ctx.exprRepresented(x.Value, exprBudget) {
+				continue
+			}
+			return false
 		case *If:
 			if !ctx.enumInitIf(x) {
 				return false
@@ -344,6 +387,41 @@ func (ctx *moduleMainContext) enumInitBranch(stmts []Stmt, enumName string) bool
 	return true
 }
 
+// moduleTempPureExpr reports whether a compiler-temp initializer has no calls,
+// construction, or property access that could carry observable side effects.
+func moduleTempPureExpr(e Expr) bool {
+	switch x := e.(type) {
+	case nil, *Const:
+		return true
+	case *Var:
+		return x.Name != ""
+	case *Un:
+		return moduleTempPureExpr(x.X)
+	case *Bin:
+		return moduleTempPureExpr(x.L) && moduleTempPureExpr(x.R)
+	case *Index:
+		return moduleTempPureExpr(x.Obj) && moduleTempPureExpr(x.Idx)
+	case *ArrayLit:
+		for i, el := range x.Elems {
+			if i < len(x.Spread) && x.Spread[i] {
+				return false
+			}
+			if !moduleTempPureExpr(el) {
+				return false
+			}
+		}
+		return true
+	case *ObjectLit:
+		for _, fl := range x.Fields {
+			if !moduleTempPureExpr(fl.Value) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
 func moduleTrivialWiringLet(l *Let) bool {
 	if l == nil || l.Name == "" {
 		return false
@@ -352,6 +430,9 @@ func moduleTrivialWiringLet(l *Let) bool {
 	// can carry observable binding state or rely on initializer side effects.
 	if _, ok := argIndex(l.Name, 64); !ok && !strings.HasPrefix(l.Name, "$") {
 		return false
+	}
+	if strings.HasPrefix(l.Name, "$") && moduleTempPureExpr(l.Value) {
+		return true
 	}
 	switch v := l.Value.(type) {
 	case nil:
