@@ -547,6 +547,13 @@ func appendUniqueImports(dst, src []NativeImport) []NativeImport {
 	return dst
 }
 
+// SourcePath returns the normalized project-relative path for a class's
+// SOURCE_FILE tag, using defaultModule when the tag has no module prefix.
+// It is the same mapping BuildProject uses for output files.
+func SourcePath(c *abc.Class, defaultModule string) string {
+	return classSourcePath(c, defaultModule)
+}
+
 func classSourcePath(c *abc.Class, module string) string {
 	raw := c.SourceFile
 	if strings.Contains(raw, "|") {

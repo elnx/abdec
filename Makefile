@@ -9,7 +9,7 @@ ISA_TABLE ?= internal/isa/table_gen.go
 ISA_TMP ?= tmp/table_gen.go
 UPDATE ?= 1
 
-.PHONY: all update build test vet fmt dist clean linux darwin windows
+.PHONY: all update build test vet bench fmt dist clean linux darwin windows
 
 all: build
 
@@ -34,6 +34,13 @@ test:
 
 vet:
 	go vet ./...
+
+POC ?=
+BENCH_ARGS ?=
+
+bench:
+	@test -n "$(POC)" || (echo "usage: make bench POC=/path/to/corpus [BENCH_ARGS=...]" >&2; exit 2)
+	CGO_ENABLED=0 go run ./cmd/abbench -poc "$(POC)" -out tmp/abbench $(BENCH_ARGS)
 
 fmt:
 	gofmt -w $$(find . -name '*.go' -not -path './vendor/*')

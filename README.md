@@ -58,6 +58,43 @@ https://raw.gitcode.com/openharmony/arkcompiler_runtime_core/raw/master/isa/isa.
 
 运行后会输出每个 ABC 的版本、类数、方法数和写出的文件数，并生成 `abdec-report.json`。
 
+## 反编译质量基准（abbench）
+
+仓库自带 `cmd/abbench`，用于把一组 HAP 的反编译结果与原始 ArkTS 源码对比，输出可比较的分数。它不是单元测试；语料放在仓库外，按目录约定发现用例：
+
+```text
+corpus/
+  case/
+    hap/...                     # 原始工程，可含多个子工程
+    artifact/*.hap              # 签名 HAP
+```
+
+运行：
+
+```bash
+go run ./cmd/abbench -poc /path/to/corpus -out tmp/abbench -jobs 16
+
+# 或
+make bench POC=/path/to/corpus
+```
+
+- 只评测实际编译进 HAP 的源文件（按 ABC 的 `SOURCE_FILE` 过滤），未参与编译的工程文件不计入分母。
+- 多工程 `hap/{attacker,victim,...}/` 会拆成多个用例，按 `AppScope/app.json5` 的 `bundleName` 选择对应 HAP；签名、非系统变体优先。
+- 源文件与反编译文件优先按路径精确匹配，`.ts`/`.ets` 互换；模块名不一致时才按文件名加目录后缀回退。
+
+每个文件计算：
+
+| 指标 | 权重 | 说明 |
+| --- | ---: | --- |
+| Token F1 | 30% | 去除注释、临时变量（`$t*`、`a*` 参数等）后的 token 多重集合 F1 |
+| 4-gram Dice | 20% | 局部 token 顺序相似度 |
+| 声明召回 | 30% | 源码中的类/方法/字段/顶层变量名在反编译结果中出现的比例 |
+| 字符串召回 | 20% | 源码字符串字面量在反编译结果中出现的比例 |
+
+缺失（未生成）文件按 0 分计入；综合分数为上述加权和，用例分数按文件宏平均。`-out` 下生成 `bench.json`（逐文件明细）和 `summary.md`（汇总、最好/最差用例）。`-keep` 保留反编译目录，`-filter`/`-limit` 用于快速回归。
+
+这是“与源码的相似度”，不是可编译性或语义等价性证明；声明/字符串召回对重命名敏感，token F1 对额外临时变量和结构重排敏感。比较版本时应使用同一语料和同一 `abbench` 版本。
+
 ## 性能
 
 当前实现会把每个方法只反编译一次，并按源码文件分组并行。以某大型应用 HAP（ABC 13.0.1.0，9748 类 / 348618 方法，72 核机器）为例：
