@@ -102,6 +102,11 @@ type irInsn struct {
 	expr   Expr
 	effect bool
 
+	// pin marks a register copy that materializes a source variable across a
+	// try boundary. Its result renders as the register name, the copy survives
+	// copy propagation, and code generation emits the assignment explicitly.
+	pin bool
+
 	// entity is the late-bound declaration behind a method/field/class
 	// reference. It is resolved to a name only at code generation; name and
 	// expr are the safe fallback for an unresolved reference.
@@ -268,6 +273,10 @@ func (v *irValue) effectiveUses() []*irInsn {
 		seen[cur] = true
 		for _, u := range cur.Uses {
 			if u.op == irOpCopy && u.result != nil {
+				if u.pin {
+					out = append(out, u)
+					continue
+				}
 				walk(u.result)
 				continue
 			}

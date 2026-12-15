@@ -37,7 +37,7 @@ func irOptimize(meth *irMethod) {
 func irPropagateCopies(meth *irMethod) {
 	for _, v := range meth.Values {
 		in := v.Def
-		if in == nil || in.op != irOpCopy || in.result != v || len(in.args) != 1 {
+		if in == nil || in.op != irOpCopy || in.result != v || len(in.args) != 1 || in.pin {
 			continue
 		}
 		src := irCopyRoot(in.args[0])
@@ -54,7 +54,7 @@ func irCopyRoot(v *irValue) *irValue {
 	seen := map[*irValue]bool{}
 	for v != nil {
 		in := v.Def
-		if in == nil || in.op != irOpCopy || in.result != v || len(in.args) != 1 {
+		if in == nil || in.op != irOpCopy || in.result != v || len(in.args) != 1 || in.pin {
 			return v
 		}
 		if seen[v] {

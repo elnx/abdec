@@ -28,6 +28,15 @@ type irEmitter struct {
 	// follows nested loops. It turns backedge/exit edges into continue/break
 	// statements with the right Phi writes.
 	loop *irLoopCtx
+
+	// Try support. bridge lists compiler finalizer completion-bridge blocks
+	// that emit no source statements. contStack contains the continuation
+	// block targets of enclosing try regions, and tryBlockStack contains the
+	// block leaves owned by each active try (used to prove a nested arm exit
+	// only skips empty continuation blocks).
+	bridge        map[int]bool
+	contStack     []int
+	tryBlockStack []map[int]bool
 }
 
 // emitIR materializes the planned values and emits the effect statements of
@@ -41,6 +50,13 @@ func emitIR(d *dctx, meth *irMethod) bool {
 	}
 	irPlanMaterialization(meth)
 	e := &irEmitter{d: d, meth: meth}
+	if d.cfg != nil && len(d.cfg.tries) != 0 {
+		bridge, ok := irFinalizerBridge(d.cfg)
+		if !ok {
+			return false
+		}
+		e.bridge = bridge
+	}
 	e.planPhiNames()
 	e.planLexDecls()
 	if d.cfg != nil && d.regions != nil && len(meth.Blocks) == len(d.cfg.blocks) {
@@ -129,7 +145,7 @@ func irPlanMaterialization(meth *irMethod) {
 		// across every statement in between.
 		if ordered {
 			for _, u := range uses {
-				if u.op == irOpPhi {
+				if u.op == irOpPhi || (u.op == irOpCopy && u.pin) {
 					v.materialize = true
 					break
 				}
@@ -147,6 +163,10 @@ func irPlanMaterialization(meth *irMethod) {
 			// "{} .x = 1" is not valid statement syntax.
 			switch uses[0].op {
 			case irOpStoreProp, irOpStoreIndex:
+				v.materialize = true
+				continue
+			}
+			if uses[0].op == irOpCopy && uses[0].pin {
 				v.materialize = true
 				continue
 			}
@@ -179,6 +199,22 @@ func irPlanMaterialization(meth *irMethod) {
 
 func (e *irEmitter) emitInsn(in *irInsn) bool {
 	switch in.op {
+	case irOpCopy:
+		if !in.pin {
+			return true
+		}
+		if len(in.args) == 0 || in.result == nil {
+			return false
+		}
+		name := in.result.name
+		if name == "" {
+			name = e.d.regName(in.reg)
+		}
+		value := e.expr(in.args[0])
+		if v, ok := value.(*Var); ok && v.Name == name {
+			return true
+		}
+		e.d.emit(&Assign{Target: varExpr(name), Value: value})
 	case irOpStoreProp:
 		if len(in.args) < 2 {
 			return false

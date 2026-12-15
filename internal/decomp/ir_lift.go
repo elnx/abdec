@@ -144,17 +144,14 @@ func irSupportedMnemonic(raw string) bool {
 }
 
 // irPrecheck applies the part of the support contract that the decoded
-// bytecode alone can answer: no try table, no undecodable or non-whitelisted
-// instruction, and every jump target must be an instruction offset. Backward
-// jumps are allowed; natural loops are validated on the built CFG and region
-// tree. It lets decompileIR reject most unsupported methods before paying for
-// a CFG.
+// bytecode alone can answer: decodable and whitelisted instructions, and every
+// jump target must be an instruction offset. Backward jumps are allowed;
+// natural loops and exception tables are validated on the built CFG and region
+// tree. It lets decompileIR reject most unsupported methods before paying for a
+// CFG.
 func irPrecheck(m *abc.Method) (string, bool) {
 	if m == nil || m.Code == nil || len(m.Code.Bytes) == 0 {
 		return "no code", false
-	}
-	if len(m.Code.TryBlocks) != 0 {
-		return "try blocks", false
 	}
 	insts := isa.Decode(m.Code.Bytes)
 	if len(insts) == 0 {
@@ -191,27 +188,29 @@ func irPrecheck(m *abc.Method) (string, bool) {
 }
 
 // irCheckCFG applies the structural support contract to a built CFG. A method
-// is accepted when it has no try table or handler, no generator/async feature,
-// every reachable block is structured by the region tree with no opaque or try
-// region, every opcode is whitelisted, lexical environment frame stacks agree
-// at every block boundary, and any cycle is a reducible natural loop with at
-// least one preheader. Natural loops are allowed; irreducible cycles and
-// self-loops fail closed.
+// is accepted when it has no generator/async feature, every reachable block is
+// structured by the region tree with no opaque region, every try shape is one
+// the IR try emitter can render, every opcode is whitelisted, lexical
+// environment frame stacks agree at every block boundary, and any cycle is a
+// reducible natural loop with at least one preheader. Natural loops are allowed
+// outside try; irreducible cycles, self-loops and loops crossing a try range
+// fail closed.
 func irCheckCFG(c *cfg, regions *region) (string, bool) {
 	if c == nil || len(c.blocks) == 0 {
 		return "no code", false
-	}
-	if len(c.handlers) != 0 || len(c.tries) != 0 {
-		return "exception handlers", false
 	}
 	features := classifyCFG(c)
 	if features.Generator || features.Async {
 		return "generator/async", false
 	}
 	hasLex := false
+	finSpans, _ := irFinalizerSpans(c)
 	for i, b := range c.blocks {
 		if !c.reachable[i] {
-			return "unreachable block", false
+			if !irIgnorableUnreachable(c, i, finSpans, map[int]bool{}) {
+				return "unreachable block", false
+			}
+			continue
 		}
 		if len(b.succ) > 2 {
 			return "branch", false
@@ -265,31 +264,32 @@ func irCheckCFG(c *cfg, regions *region) (string, bool) {
 		return "loop shape", false
 	}
 	if regions == nil {
-		regions = buildRegionTree(c)
+		if len(c.tries) != 0 {
+			regions = irBuildRegionTree(c)
+		} else {
+			regions = buildRegionTree(c)
+		}
 	}
-	switch regionUnsupportedReason(regions) {
-	case "try":
-		return "try region", false
-	case "opaque":
-		return "opaque region", false
+	if reason := regionUnsupportedReason(regions); reason != "" {
+		return reason, false
+	}
+	if reason, ok := irValidateTries(c, regions); !ok {
+		return reason, false
 	}
 	return "", true
 }
 
-// regionUnsupportedReason reports the first try or opaque region in the tree.
-// Loops and conditionals are structured; anything else means the IR emitter
-// cannot prove the shape and must fail closed.
+// regionUnsupportedReason reports the first opaque region in the tree. Loops,
+// conditionals and try regions are handled by the emitter; an opaque fallback
+// means the IR cannot prove the shape and must fail closed.
 func regionUnsupportedReason(r *region) string {
 	reason := ""
 	r.walk(func(x *region) {
 		if reason != "" {
 			return
 		}
-		switch x.kind {
-		case regionTry:
-			reason = "try"
-		case regionOpaque:
-			reason = "opaque"
+		if x.kind == regionOpaque {
+			reason = "opaque region"
 		}
 	})
 	return reason
@@ -336,6 +336,15 @@ type irLifter struct {
 	// the current own-frame stack while lifting one block.
 	lex    *irLexInfo
 	frames []int
+
+	// try support: handler entries recurse from the try-entry state, and
+	// finalizer dispatcher interiors ignore normal-completion bridge preds.
+	handlerAt    map[int]irHandlerInfo
+	tryEntry     map[int]*irState
+	finalizerAt  map[int]int
+	triesAtStart map[int][]int
+	exception    *irValue
+	pinRegs      map[uint32]bool
 }
 
 // liftIR lowers the method of d after the support check has passed. It returns
@@ -366,7 +375,13 @@ func liftIR(d *dctx) (*irMethod, bool) {
 		}
 	}
 	order := irRPO(d.cfg)
-	if len(order) != n {
+	reachable := 0
+	for _, r := range d.cfg.reachable {
+		if r {
+			reachable++
+		}
+	}
+	if len(order) != reachable {
 		return nil, false
 	}
 	loops, ok := buildIRLoopInfo(d.cfg)
@@ -381,7 +396,23 @@ func liftIR(d *dctx) (*irMethod, bool) {
 			return nil, false
 		}
 	}
-	l := &irLifter{d: d, meth: meth, initial: map[uint32]*irValue{}, lex: lex}
+	finAt, ok := irFinalizerSpans(d.cfg)
+	if !ok {
+		return nil, false
+	}
+	triesAtStart := map[int][]int{}
+	for ti := range d.cfg.tries {
+		tr := &d.cfg.tries[ti]
+		if tr.blockStart >= 0 && tr.blockStart < n {
+			triesAtStart[tr.blockStart] = append(triesAtStart[tr.blockStart], ti)
+		}
+	}
+	l := &irLifter{
+		d: d, meth: meth, initial: map[uint32]*irValue{}, lex: lex,
+		handlerAt: irHandlerMap(d.cfg), tryEntry: map[int]*irState{},
+		finalizerAt: finAt, triesAtStart: triesAtStart,
+		pinRegs: irTryPinRegs(d.cfg),
+	}
 	exits := make([]*irState, n)
 	for _, bi := range order {
 		if l.lex != nil && bi < len(l.lex.entry) {
@@ -390,13 +421,20 @@ func liftIR(d *dctx) (*irMethod, bool) {
 			l.frames = nil
 		}
 		var entry *irState
-		if info := meth.Loops[bi]; info != nil {
+		if info, isHandler := l.handlerAt[bi]; isHandler {
+			entry, ok = l.handlerEntryState(info)
+		} else if info := meth.Loops[bi]; info != nil {
 			entry, ok = l.loopHeaderState(bi, exits, info)
 		} else {
 			entry, ok = l.entryState(bi, exits)
 		}
 		if !ok {
 			return nil, false
+		}
+		for _, ti := range l.triesAtStart[bi] {
+			if l.tryEntry[ti] == nil {
+				l.tryEntry[ti] = &irState{regs: copyRegState(entry.regs), acc: entry.acc}
+			}
 		}
 		l.regs = entry.regs
 		l.acc = entry.acc
@@ -498,7 +536,21 @@ func (l *irLifter) copyReg(r uint32, src *irValue) *irValue {
 	in.reg = r
 	in.use(src)
 	v := l.newValue()
-	v.ordered = src.ordered
+	if l.pinRegs[r] {
+		if _, inFinalizer := l.finalizerAt[l.meth.block.Index]; inFinalizer {
+			v.ordered = src.ordered
+			l.bind(in, v)
+			l.regs[r] = v
+			return v
+		}
+		in.pin = true
+		in.effect = true
+		v.name = l.d.regName(r)
+		v.hasName = true
+		l.d.used[r] = true
+	} else {
+		v.ordered = src.ordered
+	}
 	l.bind(in, v)
 	l.regs[r] = v
 	return v

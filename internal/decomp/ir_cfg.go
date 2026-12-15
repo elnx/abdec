@@ -51,6 +51,13 @@ func irRPO(c *cfg) []int {
 		}
 		order = append(order, i)
 	}
+	// Visit handler roots before block 0. In reverse postorder the normal flow
+	// from block 0 then comes first, so try-entry states are captured before
+	// any handler needs them; handler roots and their shared continuation
+	// blocks follow in a valid topological order.
+	for _, root := range c.exceptionRoots() {
+		dfs(root)
+	}
 	if n > 0 {
 		dfs(0)
 	}
@@ -60,12 +67,30 @@ func irRPO(c *cfg) []int {
 	return order
 }
 
+// predBlocks returns the predecessors whose exit states must merge into block
+// bi. Finalizer dispatcher interiors ignore normal-completion bridge preds so
+// the pending-exception path stays recognizable to finalizer normalization.
+func (l *irLifter) predBlocks(bi int) []int {
+	preds := l.d.cfg.blocks[bi].pred
+	span, ok := l.finalizerAt[bi]
+	if !ok {
+		return preds
+	}
+	filtered := make([]int, 0, len(preds))
+	for _, p := range preds {
+		if l.finalizerAt[p] == span {
+			filtered = append(filtered, p)
+		}
+	}
+	return filtered
+}
+
 // entryState turns the exit states of a block's predecessors into its entry
 // state. A single predecessor hands its values through unchanged. With several
 // predecessors, every live-in register and the live accumulator is merged: an
 // identical incoming value is reused, differing values create a Phi.
 func (l *irLifter) entryState(bi int, exits []*irState) (*irState, bool) {
-	preds := l.d.cfg.blocks[bi].pred
+	preds := l.predBlocks(bi)
 	if len(preds) == 0 {
 		return &irState{regs: map[uint32]*irValue{}}, true
 	}
@@ -133,6 +158,41 @@ func (l *irLifter) mergeValue(join *irBlock, reg uint32, acc bool, incoming []*i
 	v := l.meth.newValue()
 	join.Phis = append(join.Phis, &irPhi{Result: v, Incoming: incoming, Reg: reg, Acc: acc})
 	l.meth.phiUse(incoming)
+	return v
+}
+
+// handlerEntryState builds the conservative entry state of a catch or finally
+// handler. The handler can be entered from any point of the protected range, so
+// it starts from the try-entry state (the values visible before the try body)
+// and receives the thrown exception in the accumulator. Ordered and identity
+// values in that state are materialized at their definition point so evaluating
+// them is never moved into a catch or finally arm.
+func (l *irLifter) handlerEntryState(info irHandlerInfo) (*irState, bool) {
+	te := l.tryEntry[info.tryIndex]
+	if te == nil {
+		return nil, false
+	}
+	regs := copyRegState(te.regs)
+	for _, v := range regs {
+		if v != nil && (v.ordered || v.identity) {
+			v.materialize = true
+		}
+	}
+	return &irState{regs: regs, acc: l.exceptionValue()}, true
+}
+
+// exceptionValue is the shared source-level accumulator value of a handler
+// entry. Catch clauses bind it as $exception, matching the legacy emitter and
+// the Try AST renderer.
+func (l *irLifter) exceptionValue() *irValue {
+	if l.exception != nil {
+		return l.exception
+	}
+	in := &irInsn{index: l.meth.nextInsn, op: irOpReg, name: "$exception"}
+	l.meth.nextInsn++
+	v := l.meth.newValue()
+	in.setResult(v)
+	l.exception = v
 	return v
 }
 

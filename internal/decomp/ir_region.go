@@ -90,6 +90,8 @@ func (e *irEmitter) emitRegion(r *region, next int) bool {
 		return e.emitIf(r, next)
 	case regionLoop:
 		return e.emitLoop(r, next)
+	case regionTry:
+		return e.emitTryRegion(r, next)
 	}
 	return false
 }
@@ -101,6 +103,19 @@ func (e *irEmitter) emitLeaf(i, next int) bool {
 		return false
 	}
 	b := e.meth.Blocks[i]
+	if e.bridge[i] {
+		// Compiler finalizer completion bridge: local sentinel bookkeeping
+		// only, with no source statements and no control-flow continuation.
+		if b.Cond != nil {
+			return false
+		}
+		for _, in := range b.Insns {
+			if e.insnNeedsStmt(in) {
+				return false
+			}
+		}
+		return true
+	}
 	for _, in := range b.Insns {
 		if !e.emitInsn(in) {
 			return false
@@ -116,6 +131,10 @@ func (e *irEmitter) emitLeaf(i, next int) bool {
 	case 1:
 		s := b.Succ[0]
 		if s.Index == next {
+			e.emitPhiWrites(b, s)
+			return true
+		}
+		if e.canFallThroughToOuter(b, s, next) {
 			e.emitPhiWrites(b, s)
 			return true
 		}

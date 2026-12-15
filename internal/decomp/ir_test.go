@@ -101,12 +101,12 @@ func TestIRRejectsControlFlowAndFeatures(t *testing.T) {
 	cases := []struct {
 		path, method string
 	}{
-		{"../../testdata/flow_fallback.abc", "#*#switchLoop"}, // switch dispatch / opaque region
-		{"../../testdata/try_nested.abc", "#*#nested"},        // try blocks
-		{"../../testdata/temp_reduce.abc", "#*#awaitUse"},     // async
-		{"../../testdata/sendable_ops.abc", "func_main_0"},    // sendable runtime
-		{"../../testdata/control_flow.abc", "#*#pick"},        // unreachable block
-		{"../../testdata/short_circuit.abc", "#*#andIf"},      // no join, opaque region
+		{"../../testdata/flow_fallback.abc", "#*#switchLoop"},   // switch dispatch / opaque region
+		{"../../testdata/finally_probe.abc", "#*#cleanupProbe"}, // finalizer control flow
+		{"../../testdata/temp_reduce.abc", "#*#awaitUse"},       // async
+		{"../../testdata/sendable_ops.abc", "func_main_0"},      // sendable runtime
+		{"../../testdata/control_flow.abc", "#*#pick"},          // unreachable block
+		{"../../testdata/short_circuit.abc", "#*#andIf"},        // no join, opaque region
 	}
 	for _, tc := range cases {
 		t.Run(tc.method, func(t *testing.T) {
