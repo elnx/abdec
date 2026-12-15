@@ -66,10 +66,34 @@ type handlerSpan struct {
 
 // tryCatch is one exception-table handler in block terms.
 type tryCatch struct {
+	tryIndex int // owning try table
 	typeID   uint32
 	typeName string
 	start    int // handler entry block
 	end      int // first block after the handler code
+}
+
+// edgeKind distinguishes the additive exception edges from normal control
+// flow. Normal successors stay in block.succ; the edge model never rewrites
+// them.
+type edgeKind uint8
+
+const (
+	edgeNormal edgeKind = iota
+	edgeException
+	edgeBack
+)
+
+// cfgEdge is one edge in the explicit exception-table model. One edge is
+// recorded for each protected block and handler, carrying the owning try
+// table, the handler's index in cfg.handlers, and the catch type name.
+type cfgEdge struct {
+	from         int
+	to           int
+	kind         edgeKind
+	tryIndex     int
+	handlerIndex int
+	catchType    string
 }
 
 // tryRegion is one protected range and its handlers. Handler entry blocks are
@@ -93,6 +117,16 @@ type cfg struct {
 	handlers   []tryCatch  // all handlers in source order
 	handlerAt  map[int]int // handler-start block -> handlers index
 	terminated int
+
+	// exceptions is the additive exception-edge model. excSucc indexes it by
+	// source block, excByTry by owning try table, and excRoots lists the
+	// handler entry blocks used as discovery roots. All three are sorted and
+	// deduplicated for deterministic consumers; none of them touch block.succ
+	// or block.pred.
+	exceptions []cfgEdge
+	excSucc    [][]int
+	excByTry   [][]cfgEdge
+	excRoots   []int
 }
 
 func buildCFG(f *abc.File, code []byte, table []abc.TryBlock) *cfg {
@@ -188,6 +222,7 @@ func buildCFG(f *abc.File, code []byte, table []abc.TryBlock) *cfg {
 		}
 	}
 	c.buildTryRegions(f, table, spans)
+	c.buildExceptionEdges()
 	c.reachable = make([]bool, n)
 	var dfs func(int)
 	dfs = func(i int) {
@@ -204,10 +239,8 @@ func buildCFG(f *abc.File, code []byte, table []abc.TryBlock) *cfg {
 	}
 	// Handler entry blocks are roots: control reaches them through the
 	// exception table, not through a normal successor edge.
-	for _, tr := range c.tries {
-		for _, h := range tr.catches {
-			dfs(h.start)
-		}
+	for _, root := range c.exceptionRoots() {
+		dfs(root)
 	}
 	c.computeDominators()
 	c.computePostDominators()
@@ -275,6 +308,7 @@ func (c *cfg) buildTryRegions(f *abc.File, table []abc.TryBlock, spans []handler
 			hend = hstart + 1
 		}
 		h := tryCatch{
+			tryIndex: sp.try,
 			typeID:   cb.TypeID,
 			typeName: catchTypeName(f, cb.TypeID),
 			start:    hstart,
@@ -286,6 +320,125 @@ func (c *cfg) buildTryRegions(f *abc.File, table []abc.TryBlock, spans []handler
 			c.handlers = append(c.handlers, h)
 		}
 	}
+}
+
+// buildExceptionEdges materializes the exception-table model. Every protected
+// block gets one edge to every handler entry of its try table, including
+// nested and overlapping tables: each table contributes its own edges, keyed by
+// tryIndex. Handler entry blocks become discovery roots, but they are never
+// injected into block.succ or block.pred.
+func (c *cfg) buildExceptionEdges() {
+	n := len(c.blocks)
+	c.exceptions = nil
+	c.excSucc = make([][]int, n)
+	c.excByTry = make([][]cfgEdge, len(c.tries))
+	c.excRoots = nil
+	seen := make(map[cfgEdge]bool, len(c.handlers))
+	for hi := range c.handlers {
+		h := c.handlers[hi]
+		if h.tryIndex < 0 || h.tryIndex >= len(c.tries) {
+			continue
+		}
+		if h.start < 0 || h.start >= n {
+			continue
+		}
+		c.excRoots = append(c.excRoots, h.start)
+		reg := &c.tries[h.tryIndex]
+		for from := reg.blockStart; from >= 0 && from < reg.blockEnd && from < n; from++ {
+			e := cfgEdge{
+				from:         from,
+				to:           h.start,
+				kind:         edgeException,
+				tryIndex:     h.tryIndex,
+				handlerIndex: hi,
+				catchType:    h.typeName,
+			}
+			if seen[e] {
+				continue
+			}
+			seen[e] = true
+			c.exceptions = append(c.exceptions, e)
+			c.excByTry[h.tryIndex] = append(c.excByTry[h.tryIndex], e)
+			c.excSucc[from] = append(c.excSucc[from], h.start)
+		}
+	}
+	sort.Slice(c.exceptions, func(i, j int) bool { return cfgEdgeLess(c.exceptions[i], c.exceptions[j]) })
+	for _, edges := range c.excByTry {
+		sort.Slice(edges, func(i, j int) bool { return cfgEdgeLess(edges[i], edges[j]) })
+	}
+	for i, list := range c.excSucc {
+		if len(list) == 0 {
+			continue
+		}
+		sort.Ints(list)
+		c.excSucc[i] = dedupeSortedInts(list)
+	}
+	sort.Ints(c.excRoots)
+	c.excRoots = dedupeSortedInts(c.excRoots)
+}
+
+// cfgEdgeLess orders exception edges by source, target, and ownership so the
+// model is deterministic regardless of table or handler discovery order.
+func cfgEdgeLess(a, b cfgEdge) bool {
+	if a.from != b.from {
+		return a.from < b.from
+	}
+	if a.to != b.to {
+		return a.to < b.to
+	}
+	if a.kind != b.kind {
+		return a.kind < b.kind
+	}
+	if a.tryIndex != b.tryIndex {
+		return a.tryIndex < b.tryIndex
+	}
+	if a.handlerIndex != b.handlerIndex {
+		return a.handlerIndex < b.handlerIndex
+	}
+	return a.catchType < b.catchType
+}
+
+// dedupeSortedInts removes adjacent duplicates from a sorted slice.
+func dedupeSortedInts(in []int) []int {
+	if len(in) < 2 {
+		return in
+	}
+	out := in[:1]
+	for _, v := range in[1:] {
+		if v != out[len(out)-1] {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// exceptionSuccessors returns the handler entry blocks reachable from block
+// through the exception table, sorted and deduplicated. The slice belongs to
+// the cfg; callers must not modify it.
+func (c *cfg) exceptionSuccessors(block int) []int {
+	if c == nil || block < 0 || block >= len(c.excSucc) {
+		return nil
+	}
+	return c.excSucc[block]
+}
+
+// handlerEdges returns the exception edges of one try table in deterministic
+// order. The slice belongs to the cfg; callers must not modify it.
+func (c *cfg) handlerEdges(tryIndex int) []cfgEdge {
+	if c == nil || tryIndex < 0 || tryIndex >= len(c.excByTry) {
+		return nil
+	}
+	return c.excByTry[tryIndex]
+}
+
+// exceptionRoots returns every handler entry block, sorted and deduplicated.
+// These are the discovery roots seeded after normal reachability. Handlers of
+// a degenerate zero-length protected range produce no edge but stay roots.
+func (c *cfg) exceptionRoots() []int {
+	if c == nil {
+		return nil
+	}
+	return c.excRoots
 }
 
 func catchTypeName(f *abc.File, id uint32) string {
