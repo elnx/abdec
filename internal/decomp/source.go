@@ -66,6 +66,11 @@ type methodCache struct {
 	mu      sync.Mutex
 	m       map[*abc.Method]*methodEntry
 	inlined map[*abc.Method]bool
+	// nestedPlan holds closure-conversion plans for nested class groups,
+	// keyed by every method of the class group. nestedDone marks module
+	// records already scanned by the nested-class pass.
+	nestedPlan map[*abc.Method]*nestedClassCapturePlan
+	nestedDone map[*abc.Class]bool
 	// audit is attached to one group build after prewarming. Rendering for a
 	// group is single-threaded, so the session needs no lock.
 	audit *auditSession
@@ -266,6 +271,7 @@ func buildGroup(f *abc.File, g *sourceGroup, abcName string, sem chan struct{}, 
 	cache := newMethodCache()
 	prewarmMethods(f, g.classes, cache, sem, workers)
 	prepareGroupRendering(f, g.classes, cache)
+	prepareNestedClassCaptures(f, g.classes, cache)
 	nativeImports := collectNativeImports(f, g.classes)
 	imports, exports := collectModuleData(f, g.classes)
 	cache.audit = newAuditSession(g.path, newAuditScope(f, g.classes, imports, nativeImports))

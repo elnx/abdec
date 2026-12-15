@@ -828,6 +828,7 @@ func renderModuleRecord(b *strings.Builder, f *abc.File, c *abc.Class, seen map[
 }
 
 func renderModuleLayout(b *strings.Builder, f *abc.File, c *abc.Class, layout moduleLayout, seen map[string]int, cache *methodCache, stats *groupBuild, exportedLocals map[string]bool, inlineExports map[string]bool) {
+	prepareNestedClassCaptures(f, []*abc.Class{c}, cache)
 	if layout.failSafe || layout.record == nil {
 		if stats != nil {
 			stats.classes++

@@ -283,6 +283,13 @@ func buildClassFieldPlan(f *abc.File, c *abc.Class, cache *methodCache, names me
 			plan.add(name, typeOf(value), flags)
 		}, c.Name)
 	}
+	// Closure-converted nested class captures become private instance fields
+	// initialized by the constructor.
+	if capturePlan := nestedPlanForClass(cache, c); capturePlan != nil {
+		for _, cf := range capturePlan.fields {
+			plan.add(cf.field, cf.typ, accessPrivate)
+		}
+	}
 	return plan
 }
 
