@@ -42,7 +42,7 @@ func TestIRStraightLineArithmetic(t *testing.T) {
 		reason, _ := irSupportReason(f, m)
 		t.Fatalf("decompileIR rejected pureChain: %s", reason)
 	}
-	if got, want := StmtsToString(d.stmts), "return 2 * (1 + a3);\n"; got != want {
+	if got, want := StmtsToString(d.stmts), "return (a3 + 1) * 2;\n"; got != want {
 		t.Fatalf("output:\n%s\nwant:\n%s", got, want)
 	}
 	if len(d.decls) != 0 {
@@ -61,7 +61,7 @@ func TestIRPropertyOrderAndRegisterReuse(t *testing.T) {
 		reason, _ := irSupportReason(f, m)
 		t.Fatalf("decompileIR rejected sum: %s", reason)
 	}
-	if got, want := StmtsToString(d.stmts), "return a2.y + a2.x;\n"; got != want {
+	if got, want := StmtsToString(d.stmts), "return a2.x + a2.y;\n"; got != want {
 		t.Fatalf("output:\n%s\nwant:\n%s", got, want)
 	}
 
@@ -369,7 +369,7 @@ func TestIRBackendIntegration(t *testing.T) {
 	if !res.IR {
 		t.Fatal("IR-capable method used the legacy emitter")
 	}
-	if got, want := StmtsToString(res.Stmts), "return 2 * (1 + a3);\n"; got != want {
+	if got, want := StmtsToString(res.Stmts), "return (a3 + 1) * 2;\n"; got != want {
 		t.Fatalf("IR output:\n%s\nwant:\n%s", got, want)
 	}
 }
@@ -1372,7 +1372,7 @@ func TestIRLoopFixtures(t *testing.T) {
 		}
 		want := "let v0: number = 0;\n" +
 			"let v1: string = \"\";\n" +
-			"for (; v0 < a3; v0 = Number(v0) + 1, v1 = \"A\" + v1) {\n}\n" +
+			"for (; v0 < a3; v0 = Number(v0) + 1, v1 = v1 + \"A\") {\n}\n" +
 			"return v1;\n"
 		if got := StmtsToString(res.Stmts); got != want {
 			t.Fatalf("output:\n%s\nwant:\n%s", got, want)
@@ -1426,7 +1426,7 @@ func TestIRLoopFixtures(t *testing.T) {
 		got := StmtsToString(res.Stmts)
 		for _, want := range []string{
 			"for (i = 0; i < a4; i = Number(i) + 1) {",
-			"s = a3[i] + s;",
+			"s = s + a3[i];",
 			"return s;",
 		} {
 			if !strings.Contains(got, want) {

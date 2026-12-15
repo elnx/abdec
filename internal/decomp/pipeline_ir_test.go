@@ -59,7 +59,7 @@ func TestIRLoopPipelineSkipsForOfRecovery(t *testing.T) {
 	got := StmtsToString(res.Stmts)
 	for _, want := range []string{
 		"for (i = 0; i < a4; i = Number(i) + 1) {",
-		"s = a3[i] + s;",
+		"s = s + a3[i];",
 		"return s;",
 	} {
 		if !strings.Contains(got, want) {

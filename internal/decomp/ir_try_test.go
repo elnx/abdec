@@ -33,11 +33,11 @@ func TestIRTryFixtureSupport(t *testing.T) {
 		},
 		{
 			"../../testdata/try_nested.abc", "#*#risky",
-			"try {\n  if (a3 < 0) {\n    throw \"neg\";\n  }\n  return 1 + a3;\n} catch ($exception: any) {\n  return -1;\n}\n",
+			"try {\n  if (a3 < 0) {\n    throw \"neg\";\n  }\n  return a3 + 1;\n} catch ($exception: any) {\n  return -1;\n}\n",
 		},
 		{
 			"../../testdata/try_nested.abc", "#*#cont",
-			"try {\n  // protected range folded into following statement\n} catch ($exception: any) {\n  return -1;\n}\nreturn 2 * (1 + a3);\n",
+			"try {\n  // protected range folded into following statement\n} catch ($exception: any) {\n  return -1;\n}\nreturn (a3 + 1) * 2;\n",
 		},
 		{
 			"../../testdata/finally_probe.abc", "#*#finallyReturnProbe",

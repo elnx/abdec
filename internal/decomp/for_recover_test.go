@@ -41,7 +41,7 @@ func TestRecoverForSum(t *testing.T) {
 	// rendered with their source names (i and s) instead of v8 and v5.
 	for _, want := range []string{
 		"for (i = 0; i < a4; i = Number(i) + 1) {",
-		"s = a3[i] + s;",
+		"s = s + a3[i];",
 		"return s;",
 	} {
 		if !strings.Contains(got, want) {

@@ -44,7 +44,7 @@ func TestForOfIteratorRecovery(t *testing.T) {
 	if !strings.Contains(got, "for (const v1 of a3) {") {
 		t.Fatalf("for-of not recovered:\n%s", got)
 	}
-	if !strings.Contains(got, "s = v1 + s;") {
+	if !strings.Contains(got, "s = s + v1;") {
 		t.Fatalf("loop body lost:\n%s", got)
 	}
 	for _, bad := range []string{"getiterator", "getpropiterator", "getnextpropname", ".call(", ".done", ".next"} {
@@ -62,7 +62,7 @@ func TestForInRecovery(t *testing.T) {
 	if !strings.Contains(got, "for (const $t1 in a3) {") {
 		t.Fatalf("for-in not recovered:\n%s", got)
 	}
-	if !strings.Contains(got, "s = a3[$t1] + s;") {
+	if !strings.Contains(got, "s = s + a3[$t1];") {
 		t.Fatalf("loop body lost:\n%s", got)
 	}
 	for _, bad := range []string{"getpropiterator", "getnextpropname", "while (true)"} {

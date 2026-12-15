@@ -494,7 +494,7 @@ func TestCatchAllFinallyDispatcherIsNotACatch(t *testing.T) {
 	for _, want := range []string{
 		`throw "neg";`, // protected branch
 		"return -1;",   // catch handler
-		"return 1 + a3;",
+		"return a3 + 1;",
 	} {
 		if !strings.Contains(src, want) {
 			t.Fatalf("missing %q in:\n%s", want, src)
@@ -633,7 +633,7 @@ func TestEmptyTryBodyKeepsExecutableCatch(t *testing.T) {
 		t.Fatalf("catch was emitted outside its try:\n%s", src)
 	}
 	catches := strings.Index(src, "} catch ($exception: any) {")
-	cont := strings.Index(src, "return 2 * (1 + a3);")
+	cont := strings.Index(src, "return (a3 + 1) * 2;")
 	if catches < 0 || cont < 0 || cont < catches {
 		t.Fatalf("normal continuation is missing after the catch:\n%s", src)
 	}

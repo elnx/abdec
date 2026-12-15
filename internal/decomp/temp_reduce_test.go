@@ -458,7 +458,7 @@ func TestReduceTempsFixture(t *testing.T) {
 	if got, want := strings.Count(afterText, "a3()"), strings.Count(beforeText, "a3()"); got != want {
 		t.Fatalf("call count changed: before=%d after=%d\n%s", want, got, afterText)
 	}
-	for _, want := range []string{"await a3();", "return a3();", "a3();\nreturn 0;", "return 2 * (1 + a3);"} {
+	for _, want := range []string{"await a3();", "return a3();", "a3();\nreturn 0;", "return (a3 + 1) * 2;"} {
 		if !strings.Contains(afterText, want) {
 			t.Fatalf("output missing %q:\n%s", want, afterText)
 		}
@@ -503,7 +503,7 @@ func TestReduceTempsOpcodeValueFixture(t *testing.T) {
 // of roll-back temporaries, keep their recovered shape.
 func TestReduceTempsNamedFixtures(t *testing.T) {
 	got := methodOutput(t, "../../testdata/control_flow.abc", "#*#keys")
-	if !strings.Contains(got, "for (const $t1 in a3) {") || !strings.Contains(got, "s = a3[$t1] + s;") {
+	if !strings.Contains(got, "for (const $t1 in a3) {") || !strings.Contains(got, "s = s + a3[$t1];") {
 		t.Fatalf("for-in recovery changed:\n%s", got)
 	}
 	got = methodOutput(t, "../../testdata/control_flow.abc", "#*#sum")

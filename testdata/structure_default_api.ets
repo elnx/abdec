@@ -40,7 +40,7 @@ export class _GLOBAL {
   betaHelper(...args: any[]): number {
     // source: structure_beta.ts:3
     let a3 = args[3];
-    return 7 * a3;
+    return a3 * 7;
   }
 
   nickname_2(...args: any[]): any {

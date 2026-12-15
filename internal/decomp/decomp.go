@@ -1722,13 +1722,11 @@ func (d *dctx) generic(in *isa.Inst, kind string) {
 		} else {
 			rhs = undefinedExpr()
 		}
-		// Binary instructions take input0 from a register/immediate and the
-		// accumulator as the right operand (e.g. sub2 computes v - acc).
-		if nonCommutative[op] {
-			d.setAcc(&Bin{Op: op, L: rhs, R: d.acc()})
-		} else {
-			d.setAcc(&Bin{Op: op, L: d.acc(), R: rhs})
-		}
+		// Binary instructions take input0 from a register/immediate as the
+		// left operand and the accumulator as the right operand (e.g. add2
+		// computes reg + acc). This order is semantic for string + and side
+		// effects, not just for arithmetic and comparisons.
+		d.setAcc(&Bin{Op: op, L: rhs, R: d.acc()})
 		return
 	}
 	if m == "inc" || m == "dec" {
@@ -1826,12 +1824,6 @@ func (d *dctx) generic(in *isa.Inst, kind string) {
 		d.setAcc(&Raw{Text: fmt.Sprintf("%s(%s)", m, strings.Join(parts, ", "))})
 	}
 	d.emit(&Comment{Text: fmt.Sprintf("unsupported %s at 0x%x", m, in.Offset)})
-}
-
-var nonCommutative = map[string]bool{
-	"-": true, "/": true, "%": true,
-	"<": true, "<=": true, ">": true, ">=": true,
-	"<<": true, ">>": true, ">>>": true, "**": true,
 }
 
 var binaryOps = map[string]string{

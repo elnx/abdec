@@ -448,8 +448,15 @@ func exceptionRethrowGuard(x *If) bool {
 	if !ok || (b.Op != "!=" && b.Op != "!==") {
 		return false
 	}
-	lv, ok := b.L.(*Var)
-	if !ok || lv.Name != "$exception" || !undefinedConst(b.R) {
+	// The bytecode computes input0 != acc, so the compiler can materialize
+	// the hole on either side of the comparison ($exception != undefined or
+	// undefined != $exception).
+	exceptionSide := func(e Expr) bool {
+		v, ok := e.(*Var)
+		return ok && v.Name == "$exception"
+	}
+	if !((exceptionSide(b.L) && undefinedConst(b.R)) ||
+		(undefinedConst(b.L) && exceptionSide(b.R))) {
 		return false
 	}
 	vv, ok := th.Value.(*Var)

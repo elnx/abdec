@@ -53,7 +53,7 @@ func TestGeneratorStateRichFixture(t *testing.T) {
 	// Multi-await async method with a nested try/catch.
 	for _, want := range []string{
 		"let $await0 = await a3;",
-		"let $await1 = await (1 + $await0);",
+		"let $await1 = await ($await0 + 1);",
 		"await foo();",
 	} {
 		if !strings.Contains(got, want) {
@@ -244,7 +244,7 @@ func TestGeneratorYieldResumeLocals(t *testing.T) {
 	src := StmtsToString(res.Stmts)
 	for _, want := range []string{
 		"let $resume0 = yield a3;",
-		"let $resume1 = yield (1 + $resume0);",
+		"let $resume1 = yield ($resume0 + 1);",
 		"return $resume1;",
 		"yield $exception;",
 	} {

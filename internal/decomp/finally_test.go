@@ -223,3 +223,32 @@ func TestDropDuplicateFinallyPreservesSideEffects(t *testing.T) {
 		t.Fatalf("staged finalizer copy was not removed: %q", got)
 	}
 }
+
+func TestExceptionRethrowGuardAcceptsEitherOperandOrder(t *testing.T) {
+	th := &Throw{Value: varExpr("$exception")}
+	for _, cond := range []Expr{
+		&Bin{Op: "!=", L: varExpr("$exception"), R: undefinedExpr()},
+		&Bin{Op: "!=", L: undefinedExpr(), R: varExpr("$exception")},
+		&Bin{Op: "!==", L: varExpr("$exception"), R: undefinedExpr()},
+		&Bin{Op: "!==", L: undefinedExpr(), R: varExpr("$exception")},
+	} {
+		if !exceptionRethrowGuard(&If{Cond: cond, Then: []Stmt{th}}) {
+			t.Fatalf("reversed/forward rethrow guard not recognized: %s", exprString(cond))
+		}
+	}
+	if exceptionRethrowGuard(&If{Cond: &Bin{Op: "!=", L: varExpr("x"), R: undefinedExpr()}, Then: []Stmt{th}}) {
+		t.Fatal("guard with non-exception operand was accepted")
+	}
+
+	cleanup := &ExprStmt{Value: &Call{Callee: varExpr("log"), Args: []Expr{stringExpr("cleanup")}}}
+	guard := &If{Cond: &Bin{Op: "!=", L: undefinedExpr(), R: varExpr("$exception")}, Then: []Stmt{th}}
+	stmts := []Stmt{
+		&If{
+			Cond: &Bin{Op: "==", L: undefinedExpr(), R: undefinedExpr()},
+			Then: []Stmt{cleanup, guard, &Return{}},
+		},
+	}
+	if got, want := StmtsToString(stripFinallyList(stmts)), "log(\"cleanup\");\n"; got != want {
+		t.Fatalf("stripFinallyList with reversed guard:\n%s\nwant:\n%s", got, want)
+	}
+}

@@ -486,21 +486,235 @@ func TestLoopStatementLeadingGuardKeepsContinue(t *testing.T) {
 	}
 }
 
-func TestBinaryNonCommutativeOrder(t *testing.T) {
+func TestBinaryOperandOrder(t *testing.T) {
+	// Every binary instruction takes input0 (register/immediate) as the left
+	// operand and the accumulator as the right operand, including commutative
+	// arithmetic, bitwise and equality operators.
+	for mnemonic, op := range binaryOps {
+		t.Run(mnemonic, func(t *testing.T) {
+			d := newTestDctx()
+			d.env.acc = varExpr("b")
+			d.env.reg[1] = varExpr("a")
+			d.generic(&isa.Inst{Insn: &isa.Insn{Mnemonic: mnemonic}, Values: []isa.Value{regOperand(1)}}, "op")
+			if got, want := exprString(d.acc()), "a "+op+" b"; got != want {
+				t.Fatalf("%s: got %q, want %q", mnemonic, got, want)
+			}
+		})
+	}
+	t.Run("immediate", func(t *testing.T) {
+		d := newTestDctx()
+		d.env.acc = varExpr("b")
+		d.generic(&isa.Inst{Insn: &isa.Insn{Mnemonic: "add2"}, Values: []isa.Value{immOperand(3)}}, "op")
+		if got, want := exprString(d.acc()), "3 + b"; got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	})
+	t.Run("inc", func(t *testing.T) {
+		d := newTestDctx()
+		d.env.acc = varExpr("x")
+		d.generic(&isa.Inst{Insn: &isa.Insn{Mnemonic: "inc"}}, "op")
+		if got, want := exprString(d.acc()), "x + 1"; got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	})
+	t.Run("dec", func(t *testing.T) {
+		d := newTestDctx()
+		d.env.acc = varExpr("x")
+		d.generic(&isa.Inst{Insn: &isa.Insn{Mnemonic: "dec"}}, "op")
+		if got, want := exprString(d.acc()), "x - 1"; got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	})
+	t.Run("deprecated inc", func(t *testing.T) {
+		d := newTestDctx()
+		d.env.reg[1] = varExpr("x")
+		d.generic(&isa.Inst{Insn: &isa.Insn{Mnemonic: "deprecated.inc"}, Values: []isa.Value{regOperand(1)}}, "op")
+		if got, want := exprString(d.acc()), "x + 1"; got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	})
+	t.Run("in", func(t *testing.T) {
+		d := newTestDctx()
+		d.env.acc = varExpr("obj")
+		d.env.reg[1] = varExpr("key")
+		d.generic(&isa.Inst{Insn: &isa.Insn{Mnemonic: "isin"}, Values: []isa.Value{regOperand(1)}}, "op")
+		if got, want := exprString(d.acc()), "key in obj"; got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	})
+	t.Run("instanceof", func(t *testing.T) {
+		d := newTestDctx()
+		d.env.acc = varExpr("C")
+		d.env.reg[1] = varExpr("x")
+		d.generic(&isa.Inst{Insn: &isa.Insn{Mnemonic: "instanceof"}, Values: []isa.Value{regOperand(1)}}, "op")
+		if got, want := exprString(d.acc()), "x instanceof C"; got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	})
+}
+
+// syntheticMethod builds a straight-line method for focused lowering tests.
+// Argument registers follow the renderer convention (r >= numVRegs is aN).
+func syntheticMethod(numVRegs uint32, name string, code []byte) *abc.Method {
+	return &abc.Method{
+		Name: name,
+		Code: &abc.Code{
+			NumVRegs: numVRegs,
+			NumArgs:  4,
+			CodeSize: uint32(len(code)),
+			Bytes:    code,
+		},
+	}
+}
+
+// syntheticStringFile returns a minimal ABC file whose method index table maps
+// string indices to entities in Data. Offsets are chosen above the ABC header
+// so IsValidEntity accepts them.
+func syntheticStringFile(strs ...string) *abc.File {
+	data := make([]byte, 512)
+	const tableOff = 384
+	next := 0x40
+	for i, s := range strs {
+		off := next
+		// Lengths stay below 64, so the uleb128 tag is one byte.
+		data[off] = byte(len(s)<<1 | 1)
+		copy(data[off+1:], s)
+		next = off + 1 + len(s)
+		at := tableOff + i*4
+		u := uint32(off)
+		data[at] = byte(u)
+		data[at+1] = byte(u >> 8)
+		data[at+2] = byte(u >> 16)
+		data[at+3] = byte(u >> 24)
+	}
+	return &abc.File{
+		Data:   data,
+		Header: abc.Header{FileSize: uint32(len(data))},
+		IndexHeaders: []abc.IndexHeader{{
+			Start: 0, End: 100,
+			MethodIdxOff: tableOff, MethodIdxSize: uint32(len(strs)),
+		}},
+		ClassByID:  map[uint32]*abc.Class{},
+		MethodByID: map[uint32]*abc.Method{},
+	}
+}
+
+func binaryBackendOutput(t *testing.T, f *abc.File, m *abc.Method, ir string) string {
+	t.Helper()
+	t.Setenv("ABDEC_IR", ir)
+	res, err := Method(f, m)
+	if err != nil {
+		t.Fatalf("Method(ABDEC_IR=%s): %v", ir, err)
+	}
+	if ir == "1" && !res.IR {
+		t.Fatalf("method %s did not use the IR backend", m.Name)
+	}
+	return StmtsToString(res.Stmts)
+}
+
+func TestBinaryStringConcatOrder(t *testing.T) {
+	// Exercises `'t=' + a + ' ' + b`: lda.str puts the left literal in v0,
+	// the right operand stays in the accumulator, and add2 computes v0 + acc.
+	f := syntheticStringFile("t=", " ")
+	code := []byte{
+		0x3e, 0x00, 0x00, // lda.str "t="
+		0x61, 0x00, // sta v0
+		0x60, 0x08, // lda a3
+		0x0a, 0x00, 0x00, // add2 v0 -> "t=" + a3
+		0x61, 0x01, // sta v1
+		0x60, 0x01, // lda v1
+		0x61, 0x00, // sta v0
+		0x3e, 0x01, 0x00, // lda.str " "
+		0x0a, 0x00, 0x00, // add2 v0 -> ("t=" + a3) + " "
+		0x61, 0x01, // sta v1
+		0x60, 0x09, // lda a4
+		0x0a, 0x00, 0x01, // add2 v1 -> ... + a4
+		0x64, // return
+	}
+	m := syntheticMethod(5, "concat", code)
+	want := "return \"t=\" + a3 + \" \" + a4;\n"
+	if got := binaryBackendOutput(t, f, m, "0"); got != want {
+		t.Fatalf("legacy output:\n%s\nwant:\n%s", got, want)
+	}
+	if got := binaryBackendOutput(t, f, m, "1"); got != want {
+		t.Fatalf("IR output:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestBinaryAddAssignStringOrder(t *testing.T) {
+	// repeatA lowers `s += 'A'` as lda.str "A"; add2 v1(s), so the machine
+	// computes s + "A"; both backends must keep that order.
+	f := irOpenFixture(t, "../../testdata/repeatA.abc")
+	m := irFixtureMethod(t, f, "#*#repeatA")
+	for _, ir := range []string{"0", "1"} {
+		got := binaryBackendOutput(t, f, m, ir)
+		if !strings.Contains(got, `v1 = v1 + "A"`) {
+			t.Fatalf("ABDEC_IR=%s repeatA concat order:\n%s", ir, got)
+		}
+		if strings.Contains(got, `"A" + v1`) {
+			t.Fatalf("ABDEC_IR=%s repeatA reversed concat:\n%s", ir, got)
+		}
+	}
+}
+
+func TestBinaryNumericOrderBackendEquivalence(t *testing.T) {
+	// pureChain lowers `a + 1` as ldai 1; add2 v4(a) and `x * 2` as
+	// ldai 2; mul2 v0(x), yielding `(a3 + 1) * 2`.
+	f := irOpenFixture(t, "../../testdata/temp_reduce.abc")
+	m := irFixtureMethod(t, f, "#*#pureChain")
+	want := "return (a3 + 1) * 2;\n"
+	legacy := binaryBackendOutput(t, f, m, "0")
+	irOut := binaryBackendOutput(t, f, m, "1")
+	if legacy != want {
+		t.Fatalf("legacy output:\n%s\nwant:\n%s", legacy, want)
+	}
+	if irOut != want {
+		t.Fatalf("IR output:\n%s\nwant:\n%s", irOut, want)
+	}
+	if legacy != irOut {
+		t.Fatalf("backends disagree:\nlegacy:\n%s\nIR:\n%s", legacy, irOut)
+	}
+
+	// Single `a + 1` with the immediate in the accumulator.
+	code := []byte{
+		0x62, 0x01, 0x00, 0x00, 0x00, // ldai 1
+		0x0a, 0x00, 0x08, // add2 a3
+		0x64, // return
+	}
+	one := syntheticMethod(5, "addOne", code)
+	if got := binaryBackendOutput(t, &abc.File{}, one, "0"); got != "return a3 + 1;\n" {
+		t.Fatalf("legacy a + 1:\n%s", got)
+	}
+	if got := binaryBackendOutput(t, &abc.File{}, one, "1"); got != "return a3 + 1;\n" {
+		t.Fatalf("IR a + 1:\n%s", got)
+	}
+}
+
+func TestBinaryEqualityOrder(t *testing.T) {
 	cases := []struct {
-		mnemonic string
-		want     string
+		name string
+		op   byte
+		want string
 	}{
-		{"less", "v0 < n"},
-		{"sub2", "v0 - n"},
-		{"div2", "v0 / n"},
+		{"loose", 0x0f, "return a3 == a4;\n"},
+		{"strict", 0x28, "return a3 === a4;\n"},
 	}
 	for _, tc := range cases {
-		d := newTestDctx()
-		d.env.acc = varExpr("n")
-		d.generic(&isa.Inst{Insn: &isa.Insn{Mnemonic: tc.mnemonic}, Values: []isa.Value{regOperand(0)}}, "op")
-		if got := exprString(d.acc()); got != tc.want {
-			t.Fatalf("%s: got %q, want %q", tc.mnemonic, got, tc.want)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			code := []byte{
+				0x60, 0x08, // lda a3
+				0x61, 0x00, // sta v0
+				0x60, 0x09, // lda a4
+				tc.op, 0x00, 0x00, // eq/stricteq v0 -> a3 op a4
+				0x64, // return
+			}
+			m := syntheticMethod(5, tc.name, code)
+			if got := binaryBackendOutput(t, &abc.File{}, m, "0"); got != tc.want {
+				t.Fatalf("legacy output:\n%s\nwant:\n%s", got, tc.want)
+			}
+			if got := binaryBackendOutput(t, &abc.File{}, m, "1"); got != tc.want {
+				t.Fatalf("IR output:\n%s\nwant:\n%s", got, tc.want)
+			}
+		})
 	}
 }

@@ -935,11 +935,10 @@ func (l *irLifter) lift(in *isa.Inst) bool {
 		default:
 			rhs = l.constValue(undefinedExpr())
 		}
-		if nonCommutative[op] {
-			l.acc = l.binary(op, rhs, l.acc)
-		} else {
-			l.acc = l.binary(op, l.acc, rhs)
-		}
+		// Bytecode binary ops take input0 (register/immediate) on the left and
+		// the accumulator on the right, for every operator. Keep that order:
+		// string + and operand side effects are not commutative.
+		l.acc = l.binary(op, rhs, l.acc)
 		return true
 	}
 	if m == "inc" || m == "dec" {
