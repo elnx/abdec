@@ -43,6 +43,14 @@ func (d *dctx) recoverSwitch(i, hi int, lp *loop) (int, bool) {
 	if !ok {
 		return 0, false
 	}
+	return d.emitSwitchPlan(plan, i, lp)
+}
+
+// emitSwitchPlan emits a validated switch plan. It replays the comparison-chain
+// setup in the real context so the case labels and the discriminant match what
+// the bytecode executes, then materializes any registers written by case
+// bodies before emitting each clause.
+func (d *dctx) emitSwitchPlan(plan *switchPlan, i int, lp *loop) (int, bool) {
 	snap := d.snapshotSwitch()
 	discr, ok := d.replaySwitchTests(plan)
 	if !ok {
@@ -147,7 +155,16 @@ func (d *dctx) recoverSwitch(i, hi int, lp *loop) (int, bool) {
 // planSwitch validates the comparison chain and case bodies without mutating
 // the real emission state. A cloned context runs the test blocks symbolically so
 // branch conditions can be evaluated exactly like the emitter does.
-func (d *dctx) planSwitch(i, hi int, lp *loop) (plan *switchPlan, ok bool) {
+func (d *dctx) planSwitch(i, hi int, lp *loop) (*switchPlan, bool) {
+	return d.planSwitchRegion(i, hi, lp, nil)
+}
+
+// planSwitchRegion is planSwitch with an optional region scope. When scope is
+// non-nil the proven switch must consume exactly that region: the region cannot
+// start before the chain, extend past the resume point, or intersect another
+// structured construct whose span leaves the consumed range. The region emitter
+// uses this to claim its node without rewriting a partial shape.
+func (d *dctx) planSwitchRegion(i, hi int, lp *loop, scope *region) (plan *switchPlan, ok bool) {
 	// The probe executes speculative code; a malformed block must decline the
 	// switch, not abort the whole method.
 	defer func() {
@@ -177,6 +194,7 @@ func (d *dctx) planSwitch(i, hi int, lp *loop) (plan *switchPlan, ok bool) {
 	discrText := ""
 	inverted := false
 	invertedTail := -1
+	tailHeader := false
 	for {
 		if cursor < i || cursor >= hi {
 			return nil, false
@@ -205,17 +223,49 @@ func (d *dctx) planSwitch(i, hi int, lp *loop) (plan *switchPlan, ok bool) {
 		}
 		value, discr, ok := switchCaseCond(cond)
 		if !ok {
-			if len(tests) != 0 || lp == nil {
+			if lp == nil {
 				break
 			}
-			// A single-case loop may test the inverse: the taken branch
-			// skips the case and the fallthrough enters it.
+			// The branch may encode the inverse test: the taken path skips the
+			// case and the fallthrough enters it. Two loop shapes use this:
+			// a forward skip block (single-case switch with an explicit
+			// default) and a backward jump to the loop header (the default path
+			// only continues the enclosing loop, so it has no case body).
 			altValue, altDiscr, altOK := switchCaseCond(negate(cond))
 			if !altOK {
-				return nil, false
+				if len(tests) == 0 {
+					return nil, false
+				}
+				break
 			}
 			f := cursor + 1
 			t := d.cfg.blockAtOffset(cl.Target)
+			if t == lp.header && t < i {
+				tailHeader = true
+				if f >= hi || f >= len(d.cfg.blocks) || !d.cfg.reachable[f] || d.emitted[f] || targets[f] {
+					return nil, false
+				}
+				text := exprString(altDiscr)
+				if discrText == "" {
+					discrText = text
+				} else if text != discrText {
+					return nil, false
+				}
+				key := switchConstKey(altValue)
+				if key == "" || keys[key] {
+					return nil, false
+				}
+				targets[f] = true
+				keys[key] = true
+				tests = append(tests, switchTest{block: cursor, target: f, value: altValue, key: key, inverted: true})
+				cursor = f
+				break
+			}
+			if len(tests) != 0 {
+				return nil, false
+			}
+			// A single-case loop may test the inverse: the taken branch
+			// skips the case and the fallthrough enters it.
 			if f >= hi || f >= len(d.cfg.blocks) || !d.cfg.reachable[f] || d.emitted[f] {
 				return nil, false
 			}
@@ -262,7 +312,18 @@ func (d *dctx) planSwitch(i, hi int, lp *loop) (plan *switchPlan, ok bool) {
 		tests = append(tests, switchTest{block: cursor, target: t, value: value, key: key})
 		cursor++
 	}
-	if inverted {
+	if tailHeader {
+		if len(tests) == 0 || lp == nil || cursor >= hi {
+			return nil, false
+		}
+		// The last test is inverted: its fallthrough is a case entry, so it is
+		// expected to equal the cursor instead of being a separate chain tail.
+		for _, t := range tests {
+			if !t.inverted && t.target == cursor {
+				return nil, false
+			}
+		}
+	} else if inverted {
 		if len(tests) != 1 {
 			return nil, false
 		}
@@ -281,7 +342,7 @@ func (d *dctx) planSwitch(i, hi int, lp *loop) (plan *switchPlan, ok bool) {
 	}
 
 	cursorJump := -1
-	if !inverted {
+	if !inverted && !tailHeader {
 		cursorBlock := d.cfg.blocks[cursor]
 		if len(cursorBlock.insts) == 0 {
 			return nil, false
@@ -307,7 +368,11 @@ func (d *dctx) planSwitch(i, hi int, lp *loop) (plan *switchPlan, ok bool) {
 	join := -1
 	chainTail := -1
 	defaultEntry := -1
-	if !inverted {
+	if tailHeader {
+		// The chain's no-match path is the loop header itself, so the switch
+		// continues the enclosing loop when no clause matches.
+		join = lp.header
+	} else if !inverted {
 		// A common join is the immediate postdominator of the first test. The
 		// original emitter exposes it, so reuse that computation instead of
 		// guessing a layout.
@@ -528,6 +593,16 @@ func (d *dctx) planSwitch(i, hi int, lp *loop) (plan *switchPlan, ok bool) {
 			return nil, false
 		}
 	}
+	if scope != nil {
+		// The emitter must consume exactly the region it was handed; a plan
+		// that stops early or runs past the region would desynchronize the tree.
+		if scope.lo > i || scope.hi < resume || resume != scope.hi {
+			return nil, false
+		}
+	}
+	if d.switchStructuredConflict(i, resume) {
+		return nil, false
+	}
 
 	clauses := make([]switchClause, 0, len(entries))
 	for _, t := range tests {
@@ -555,6 +630,47 @@ func (d *dctx) planSwitch(i, hi int, lp *loop) (plan *switchPlan, ok bool) {
 		resume:    resume,
 		clauses:   clauses,
 	}, true
+}
+
+// switchStructuredConflict reports whether a structured construct starts at or
+// after the chain but extends beyond the consumed switch range. Emitting such a
+// plan would claim part of a region that the if/loop/try emitters own, so the
+// switch must decline instead. Regions entirely inside [i,resume) are nested in
+// the case bodies and are emitted with them.
+func (d *dctx) switchStructuredConflict(i, resume int) bool {
+	if d.regions == nil {
+		return false
+	}
+	conflict := false
+	d.regions.walk(func(r *region) {
+		if conflict {
+			return
+		}
+		var start int
+		switch r.kind {
+		case regionIf:
+			start = r.cond
+		case regionLoop:
+			if r.loop == nil {
+				return
+			}
+			start = r.loop.header
+		case regionTry:
+			if r.try == nil {
+				return
+			}
+			start = r.try.blockStart
+		default:
+			return
+		}
+		if start < i || start >= resume {
+			return
+		}
+		if r.hi > resume {
+			conflict = true
+		}
+	})
+	return conflict
 }
 
 // replaySwitchTests executes the comparison-chain setup in the real context and
