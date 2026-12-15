@@ -199,7 +199,7 @@ export class Index {
 - `abdec-report.json` 增加：
   - `abc[].native_imports`：本地名、导入名、`.so`、已使用导出；
   - `native_libs`：HAP 内 `.so` 列表，以及是否通过 `napi_module_register` / `napi_define_properties` 判定为 NAPI 模块；
-  - `abc[].audit_warning_counts` / `abc[].audit_warnings`：审计校验告警计数与有界详情（未初始化或未绑定的 `$capture_*`/`$lex*`、无定义标签、`// unstructured` 回退、未解析标识符、常量条件、unsupported/unknown opcode）。CLI 也会打印 `audit warnings: N (...)` 摘要；详情列表按文件和 ABC 有上限，计数保持完整。
+  - `abc[].audit_warning_counts` / `abc[].audit_warnings`：审计校验告警计数与有界详情（未初始化或未绑定的 `$capture_*`/`$lex*`、无定义标签、`// unstructured` 回退、未解析标识符、常量条件、unsupported/unknown opcode）。详情带输出文件、方法和可用时的行号（`line`）。CLI 也会打印 `audit warnings: N (...)` 摘要；详情列表按文件和 ABC 有上限，计数保持完整。
 
 native 侧 C/C++ 实现不在 ABC 中，abdec 不会反编译 `.so` 函数体；需要分析 native 漏洞时，可结合 `readelf`、`objdump` 或 Ghidra 对 `.so` 进一步分析。`libnfcprobe.so` 的示例报告：
 
@@ -248,8 +248,8 @@ python3 tools/genisa.py /path/to/arkcompiler/runtime_core/isa/isa.yaml > interna
 4. **表达式重建**：寄存器/累加器符号执行，折叠 `sta`/`lda`/`mov`/`ldobjbyname`/`stobjbyname` 等链；二元指令严格按 `input0 <op> accumulator` 保留左右操作数顺序（字符串拼接与副作用求值顺序）；函数调用立即落成临时变量以保证求值顺序。
 5. **数据流与变量恢复**：基于 CFG 的 def-use/liveness 只把汇合点仍存活的值写回；删除未读取的临时变量和纯局部存储，未使用但有副作用的表达式保留为语句；从 debug info 按寄存器 live range/PC 范围恢复局部变量名与类型（含寄存器复用、await 结果、调用/`new`、materialized 三元/循环/Phi 值），方法原型、字段和赋值用于补充类型。
 6. **表达式化简**：在汇合点物化分支内写过的值；两臂对同一变量的纯值赋值合并为 ternary（phi-lite）；折叠对象字面量创建后的连续属性赋值、有序累加器菱形、单次使用且可安全内联的局部临时变量；简化编译器生成的布尔条件形状。
-7. **源工程组织**：按 `SOURCE_FILE` 分组；从 ABC module record 拆出顶层 `#*#` 函数、`#%#` 顶层 enum、嵌套类组和匿名 lambda 字段，渲染独立类、enum 与顶层函数；从 `func_main_0` 的 `newlexenvwithname` / `newlexenv` / `stlexvar` / `stmodulevar` 恢复模块级 `const`/`let`；恢复静态/实例字段及其初始化，移除纯 `$moduleMain`/合成构造器脚手架；把项目内模块请求改写为相对路径，并把内部 `@ohos:` 模块映射为公开 `@ohos.*` 或分组后的 `@kit.*` 命名导入。
-8. **ArkUI/回调恢复**：对有 `initialRender` / `observeComponentCreation2` 证据的 `@Component` 页面，从组件 lambda 的 `create`/属性/`pop` 重建声明式 `build()`（含嵌套子组件、条件、`If`/`ForEach`/`ListItem`），并移除编译器生成的 `$lambda`/构造器/`initialRender`/`rerender` 等脚手架；对安全的匿名箭头回调，在调用点内联为箭头表达式并移除独立 `$lambda` 定义。
+7. **源工程组织**：按 `SOURCE_FILE` 分组；从 ABC module record 拆出顶层 `#*#` 函数、`#%#` 顶层 enum、嵌套类组和匿名 lambda 字段，渲染独立类、enum 与顶层函数；从 `func_main_0` 的 `newlexenvwithname` / `newlexenv` / `stlexvar` / `stmodulevar` 恢复模块级 `const`/`let`（含字面量、数组/对象、`Date.now()` 等简单全局调用、`new` 构造与 `new` 初始化数组），对全局检查等 prologue 控制流按 CFG 判定无条件初始化，不确定/有条件初始化保持 fail-closed；恢复静态/实例字段及其初始化，展开/移除可由字段表示的 `static_initializer.call` 与纯 `$moduleMain`/合成构造器脚手架；把项目内模块请求改写为相对路径，并把内部 `@ohos:` 模块映射为公开 `@ohos.*` 或分组后的 `@kit.*` 命名导入。
+8. **ArkUI/回调/控制流恢复**：对有 `initialRender` / `observeComponentCreation2` 证据的 `@Component` 页面，从组件 lambda 的 `create`/属性/`pop` 重建声明式 `build()`（含嵌套子组件、条件、`If`/`ForEach`/`ListItem`），并移除编译器生成的 `$lambda`/构造器/`initialRender`/`rerender` 等脚手架；对安全的匿名箭头回调，在调用点内联或重建为定义方法内的局部箭头，保留捕获的外层局部/参数；嵌套类捕获经闭包图证明后转为实例字段与构造参数并更新实例化点；Promise/链式回调与定时器闭包保留父方法局部绑定；finally/catch 联合清理、try 守卫与 for-of `return` 清理按可证明形状恢复为结构化语句；try-split 循环、重试循环计数器条件、安全前向 goto 守卫与不可达尾部会化简或剪除，其余保持 fail-closed；`undefined == undefined` 等完成检查临时量在 finalizer 提取时清理。
 
 直线代码、无环分支、自然循环、词法环境和可证明的 try/catch/finally 方法会先经过 value IR 后端（`ir_lift.go` / `ir_cfg.go` / `ir_emit.go` / `ir_region.go` / `ir_loop.go` / `ir_lex.go` / `ir_try.go`）：每次寄存器/累加器写入得到独立的 value，汇合点使用 Phi，控制流只按 Region 树生成，调用/属性读取按字节码顺序物化，再进入现有 AST 和后置 pass。switch/for-of、生成器/异步和无法证明结构的异常形状仍回退旧 emitter。CLI 输出和 `abdec-report.json` 的 `ir_methods` 记录实际走 IR 的方法数；`ABDEC_IR=0` 可关闭 IR 路径用于对比。
 
@@ -275,10 +275,10 @@ python3 tools/genisa.py /path/to/arkcompiler/runtime_core/isa/isa.yaml > interna
 
 - **动态 ArkTS ABC**：已用 ABC 24.0.0.0（OpenHarmony 6.x）真机系统应用、SDK 文件以及 ABC 12.0.6.0 的 NAPI PoC 工程验证。ISA 表同步到 26.0.1.0。
 - **静态 libarkfile**：版本字节中的 static 标记会被识别并拒绝，不会误解析。
-- **异常处理**：value IR 支持结构可证明的 try/catch/finally；但异常边 Phi 使用保守的 try 入口状态，guard-only、共享 handler、finalizer 控制流、跨 try 的循环等复杂形状仍 fail-closed 回退旧 emitter 或输出注释/线性代码。
-- **闭包/装饰器**：`#~@N>#foo`、`$lambda`、`$lex` 等编译器内部命名会尽量清洗或恢复；类/ArkUI 组件的 receiver 捕获映射为 `this`，可证明的外层捕获映射到源绑定，词法单元按内存单元保留读写而不是折叠为初始化常量；简单匿名箭头回调（含 ArkUI 事件/状态处理器）会在调用点内联，少部分无源名或跨闭包遮蔽的捕获仍 fail-closed 保留独立定义。ArkUI 的 `@Entry`/`@Component`/`@ComponentV2`、`struct` 和 `build()` 依据基类/组件创建/路由证据重建，无法证明的页面保留原样，不等同于完整源码。
+- **异常处理**：value IR 与后置恢复支持结构可证明的 try/catch/finally、联合 catch+finally、嵌套 finalizer、try 守卫和异常边循环；异常边 Phi 仍使用保守的 try 入口状态，不可归约/共享 handler/finalizer 控制流等复杂形状仍 fail-closed 回退旧 emitter 或输出注释/线性代码。
+- **闭包/装饰器**：`#~@N>#foo`、`$lambda`、`$lex` 等编译器内部命名会尽量清洗或恢复；类/ArkUI 组件的 receiver 捕获映射为 `this`，可证明的外层捕获映射到源绑定并在父方法保留被捕获局部，词法单元按内存单元保留读写而不是折叠为初始化常量；嵌套类捕获通过闭包图转为字段/构造参数，匿名箭头回调（含 ArkUI 事件/状态处理器）在调用点内联或重建为局部箭头，少部分无源名、跨闭包遮蔽或缺少实例化证据的捕获仍 fail-closed 保留独立定义/`$capture_` 单元。ArkUI 的 `@Entry`/`@Component`/`@ComponentV2`、`struct` 和 `build()` 依据基类/组件创建/路由证据重建，无法证明的页面保留原样，不等同于完整源码。
 - **NAPI/native**：只恢复 ArkTS 侧的 import 与调用边界；native 函数体、参数类型和返回值语义在 `.so` 中，不在 ABC 内。
-- **控制流**：多分支 switch（含分组 case、enum/常量标签）和带 try 包装/结果 spill/内层标签的迭代器 for-of 会从 CFG 恢复；仍无法归约的控制流、少量跨 range 拆分的 try 内 switch、生成器/异步状态机仍输出保守代码或 `unstructured ...` 注释。输出和 `abdec-report.json` 提供审计校验告警，帮助定位未初始化捕获、未解析标签/标识符、常量条件与非结构化回退。
+- **控制流**：多分支 switch（含分组 case、enum/常量标签）、带 try 包装/结果 spill/内层标签的迭代器 for-of、try-split/重试循环、guarded-try 与安全前向 goto 守卫会从 CFG 恢复或化简，不可达尾部会剪除；仍无法归约的控制流、复杂迭代器清理/异常包装、生成器/异步状态机仍输出保守代码或 `unstructured ...` 注释。输出和 `abdec-report.json` 提供审计校验告警，帮助定位未初始化捕获、未解析标签/标识符、常量条件与非结构化回退。
 - **变量名与类型**：局部名和类型从 debug info 的 live range/PC 范围恢复（支持寄存器复用、await 结果、参数、materialized 三元/循环/Phi 值）；发布包缺少 debug info 或局部表缺失时回退 `vN`/`$tN`。类型还会从赋值、字段、`new` 和分支/循环条件保守推断；方法返回类型和参数类型在元数据/返回值一致时标注，缺失或冲突时回退 `any`。新 value IR 已覆盖分支/循环 Phi、copy propagation、词法环境和 try 入口状态；异常边的精确 Phi 仍是保守近似。类型-only 的 import/interface/const 声明可能被编译器擦除，无法从 ABC 恢复。
 - **不是可编译工程**：类型、可见性、装饰器、泛型、import 关系等元数据在字节码中不完整，输出主要用于阅读、审计和二次分析。
 
