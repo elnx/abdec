@@ -287,6 +287,154 @@ func buildDebugLocals(m *abc.Method, reservedNames map[string]bool) *debugLocals
 	return out
 }
 
+// argLocalParam is one source parameter name and optional type recovered from
+// the debug local variable table.
+type argLocalParam struct {
+	name string
+	typ  string
+}
+
+// hiddenArgCount returns the number of compiler-generated leading arguments in
+// a method's argument register layout. Modern ArkTS methods reserve three:
+// register 0 is the function object, 1 the new target and 2 the receiver, so
+// source parameters start at register 3. Synthetic small fixtures have none.
+func hiddenArgCount(m *abc.Method, n int) int {
+	if n < 3 {
+		return 0
+	}
+	return 3
+}
+
+// debugHiddenBase strips a leading compiler type-code digit prefix (for
+// example 4funcObj, 0newTarget, 0this) from a debug local name.
+func debugHiddenBase(raw string) string {
+	return strings.TrimLeft(strings.TrimSpace(raw), "0123456789")
+}
+
+// isDebugHiddenArgName reports whether a debug local names one of the hidden
+// leading arguments (function object, new target or receiver), with or without
+// a leading type-code digit.
+func isDebugHiddenArgName(raw string) bool {
+	switch debugHiddenBase(raw) {
+	case "funcObj", "newTarget", "this":
+		return true
+	}
+	return false
+}
+
+// isSyntheticParamName reports whether a debug argument name is compiler
+// scaffolding for an ArkTS builder lambda or template constructor rather than
+// a source parameter.
+func isSyntheticParamName(m *abc.Method, raw string) bool {
+	name := strings.TrimSpace(raw)
+	if methodIsLambda(m) {
+		switch name {
+		case "elmtId", "isInitialRender", "paramsLambda", "__localStorage", "extraInfo", "parent":
+			return true
+		}
+	}
+	if m != nil && m.IsConstructor() {
+		switch name {
+		case "__localStorage", "elmtId", "paramsLambda", "extraInfo":
+			return true
+		}
+	}
+	return false
+}
+
+// readArgLocals recovers source parameter names and types for the argument
+// registers [hidden, NumArgs) from DebugInfo.Locals. It is live-range aware:
+// split ranges that agree on one name merge, while a register that carries
+// multiple names (including disjoint reuse), an invalid/hidden/reserved name,
+// or a name colliding with reserved or another parameter is rejected. ok is
+// false when any source register cannot be named safely.
+func readArgLocals(m *abc.Method, hidden int, reserved map[string]bool) ([]argLocalParam, bool) {
+	if m == nil || m.Code == nil {
+		return nil, false
+	}
+	n := int(m.Code.NumArgs)
+	if hidden < 0 || hidden > n {
+		return nil, false
+	}
+	count := n - hidden
+	if count == 0 {
+		return []argLocalParam{}, true
+	}
+	if m.DebugInfo == nil {
+		return nil, false
+	}
+	type regBinding struct {
+		names map[string]bool
+		types map[string]bool
+		bad   bool
+	}
+	bindings := make([]*regBinding, count)
+	for _, lv := range m.DebugInfo.Locals {
+		r := int(lv.Register)
+		if r < hidden || r >= n {
+			continue
+		}
+		raw := strings.TrimSpace(lv.Name)
+		if raw == "" {
+			continue
+		}
+		idx := r - hidden
+		b := bindings[idx]
+		if b == nil {
+			b = &regBinding{names: map[string]bool{}, types: map[string]bool{}}
+			bindings[idx] = b
+		}
+		if b.bad {
+			continue
+		}
+		if isDebugHiddenArgName(raw) || isSyntheticParamName(m, raw) {
+			b.bad = true
+			continue
+		}
+		name := raw
+		if !validIdent(name) || strings.HasPrefix(name, "$") || isReservedWord(name) ||
+			name == "args" || name == "arguments" || name == "exports" || name == "globalThis" ||
+			registerName(m, name) || (reserved != nil && reserved[name]) {
+			b.bad = true
+			continue
+		}
+		b.names[name] = true
+		if len(b.names) > 1 {
+			// Disjoint or overlapping reuse of one register by different
+			// source variables is ambiguous for a single parameter slot.
+			b.bad = true
+			continue
+		}
+		if typ := sanitizeDebugType(lv.Type); typ != "" {
+			b.types[typ] = true
+		}
+	}
+	out := make([]argLocalParam, count)
+	used := make(map[string]bool, count)
+	for i := range count {
+		b := bindings[i]
+		if b == nil || b.bad || len(b.names) != 1 {
+			return nil, false
+		}
+		var name string
+		for candidate := range b.names {
+			name = candidate
+		}
+		if used[name] {
+			return nil, false
+		}
+		used[name] = true
+		typ := ""
+		if len(b.types) == 1 {
+			for candidate := range b.types {
+				typ = candidate
+			}
+		}
+		out[i] = argLocalParam{name: name, typ: typ}
+	}
+	return out, true
+}
+
 // debugNameSafe reports whether a sanitized debug name can be emitted without
 // colliding with another binding of the method. params and reservedNames hold
 // the sanitized parameter and module-binding names.

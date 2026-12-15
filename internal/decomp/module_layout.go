@@ -570,7 +570,8 @@ func renderModuleFunction(b *strings.Builder, f *abc.File, m *abc.Method, name s
 	if exported {
 		prefix = "export "
 	}
-	fmt.Fprintf(b, "%s%sfunction %s(...args: any[]): %s {\n", prefix, async, name, ret)
-	renderMethodBody(b, f, m, cache)
+	rewrite := cachedBodyRewrite(m, cache.get(f, m))
+	fmt.Fprintf(b, "%s%sfunction %s(%s): %s {\n", prefix, async, name, rewrite.paramList(), ret)
+	renderMethodBodyWithRewrite(b, f, m, cache, nil, rewrite)
 	b.WriteString("}\n\n")
 }

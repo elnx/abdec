@@ -51,9 +51,10 @@ type sourceGroup struct {
 }
 
 type methodEntry struct {
-	res   *Result
-	err   error
-	types *methodTypes
+	res     *Result
+	err     error
+	types   *methodTypes
+	rewrite *bodyRewrite
 }
 
 type methodCache struct {
@@ -77,6 +78,8 @@ func (c *methodCache) get(f *abc.File, m *abc.Method) *methodEntry {
 	if r != nil {
 		mt := inferMethodTypes(f, m, r.Stmts, r.Decls)
 		e.types = &mt
+		w := planBodyRewrite(m, r)
+		e.rewrite = &w
 	}
 	c.mu.Lock()
 	if old, ok := c.m[m]; ok {
@@ -98,6 +101,18 @@ func methodTypesForEntry(f *abc.File, m *abc.Method, e *methodEntry) methodTypes
 		return *e.types
 	}
 	return inferMethodTypes(f, m, e.res.Stmts, e.res.Decls)
+}
+
+// cachedBodyRewrite returns the source-level rewrite for m, computing it on
+// demand for tests that insert a manual Result into the cache.
+func cachedBodyRewrite(m *abc.Method, e *methodEntry) bodyRewrite {
+	if e != nil && e.rewrite != nil {
+		return *e.rewrite
+	}
+	if e == nil || e.res == nil {
+		return bodyRewrite{skipArg: -1}
+	}
+	return planBodyRewrite(m, e.res)
 }
 
 // prewarmMethods decompiles a group's methods with a global concurrency
@@ -268,8 +283,9 @@ func buildGroup(f *abc.File, g *sourceGroup, abcName string, sem chan struct{}, 
 			}
 			mt := methodTypesForEntry(f, m, cache.get(f, m))
 			ret := methodReturnAnnotation(f, m, cache, mt)
-			fmt.Fprintf(&body, "%sfunction %s(...args: any[]): %s {\n", async, name, ret)
-			renderMethodBody(&body, f, m, cache)
+			rewrite := cachedBodyRewrite(m, cache.get(f, m))
+			fmt.Fprintf(&body, "%sfunction %s(%s): %s {\n", async, name, rewrite.paramList(), ret)
+			renderMethodBodyWithRewrite(&body, f, m, cache, nil, rewrite)
 			body.WriteString("}\n\n")
 		}
 	}
@@ -724,29 +740,32 @@ func renderClass(b *strings.Builder, f *abc.File, c *abc.Class, seen map[string]
 			continue
 		}
 		stats.methods++
-		if e := cache.get(f, m); e.res != nil && e.res.IR {
+		e := cache.get(f, m)
+		if e.res != nil && e.res.IR {
 			stats.irMethods++
 		}
+		rewrite := cachedBodyRewrite(m, e)
+		params := rewrite.paramList()
 		ctor := m.IsConstructor() || mn == "constructor"
 		if ctor {
-			fmt.Fprintf(b, "  %sconstructor(...args: any[]) {\n", accessModifier(m.AccessFlags))
+			fmt.Fprintf(b, "  %sconstructor(%s) {\n", accessModifier(m.AccessFlags), params)
 			if plan != nil && plan.ctorFilter[m] {
-				renderMethodBodyWithFilter(b, f, m, cache, filterArkUIConstructorStmts)
+				renderMethodBodyWithRewrite(b, f, m, cache, filterArkUIConstructorStmts, rewrite)
 			} else {
-				renderMethodBody(b, f, m, cache)
+				renderMethodBodyWithRewrite(b, f, m, cache, nil, rewrite)
 			}
 			b.WriteString("  }\n\n")
 			continue
 		}
 		mods := methodModifiers(m, methodHasAwait(f, m, cache))
-		mt := methodTypesForEntry(f, m, cache.get(f, m))
+		mt := methodTypesForEntry(f, m, e)
 		ret := methodReturnAnnotation(f, m, cache, mt)
 		if m.Code == nil && m.AccessFlags&accessAbstract != 0 {
-			fmt.Fprintf(b, "  %s%s(...args: any[]): %s;\n\n", mods, mn, ret)
+			fmt.Fprintf(b, "  %s%s(%s): %s;\n\n", mods, mn, params, ret)
 			continue
 		}
-		fmt.Fprintf(b, "  %s%s(...args: any[]): %s {\n", mods, mn, ret)
-		renderMethodBody(b, f, m, cache)
+		fmt.Fprintf(b, "  %s%s(%s): %s {\n", mods, mn, params, ret)
+		renderMethodBodyWithRewrite(b, f, m, cache, nil, rewrite)
 		b.WriteString("  }\n\n")
 	}
 	b.WriteString("}\n\n")
@@ -1056,6 +1075,14 @@ func renderMethodBody(b *strings.Builder, f *abc.File, m *abc.Method, cache *met
 // constructor scaffolding while keeping user statements.
 func renderMethodBodyWithFilter(b *strings.Builder, f *abc.File, m *abc.Method, cache *methodCache, filter func([]Stmt) []Stmt) {
 	e := cache.get(f, m)
+	renderMethodBodyWithRewrite(b, f, m, cache, filter, cachedBodyRewrite(m, e))
+}
+
+// renderMethodBodyWithRewrite renders the method body using a precomputed
+// rewrite, so the signature writer and the body renderer agree on whether
+// source parameters replaced the synthetic args prologue.
+func renderMethodBodyWithRewrite(b *strings.Builder, f *abc.File, m *abc.Method, cache *methodCache, filter func([]Stmt) []Stmt, rewrite bodyRewrite) {
+	e := cache.get(f, m)
 	if e.err != nil {
 		fmt.Fprintf(b, "    // decompilation failed: %v\n", e.err)
 		return
@@ -1068,7 +1095,6 @@ func renderMethodBodyWithFilter(b *strings.Builder, f *abc.File, m *abc.Method, 
 	// Source-level adjustments (hidden receiver, debug parameter names) are
 	// applied to a copy-on-write tree so the cached Result stays pristine and
 	// repeated rendering produces identical output.
-	rewrite := planBodyRewrite(m, r)
 	baseStmts := r.Stmts
 	if len(rewrite.aliases) > 0 {
 		baseStmts = dropReceiverAliasStmts(baseStmts, rewrite.aliases)
@@ -1083,40 +1109,46 @@ func renderMethodBodyWithFilter(b *strings.Builder, f *abc.File, m *abc.Method, 
 		b.WriteString(comment)
 		b.WriteByte('\n')
 	}
-	// ArkTS passes arguments in the argument registers a0..a(N-1), so bind
-	// the ones the rendered body reads to the variadic parameter list. An
-	// alias no statement references is dropped: it only documents the arity.
-	// The inferred receiver is rendered as this instead of being bound. Decls
-	// may already contain some aN names; those are skipped to avoid duplicate
+	// ArkTS passes arguments in the argument registers a0..a(N-1). When the
+	// signature renders recovered source parameters, those bindings already
+	// exist and no prologue is emitted. Otherwise bind the arguments the
+	// rendered body reads to the variadic parameter list. An alias no
+	// statement references is dropped: it only documents the arity. The
+	// inferred receiver is rendered as this instead of being bound. Decls may
+	// already contain some aN names; those are skipped to avoid duplicate
 	// lets.
 	argNames := map[string]bool{}
 	if m.Code != nil && m.Code.NumArgs > 0 {
 		n := int(m.Code.NumArgs)
-		read := referencedNames(stmts)
-		var binds []string
 		for i := range n {
-			orig := argVarName(i)
-			argNames[orig] = true
-			if i == rewrite.skipArg {
-				continue
-			}
-			name := orig
-			if renamed, ok := rewrite.renames[orig]; ok {
-				name = renamed
-			}
-			if !read[name] {
-				continue
-			}
-			if i < len(mt.Params) && mt.Params[i] != "" {
-				binds = append(binds, fmt.Sprintf("%s: %s = args[%d]", name, mt.Params[i], i))
-			} else {
-				binds = append(binds, fmt.Sprintf("%s = args[%d]", name, i))
-			}
+			argNames[argVarName(i)] = true
 		}
-		if len(binds) > 0 {
-			b.WriteString("    let ")
-			b.WriteString(strings.Join(binds, ", "))
-			b.WriteString(";\n")
+		if !rewrite.realParams {
+			read := referencedNames(stmts)
+			var binds []string
+			for i := range n {
+				orig := argVarName(i)
+				if i == rewrite.skipArg {
+					continue
+				}
+				name := orig
+				if renamed, ok := rewrite.renames[orig]; ok {
+					name = renamed
+				}
+				if !read[name] {
+					continue
+				}
+				if i < len(mt.Params) && mt.Params[i] != "" {
+					binds = append(binds, fmt.Sprintf("%s: %s = args[%d]", name, mt.Params[i], i))
+				} else {
+					binds = append(binds, fmt.Sprintf("%s = args[%d]", name, i))
+				}
+			}
+			if len(binds) > 0 {
+				b.WriteString("    let ")
+				b.WriteString(strings.Join(binds, ", "))
+				b.WriteString(";\n")
+			}
 		}
 	}
 	var locals []string

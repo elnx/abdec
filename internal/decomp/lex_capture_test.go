@@ -9,9 +9,9 @@ import (
 )
 
 // TestCollidingCaptureAliasCoexistsWithTargetArgument renders a lambda that
-// both reads a colliding outer capture and accesses its own a3 argument. The
-// receiver rewrite turns the target's a3 into this, while the captured value
-// keeps its distinct alias.
+// both reads a colliding outer capture and accesses its own a3 user argument.
+// Lambdas capture this lexically, so a3 stays a user argument while the
+// captured value keeps its distinct alias.
 func TestCollidingCaptureAliasCoexistsWithTargetArgument(t *testing.T) {
 	outer := lexConcat(lexNewEnv(1), lexLda(8), lexStLexVar(0, 0), lexDefineFunc(3), lexRet())
 	inner := lexConcat(
@@ -40,19 +40,14 @@ func TestCollidingCaptureAliasCoexistsWithTargetArgument(t *testing.T) {
 	if !strings.Contains(out, "let $capture_a3: any;") {
 		t.Fatalf("missing capture alias declaration:\n%s", out)
 	}
-	if !strings.Contains(out, "this.other") {
-		t.Fatalf("target receiver was not rewritten to this:\n%s", out)
+	if !strings.Contains(out, "a3.other") {
+		t.Fatalf("target user argument a3 was not preserved:\n%s", out)
 	}
-	if !strings.Contains(out, "$capture_a3(this.other)") {
+	if !strings.Contains(out, "$capture_a3(a3.other)") {
 		t.Fatalf("capture read did not use its alias:\n%s", out)
 	}
-	if strings.Contains(out, "this(") || strings.Contains(out, "args[3]") {
-		t.Fatalf("colliding capture used the receiver binding:\n%s", out)
-	}
-	for _, tok := range identTokens(out) {
-		if tok == "a3" {
-			t.Fatalf("bare target argument a3 leaked into rendered body:\n%s", out)
-		}
+	if strings.Contains(out, "this") || strings.Contains(out, "this(") {
+		t.Fatalf("lambda user argument was rewritten to this:\n%s", out)
 	}
 }
 
@@ -711,10 +706,10 @@ func TestUnnamedCaptureAliasNeverBecomesReceiver(t *testing.T) {
 	if !strings.Contains(out, "let "+alias+": any;") {
 		t.Fatalf("missing explicit slot alias declaration:\n%s", out)
 	}
-	if !strings.Contains(out, alias+"(this.other)") {
-		t.Fatalf("alias was not used distinctly from this:\n%s", out)
+	if !strings.Contains(out, alias+"(a3.other)") {
+		t.Fatalf("alias was not used distinctly from the user argument:\n%s", out)
 	}
-	if strings.Contains(out, "this(") || strings.Contains(out, "$lex") {
+	if strings.Contains(out, "this") || strings.Contains(out, "this(") || strings.Contains(out, "$lex") {
 		t.Fatalf("unnamed capture leaked into receiver or placeholder:\n%s", out)
 	}
 }

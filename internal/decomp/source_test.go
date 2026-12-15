@@ -261,13 +261,13 @@ func TestMethodReferenceMatchesDefinition(t *testing.T) {
 		t.Fatalf("files = %d, want 1", len(files))
 	}
 	src := string(files[0].Content)
-	if !strings.Contains(src, "export function run(...args: any[]): any {") {
+	if !strings.Contains(src, "export function run(): any {") {
 		t.Fatalf("named function definition missing:\n%s", src)
 	}
 	if !strings.Contains(src, "function makeAdder(...args: any[]): any {") {
 		t.Fatalf("top-level helper definition missing:\n%s", src)
 	}
-	if !strings.Contains(src, "function add(...args: any[]): number {") {
+	if !strings.Contains(src, "function add(x: any): number {") {
 		t.Fatalf("reachable top-level lambda missing:\n%s", src)
 	}
 	if strings.Contains(src, "class closure") {
@@ -496,16 +496,31 @@ func TestRenderClassModifiers(t *testing.T) {
 // propExpr builds obj.name for receiver-inference tests.
 func propExpr(obj, name string) Expr { return &Prop{Obj: varExpr(obj), Name: name} }
 
-func TestInferReceiverPropertyAccessBeatsOperands(t *testing.T) {
+func TestInferReceiverIgnoresUserArgumentPropertyAccess(t *testing.T) {
+	// a3 is a user parameter in the fixed three-hidden layout, even when it
+	// is used as a property object. The hidden receiver slot a2 has no
+	// property use here, so no receiver is inferred.
 	m := &abc.Method{Name: "run", Code: &abc.Code{NumArgs: 4}}
 	stmts := []Stmt{
 		&ExprStmt{Value: &Bin{Op: "+", L: varExpr("a1"), R: varExpr("a0")}},
 		&ExprStmt{Value: &Bin{Op: "+", L: varExpr("a1"), R: varExpr("a2")}},
 		&Assign{Target: propExpr("a3", "title"), Value: varExpr("a1")},
 	}
-	recv, ok := inferReceiver(m, stmts, 4, rawIdentRefs(stmts))
-	if !ok || recv != 3 {
-		t.Fatalf("receiver = %d, %v; want 3, true", recv, ok)
+	if recv, ok := inferReceiver(m, stmts, 4, rawIdentRefs(stmts)); ok {
+		t.Fatalf("receiver = %d; want none for user argument a3", recv)
+	}
+}
+
+func TestInferReceiverClassMethodUsesHiddenSlotA2(t *testing.T) {
+	m := &abc.Method{Name: "#~@0>#run", Code: &abc.Code{NumArgs: 5}}
+	stmts := []Stmt{
+		&ExprStmt{Value: propExpr("a2", "x")},
+		&ExprStmt{Value: propExpr("a3", "left")},
+		&ExprStmt{Value: propExpr("a4", "right")},
+	}
+	recv, ok := inferReceiver(m, stmts, 5, rawIdentRefs(stmts))
+	if !ok || recv != 2 {
+		t.Fatalf("receiver = %d, %v; want 2, true", recv, ok)
 	}
 }
 
@@ -902,5 +917,224 @@ func TestMethodRefNameConstructorUsesClass(t *testing.T) {
 		if got := methodRefName(f, m); got != "ProbeRunner" {
 			t.Fatalf("constructor reference = %q, want %q", got, "ProbeRunner")
 		}
+	}
+}
+
+func TestInferReceiverTopLevelFunctionPropertyParams(t *testing.T) {
+	m := &abc.Method{
+		Name: "#*#textResponse",
+		Code: &abc.Code{NumArgs: 5},
+		DebugInfo: &abc.DebugInfo{Locals: []abc.LocalVariable{
+			{Name: "4funcObj", Register: 0},
+			{Name: "0newTarget", Register: 1},
+			{Name: "0this", Register: 2},
+			{Name: "d", Register: 3},
+			{Name: "e", Register: 4},
+		}},
+	}
+	stmts := []Stmt{
+		&Return{Value: &Bin{Op: "+", L: propExpr("a3", "x"), R: propExpr("a4", "length")}},
+	}
+	if recv, ok := inferReceiver(m, stmts, 5, rawIdentRefs(stmts)); ok {
+		t.Fatalf("receiver = %d; want none for top-level function user params", recv)
+	}
+	w := planBodyRewrite(m, &Result{Stmts: stmts})
+	if w.skipArg != -1 || w.renames["a3"] != "d" || w.renames["a4"] != "e" {
+		t.Fatalf("rewrite = %+v; want d/e params and no receiver", w)
+	}
+	if w.renames["a3"] == "this" || w.renames["a4"] == "this" {
+		t.Fatalf("user parameters were renamed to this: %+v", w.renames)
+	}
+}
+
+func TestInferReceiverSkipsTopLevelAndLambdaMethods(t *testing.T) {
+	names := []string{"#*#textResponse", "#*@1**#", "$lambda", "$lambda_3", "func_main_0", "#~@0>#static_initializer"}
+	for _, name := range names {
+		t.Run(name, func(t *testing.T) {
+			m := &abc.Method{Name: name, Code: &abc.Code{NumArgs: 4}}
+			stmts := []Stmt{
+				&ExprStmt{Value: propExpr("a2", "x")},
+				&ExprStmt{Value: propExpr("a3", "y")},
+			}
+			if recv, ok := inferReceiver(m, stmts, 4, rawIdentRefs(stmts)); ok {
+				t.Fatalf("receiver = %d; want none for %s", recv, name)
+			}
+		})
+	}
+}
+
+func TestInferReceiverConstructorUsesHiddenA2(t *testing.T) {
+	m := &abc.Method{Name: "#~@0=#Widget", Code: &abc.Code{NumArgs: 4}}
+	stmts := []Stmt{&Assign{Target: propExpr("a2", "ready"), Value: boolExpr(true)}}
+	recv, ok := inferReceiver(m, stmts, 4, rawIdentRefs(stmts))
+	if !ok || recv != 2 {
+		t.Fatalf("receiver = %d, %v; want 2, true", recv, ok)
+	}
+}
+
+func TestRenderTopLevelFunctionUsesDebugParamNames(t *testing.T) {
+	m := &abc.Method{
+		ID:   0x61,
+		Name: "#*#textResponse",
+		Code: &abc.Code{NumVRegs: 12, NumArgs: 5},
+		DebugInfo: &abc.DebugInfo{Locals: []abc.LocalVariable{
+			{Name: "4funcObj", Register: 0, StartPC: 10},
+			{Name: "0newTarget", Register: 1, StartPC: 10},
+			{Name: "0this", Register: 2, StartPC: 10},
+			{Name: "contentType", Type: "string", Register: 3, StartPC: 10},
+			{Name: "body", Type: "", Register: 4, StartPC: 10},
+		}},
+	}
+	for _, ir := range []bool{false, true} {
+		t.Run(map[bool]string{false: "legacy", true: "ir"}[ir], func(t *testing.T) {
+			cache := newMethodCache()
+			cache.m[m] = &methodEntry{res: &Result{IR: ir, Stmts: []Stmt{
+				&Return{Value: &Bin{Op: "+", L: propExpr("a3", "type"), R: propExpr("a4", "length")}},
+			}}}
+			var b strings.Builder
+			renderModuleFunction(&b, nil, m, "textResponse", false, cache, &groupBuild{})
+			got := b.String()
+			for _, want := range []string{
+				"function textResponse(contentType: string, body: any): number {\n",
+				"    return contentType.type + body.length;\n",
+			} {
+				if !strings.Contains(got, want) {
+					t.Fatalf("missing %q:\n%s", want, got)
+				}
+			}
+			for _, dropped := range []string{"let a3", "let a4", "this"} {
+				if strings.Contains(got, dropped) {
+					t.Fatalf("unexpected %q in rendered output:\n%s", dropped, got)
+				}
+			}
+		})
+	}
+}
+
+func TestRenderClassConstructorUsesDebugParamNames(t *testing.T) {
+	c := &abc.Class{ID: 0x50, Name: "Widget"}
+	m := &abc.Method{
+		ID:      0x51,
+		ClassID: 0x50,
+		Name:    "#~@0=#Widget",
+		Code:    &abc.Code{NumVRegs: 8, NumArgs: 4},
+		DebugInfo: &abc.DebugInfo{Locals: []abc.LocalVariable{
+			{Name: "4funcObj", Register: 0},
+			{Name: "4newTarget", Register: 1},
+			{Name: "this", Register: 2},
+			{Name: "value", Type: "number", Register: 3},
+		}},
+	}
+	c.Methods = []*abc.Method{m}
+	f := &abc.File{Frozen: true, Classes: []*abc.Class{c}, ClassByID: map[uint32]*abc.Class{c.ID: c}}
+	cache := newMethodCache()
+	cache.m[m] = &methodEntry{res: &Result{Stmts: []Stmt{
+		&Assign{Target: propExpr("this", "value"), Value: varExpr("a3")},
+		&Return{Value: varExpr("this")},
+	}}}
+	var b strings.Builder
+	renderClass(&b, f, c, map[string]int{}, cache, &groupBuild{})
+	got := b.String()
+	for _, want := range []string{
+		"  constructor(value: number) {\n",
+		"    this.value = value;\n",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "let a3") {
+		t.Fatalf("constructor kept argument alias:\n%s", got)
+	}
+}
+
+func TestRenderMethodBodyFallsBackOnPartialParamNames(t *testing.T) {
+	m := &abc.Method{
+		Name: "run",
+		Code: &abc.Code{NumVRegs: 10, NumArgs: 5},
+		DebugInfo: &abc.DebugInfo{Locals: []abc.LocalVariable{
+			{Name: "4funcObj", Register: 0},
+			{Name: "4newTarget", Register: 1},
+			{Name: "this", Register: 2},
+			{Name: "data", Register: 3},
+		}},
+	}
+	res := &Result{Stmts: []Stmt{
+		&Return{Value: &Bin{Op: "+", L: varExpr("a3"), R: varExpr("a4")}},
+	}}
+	w := planBodyRewrite(m, res)
+	if w.realParams || w.params != nil {
+		t.Fatalf("partial debug params must fall back: %+v", w)
+	}
+	cache := newMethodCache()
+	cache.m[m] = &methodEntry{res: res}
+	var b strings.Builder
+	renderMethodBody(&b, nil, m, cache)
+	want := "    let a3 = args[3], a4 = args[4];\n    return a3 + a4;\n"
+	if b.String() != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", b.String(), want)
+	}
+}
+
+func TestRenderMethodBodyFallsBackOnParamNameCollision(t *testing.T) {
+	m := &abc.Method{
+		Name: "#*#textResponse",
+		Code: &abc.Code{NumVRegs: 10, NumArgs: 4},
+		DebugInfo: &abc.DebugInfo{Locals: []abc.LocalVariable{
+			{Name: "4funcObj", Register: 0},
+			{Name: "4newTarget", Register: 1},
+			{Name: "this", Register: 2},
+			{Name: "data", Register: 3},
+		}},
+	}
+	res := &Result{Stmts: []Stmt{
+		&Return{Value: &Bin{Op: "+", L: varExpr("a3"), R: varExpr("data")}},
+	}}
+	w := planBodyRewrite(m, res)
+	if w.realParams {
+		t.Fatalf("parameter colliding with body binding must fall back: %+v", w)
+	}
+	cache := newMethodCache()
+	cache.m[m] = &methodEntry{res: res}
+	var b strings.Builder
+	renderMethodBody(&b, nil, m, cache)
+	want := "    let a3 = args[3];\n    return a3 + data;\n"
+	if b.String() != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", b.String(), want)
+	}
+}
+
+func TestPlanBodyRewriteIgnoresSyntheticArkUIParams(t *testing.T) {
+	ctor := &abc.Method{
+		Name: "#~@0=#Index",
+		Code: &abc.Code{NumVRegs: 20, NumArgs: 9},
+		DebugInfo: &abc.DebugInfo{Locals: []abc.LocalVariable{
+			{Name: "4funcObj", Register: 0},
+			{Name: "4newTarget", Register: 1},
+			{Name: "this", Register: 2},
+			{Name: "parent", Register: 3},
+			{Name: "params", Register: 4},
+			{Name: "__localStorage", Register: 5},
+			{Name: "elmtId", Register: 6},
+			{Name: "paramsLambda", Register: 7},
+			{Name: "extraInfo", Register: 8},
+		}},
+	}
+	if w := planBodyRewrite(ctor, &Result{Stmts: []Stmt{&Return{Value: varExpr("this")}}}); w.realParams {
+		t.Fatalf("synthetic ArkUI constructor params were rendered as source params: %+v", w)
+	}
+	builder := &abc.Method{
+		Name: "#~@0>@2*#",
+		Code: &abc.Code{NumVRegs: 10, NumArgs: 5},
+		DebugInfo: &abc.DebugInfo{Locals: []abc.LocalVariable{
+			{Name: "4funcObj", Register: 0},
+			{Name: "0newTarget", Register: 1},
+			{Name: "0this", Register: 2},
+			{Name: "elmtId", Register: 3},
+			{Name: "isInitialRender", Register: 4},
+		}},
+	}
+	if w := planBodyRewrite(builder, &Result{Stmts: []Stmt{&Return{}}}); w.realParams {
+		t.Fatalf("ArkUI builder hidden params were rendered as source params: %+v", w)
 	}
 }

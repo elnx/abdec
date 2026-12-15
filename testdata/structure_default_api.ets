@@ -4,32 +4,32 @@
 
 // record: L_GLOBAL; (0x1e8)
 export class _GLOBAL {
-  create(...args: any[]): BetaModel {
+  create(): BetaModel {
     // source: structure_beta.ts:14
     return new BetaModel();
   }
 
-  format(...args: any[]): any {
+  format(): any {
     // source: structure_beta.ts:10
     return this.title;
   }
 
-  summary(...args: any[]): any {
+  summary(): any {
     // source: structure_beta.ts:26
     return this.title;
   }
 
-  category(...args: any[]): string {
+  category(): string {
     // source: structure_beta.ts:30
     return "model";
   }
 
-  nickname(...args: any[]): any {
+  nickname(): any {
     // source: structure_beta.ts:18
     return this.title;
   }
 
-  BetaModel(...args: any[]): any {
+  BetaModel(): any {
     // source: structure_beta.ts:7
     this.title = "beta";
     return this;
@@ -50,7 +50,7 @@ export class _GLOBAL {
 
 }
 
-function $moduleMain(...args: any[]): any {
+function $moduleMain(): any {
     // source: structure_beta.ts:6
     let $module: any;
     $module[1] = betaHelper;

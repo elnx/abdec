@@ -22,6 +22,29 @@ type bodyRewrite struct {
 	// aliases are lexical/capture cells that hold the receiver argument and are
 	// rendered as this. Their declaration and top-level init are dropped.
 	aliases map[string]bool
+	// realParams reports that the method signature renders recovered source
+	// parameters and the body must not emit the synthetic args alias prologue.
+	realParams bool
+	// params are the recovered source parameters in declaration order.
+	params []argLocalParam
+}
+
+// paramList renders the method's parameter list. When no full set of source
+// parameter names was recovered it keeps the variadic args signature that the
+// body prologue binds from.
+func (w bodyRewrite) paramList() string {
+	if !w.realParams {
+		return "...args: any[]"
+	}
+	parts := make([]string, len(w.params))
+	for i, p := range w.params {
+		typ := p.typ
+		if typ == "" {
+			typ = "any"
+		}
+		parts[i] = p.name + ": " + typ
+	}
+	return strings.Join(parts, ", ")
 }
 
 // planBodyRewrite infers the hidden receiver and resolves source parameter
@@ -54,7 +77,47 @@ func planBodyRewrite(m *abc.Method, r *Result) bodyRewrite {
 			}
 		}
 	}
-	if recv < 0 && !hasParams {
+	hidden := hiddenArgCount(m, n)
+	var realParams []argLocalParam
+	useReal := false
+	if !hasParams && n >= 3 && hidden == 3 {
+		reserved := paramReservedNames(m, r)
+		if bindings, ok := readArgLocals(m, hidden, reserved); ok {
+			safe := true
+			for i := hidden; i < n; i++ {
+				if raw[argVarName(i)] {
+					// Raw text renders verbatim, so this argument cannot be
+					// moved into a named signature parameter.
+					safe = false
+					break
+				}
+			}
+			var refs map[string]bool
+			if safe {
+				refs = referencedNames(r.Stmts)
+				if refs["args"] {
+					// The body itself refers to the variadic args binding.
+					safe = false
+				}
+			}
+			if safe {
+				for i := range hidden {
+					if i == recv {
+						continue
+					}
+					if refs[argVarName(i)] || raw[argVarName(i)] {
+						safe = false
+						break
+					}
+				}
+			}
+			if safe {
+				useReal = true
+				realParams = bindings
+			}
+		}
+	}
+	if recv < 0 && !hasParams && !useReal {
 		return w
 	}
 	w.renames = map[string]string{}
@@ -72,7 +135,13 @@ func planBodyRewrite(m *abc.Method, r *Result) bodyRewrite {
 			w.renames[alias] = "this"
 		}
 	}
-	if hasParams {
+	if useReal {
+		w.realParams = true
+		w.params = realParams
+		for i, p := range realParams {
+			w.renames[argVarName(hidden+i)] = p.name
+		}
+	} else if hasParams {
 		for i, name := range names {
 			if i == recv {
 				// The receiver's binding is dropped and rendered as this.
@@ -84,40 +153,140 @@ func planBodyRewrite(m *abc.Method, r *Result) bodyRewrite {
 	return w
 }
 
+// paramReservedNames lists identifiers a recovered source parameter must not
+// collide with: hoisted locals, names already referenced or declared by the
+// rendered body (including module bindings), and explicit debug parameters.
+func paramReservedNames(m *abc.Method, r *Result) map[string]bool {
+	reserved := map[string]bool{}
+	if r != nil {
+		for _, d := range r.Decls {
+			if d != "" {
+				reserved[d] = true
+			}
+		}
+		for name := range bodyIdentNames(r.Stmts) {
+			reserved[name] = true
+		}
+	}
+	if m != nil {
+		for _, p := range m.ParamNames() {
+			if strings.TrimSpace(p) == "" {
+				continue
+			}
+			reserved[p] = true
+			if sanitized := sanitizeMember(p); sanitized != "" {
+				reserved[sanitized] = true
+			}
+		}
+	}
+	return reserved
+}
+
+// bodyIdentNames collects variable reads and declarations appearing in a
+// statement tree, including verbatim raw text identifiers.
+func bodyIdentNames(stmts []Stmt) map[string]bool {
+	names := referencedNames(stmts)
+	forEachStmt(stmts, func(s Stmt) {
+		switch x := s.(type) {
+		case *Let:
+			if x.Name != "" {
+				names[x.Name] = true
+			}
+		case *Assign:
+			if v, ok := x.Target.(*Var); ok && v.Name != "" {
+				names[v.Name] = true
+			}
+		case *ForOf:
+			if x.Decl != "" {
+				names[x.Decl] = true
+			}
+		case *Try:
+			for _, c := range x.Catches {
+				if c.Param != "" {
+					names[c.Param] = true
+				}
+			}
+		}
+	})
+	return names
+}
+
 func argVarName(i int) string { return fmt.Sprintf("a%d", i) }
+
+// methodIsLambda reports whether m is a compiler-generated arrow/lambda
+// method. Arrow lambdas capture this from their lexical environment, so user
+// arguments must never be rewritten to this.
+func methodIsLambda(m *abc.Method) bool {
+	if m == nil {
+		return false
+	}
+	n := m.Name
+	if n == "$lambda" || strings.HasPrefix(n, "$lambda_") {
+		return true
+	}
+	if strings.HasPrefix(n, "#*@") {
+		return true
+	}
+	return strings.Contains(n, ">@") || strings.Contains(n, "<@")
+}
+
+// isTopLevelModuleMethod reports whether m is a top-level module function or
+// initializer with no source receiver.
+func isTopLevelModuleMethod(m *abc.Method) bool {
+	if m == nil || m.Name == "" {
+		return false
+	}
+	if methodNameSkipped(m) {
+		return true
+	}
+	switch parseModuleMethod(m).kind {
+	case moduleMethodTopNamed, moduleMethodTopAnon:
+		return true
+	}
+	return false
+}
 
 // inferReceiver picks the hidden receiver argument of a class method.
 //
-// Class methods receive compiler-generated arguments first (function object,
-// new target, then this), so `this` is usually one of a0..aN-1. Debug info
-// names the receiver register when available; otherwise the argument used most
-// often as the object of a property/index access or assignment wins, with a
-// higher argument index breaking ties. An argument invoked directly as a
-// function is never treated as the receiver, even when debug info names it
-// "this".
+// Modern ArkTS methods receive three compiler-generated arguments first
+// (function object, new target, then this), so the receiver is the hidden
+// argument a2; user parameters start at a3. Debug info names the receiver
+// register when available; otherwise the hidden receiver slot wins when it is
+// used as an object of a property/index access. User arguments are never
+// considered, and top-level module functions and lambdas (which capture this
+// lexically) have no source receiver. An argument invoked directly as a
+// function is never treated as the receiver.
 func inferReceiver(m *abc.Method, stmts []Stmt, n int, raw map[string]bool) (int, bool) {
-	if n <= 0 || m.Name == "func_main_0" {
+	if n <= 0 || isTopLevelModuleMethod(m) || methodIsLambda(m) {
 		return 0, false
 	}
 	// Constructors that already use this have the receiver in canonical form.
 	if m.IsConstructor() && stmtsUseThis(stmts) {
 		return 0, false
 	}
+	hidden := hiddenArgCount(m, n)
 	called := argDirectCallees(stmts, n)
 	if idx, ok := debugThisArg(m, n); ok {
-		if called[idx] || raw[argVarName(idx)] {
+		if idx >= n || (hidden == 3 && idx >= hidden) || called[idx] || raw[argVarName(idx)] {
 			return 0, false
 		}
 		return idx, true
 	}
 	counts := argPropertyUses(stmts, n)
 	best := -1
-	for i := range n {
-		if counts[i] == 0 || called[i] {
-			continue
+	if hidden == 3 {
+		const recvSlot = 2
+		if recvSlot < n && counts[recvSlot] > 0 && !called[recvSlot] {
+			best = recvSlot
 		}
-		if best < 0 || counts[i] >= counts[best] {
-			best = i
+	} else {
+		for i := range n {
+			if counts[i] == 0 || called[i] {
+				continue
+			}
+			if best < 0 || counts[i] >= counts[best] {
+				best = i
+			}
 		}
 	}
 	if best < 0 || raw[argVarName(best)] {
@@ -240,7 +409,10 @@ func debugThisArg(m *abc.Method, n int) (int, bool) {
 	}
 	idx := -1
 	for _, lv := range di.Locals {
-		if lv.Name != "this" || lv.Register < 0 || int(lv.Register) >= n {
+		if lv.Register < 0 || int(lv.Register) >= n {
+			continue
+		}
+		if strings.TrimSpace(lv.Name) == "" || debugHiddenBase(lv.Name) != "this" {
 			continue
 		}
 		r := int(lv.Register)
@@ -362,15 +534,21 @@ func sourceParamNames(m *abc.Method, n int, decls []string) ([]string, bool) {
 	used := make(map[string]bool, n)
 	names := make([]string, n)
 	for i, p := range params {
-		if strings.TrimSpace(p) == "" {
+		raw := strings.TrimSpace(p)
+		if raw == "" || isDebugHiddenArgName(raw) {
 			return nil, false
 		}
-		name := sanitizeMember(p)
-		if name == "$" && strings.TrimSpace(p) != "$" {
-			// Unusable name that sanitizes to the bare placeholder.
+		if raw[0] >= '0' && raw[0] <= '9' {
+			// Leading digits mark compiler-mangled hidden locals, not source
+			// parameter identifiers.
 			return nil, false
 		}
-		if !validIdent(name) || isReservedWord(name) || reserved[name] || used[name] {
+		name := sanitizeMember(raw)
+		if name == "$" || strings.HasPrefix(name, "$") {
+			// Unusable name, or a name in the decompiler's internal namespace.
+			return nil, false
+		}
+		if !validIdent(name) || isReservedWord(name) || reserved[name] || used[name] || registerName(m, name) {
 			return nil, false
 		}
 		used[name] = true

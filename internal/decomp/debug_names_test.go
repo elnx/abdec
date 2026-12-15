@@ -318,12 +318,77 @@ func TestDebugNamesInFixtureOutput(t *testing.T) {
 		t.Fatalf("files = %d, want 1", len(files))
 	}
 	src := string(files[0].Content)
-	for _, want := range []string{"let s: number = 0;", "for (i = 0; i < a4; i = Number(i) + 1) {", "return s;"} {
+	for _, want := range []string{"function sum(a: any, n: any): number {", "let s: number = 0;", "for (i = 0; i < n; i = Number(i) + 1) {", "return s;"} {
 		if !strings.Contains(src, want) {
 			t.Fatalf("rendered output missing %q:\n%s", want, src)
 		}
 	}
 	if strings.Contains(src, "return v5;") {
 		t.Fatalf("renderer kept a placeholder for a named register:\n%s", src)
+	}
+}
+
+func TestReadArgLocalsRecoversNamesAndTypes(t *testing.T) {
+	m := debugMethod(8, 5, nil,
+		local("4funcObj", "any", 0, 10, 50),
+		local("0newTarget", "any", 1, 10, 50),
+		local("0this", "any", 2, 10, 50),
+		local("count", "number", 3, 10, 20),
+		local("count", "number", 3, 20, 50),
+		local("name", "", 4, 10, 50),
+	)
+	got, ok := readArgLocals(m, 3, nil)
+	if !ok || len(got) != 2 {
+		t.Fatalf("readArgLocals = %+v, %v; want 2 params", got, ok)
+	}
+	if got[0].name != "count" || got[0].typ != "number" {
+		t.Fatalf("param 0 = %+v; want count:number", got[0])
+	}
+	if got[1].name != "name" || got[1].typ != "" {
+		t.Fatalf("param 1 = %+v; want name with absent type", got[1])
+	}
+}
+
+func TestReadArgLocalsRejectsUnsafeArguments(t *testing.T) {
+	cases := []struct {
+		name   string
+		locals []abc.LocalVariable
+		res    map[string]bool
+	}{
+		{"hidden name in arg slot", []abc.LocalVariable{local("4funcObj", "any", 3, 0, 10)}, nil},
+		{"digit prefix", []abc.LocalVariable{local("4data", "any", 3, 0, 10)}, nil},
+		{"disjoint register reuse", []abc.LocalVariable{local("data", "any", 3, 0, 10), local("other", "any", 3, 10, 20)}, nil},
+		{"invalid identifier", []abc.LocalVariable{local("a-b", "any", 3, 0, 10)}, nil},
+		{"reserved word", []abc.LocalVariable{local("class", "any", 3, 0, 10)}, nil},
+		{"internal args name", []abc.LocalVariable{local("args", "any", 3, 0, 10)}, nil},
+		{"duplicate parameter name", []abc.LocalVariable{local("x", "any", 3, 0, 10), local("x", "any", 4, 0, 10)}, nil},
+		{"module collision", []abc.LocalVariable{local("moduleName", "any", 3, 0, 10)}, map[string]bool{"moduleName": true}},
+		{"register placeholder", []abc.LocalVariable{local("a3", "any", 3, 0, 10)}, nil},
+		{"missing register", []abc.LocalVariable{local("x", "any", 3, 0, 10)}, nil},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			m := debugMethod(8, 5, nil, c.locals...)
+			if got, ok := readArgLocals(m, 3, c.res); ok {
+				t.Fatalf("readArgLocals = %+v, true; want fallback", got)
+			}
+		})
+	}
+}
+
+func TestInferReceiverRecognizesDigitPrefixedDebugThis(t *testing.T) {
+	m := &abc.Method{
+		Name: "run",
+		Code: &abc.Code{NumArgs: 3},
+		DebugInfo: &abc.DebugInfo{Locals: []abc.LocalVariable{
+			{Name: "4funcObj", Register: 0},
+			{Name: "0newTarget", Register: 1},
+			{Name: "0this", Register: 2},
+		}},
+	}
+	stmts := []Stmt{&ExprStmt{Value: propExpr("a2", "running")}}
+	recv, ok := inferReceiver(m, stmts, 3, rawIdentRefs(stmts))
+	if !ok || recv != 2 {
+		t.Fatalf("receiver = %d, %v; want 2, true", recv, ok)
 	}
 }
