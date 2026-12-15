@@ -147,6 +147,85 @@ func (d *dctx) buildCatches(reg *tryRegion, base *env, skip map[int]bool, lp *lo
 	return catches
 }
 
+// tryGuardJoin recognizes a conditional guard whose fallthrough arm is one
+// structured try statement that rejoins the branch target. ArkTS often
+// lowers "if (guard) { try { ... } catch { return; } }" with the try's
+// protected body jumping to the post-try continuation. The suspend/throw
+// blocks inside the try make ipdom unavailable for the guard, so emission
+// needs the explicit try-region proof to structure the condition instead of
+// leaving an unstructured jump before an unconditional try.
+func (d *dctx) tryGuardJoin(i, t, f, hi int) int {
+	if d == nil || d.cfg == nil || f != i+1 || t <= f || t > hi || t >= len(d.cfg.blocks) {
+		return -1
+	}
+	if !d.cfg.reachable[t] {
+		return -1
+	}
+	ti := d.pendingTryAt(f, t)
+	if ti < 0 {
+		return -1
+	}
+	reg := &d.cfg.tries[ti]
+	if reg.blockStart != f || reg.blockEnd <= f || reg.blockEnd > t {
+		return -1
+	}
+	if !d.structuredTry(reg, t) {
+		return -1
+	}
+	allowed := map[int]bool{}
+	reachesT := false
+	stack := []int{f}
+	for len(stack) > 0 {
+		x := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if x == t {
+			reachesT = true
+			continue
+		}
+		if x < f || x >= t || allowed[x] {
+			continue
+		}
+		allowed[x] = true
+		for _, s := range d.cfg.blocks[x].succ {
+			if s == t {
+				reachesT = true
+				continue
+			}
+			if s < f || s >= t {
+				return -1
+			}
+			stack = append(stack, s)
+		}
+	}
+	if !reachesT {
+		return -1
+	}
+	for _, h := range reg.catches {
+		end := d.cfg.handlerBodyEnd(h)
+		if h.start < reg.blockEnd || h.start >= t || end <= h.start || end > t {
+			return -1
+		}
+		for b := h.start; b < end; b++ {
+			if !d.cfg.reachable[b] {
+				continue
+			}
+			allowed[b] = true
+			for _, s := range d.cfg.blocks[b].succ {
+				if s == t || (s >= f && s < t) {
+					continue
+				}
+				return -1
+			}
+		}
+	}
+	for b := f; b < t; b++ {
+		if d.cfg.reachable[b] && !allowed[b] {
+			return -1
+		}
+	}
+	return t
+}
+
 // emitTryBody emits blocks [lo,hi) as the protected body of a try. Try
 // regions that begin inside the range are emitted as nested try statements
 // before the surrounding range is flattened, which keeps their handlers
@@ -355,11 +434,26 @@ func (c *cfg) handlerOnly(b, lo, hi int) bool {
 func (c *cfg) handlerBodyEnd(h tryCatch) int {
 	end := c.handlerEnd(h)
 	for b := h.start + 1; b < end; b++ {
+		if idx, ok := c.handlerAt[b]; ok && !c.handlerNestedInSpan(c.handlers[idx], h.start, b) {
+			return b
+		}
 		if c.sharedWithNormalFlow(b, h.start, end) || c.postTryContinuationPred(h, b, h.start, end) {
 			return b
 		}
 	}
 	return end
+}
+
+// handlerNestedInSpan reports whether the handler's owning try starts inside
+// [lo,limit). Such a handler belongs to a nested try emitted inside the outer
+// catch body rather than to an unrelated exception region that an inflated
+// handler span accidentally covers.
+func (c *cfg) handlerNestedInSpan(h tryCatch, lo, limit int) bool {
+	if h.tryIndex < 0 || h.tryIndex >= len(c.tries) {
+		return false
+	}
+	tr := &c.tries[h.tryIndex]
+	return tr.blockStart >= lo && tr.blockStart < limit && tr.blockEnd > tr.blockStart
 }
 
 // postTryContinuationPred reports whether block b inside a handler span is

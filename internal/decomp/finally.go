@@ -20,6 +20,7 @@ func (c *cfg) finalizerSpan(h tryCatch) (int, bool) {
 	if c == nil || catchTypeLabel(h) != "any" || h.start < 0 || h.start >= len(c.blocks) {
 		return 0, false
 	}
+	prologue := c.finalizerEntry(h)
 	end := max(c.handlerEnd(h), h.end)
 	if end <= h.start {
 		end = h.start + 1
@@ -56,10 +57,99 @@ func (c *cfg) finalizerSpan(h tryCatch) (int, bool) {
 	// after the finally clause, so keeping that block inside the extracted
 	// body would leak a synthetic goto marker and reject a valid finalizer.
 	end = c.trimFinalizerExit(h.start, end)
+	// The dispatcher only throws the pending exception or returns undefined.
+	// A trailing value-returning block reached from it is the normal
+	// continuation after the try/finally (common in async lowering, which
+	// resolves the returned promise in the shared epilogue). Keep that block
+	// outside the finalizer so structured emission emits "return ...;" after
+	// the finally clause instead of rejecting the cleanup.
+	if end > h.start+1 && returnValueBlock(c.blocks[end-1]) {
+		end--
+	}
+	if !prologue && !c.finalizerMinimalEntry(h, end) {
+		return 0, false
+	}
 	if !c.hasFinallySentinel(h.start, end) {
 		return 0, false
 	}
 	return end, true
+}
+
+// finalizerEntry reports whether the handler's own entry begins with the
+// compiler's finally completion test rather than user catch code. Real catch
+// handlers can fall through into a shared continuation block that carries the
+// dispatcher sentinels, so probing the expanded span alone would misclassify
+// them as finalizers. The dispatcher binds the pending exception and compares
+// the completion accumulator against undefined with no intervening property
+// access, call, or branch.
+func (c *cfg) finalizerEntry(h tryCatch) bool {
+	if c == nil || h.start < 0 || h.start >= len(c.blocks) {
+		return false
+	}
+	b := h.start
+	for steps := 0; steps < 4; steps++ {
+		if b < 0 || b >= len(c.blocks) {
+			return false
+		}
+		blk := c.blocks[b]
+		if len(blk.insts) == 0 {
+			return false
+		}
+		sawUndefined := false
+		for _, in := range blk.insts {
+			if in.Insn == nil {
+				return false
+			}
+			switch baseMnemonic(in.Insn.Mnemonic) {
+			case "nop":
+			case "sta", "mov", "lda":
+			case "ldundefined", "ldhole":
+				sawUndefined = true
+			case "eq", "noteq":
+				return sawUndefined
+			default:
+				return false
+			}
+		}
+		// The completion test is reached through a straight-line fallthrough
+		// (or a jump to the immediately following block). Anything else before
+		// the test is real catch logic.
+		if len(blk.succ) != 1 || blk.succ[0] <= b || blk.succ[0] > b+1 {
+			return false
+		}
+		b = blk.succ[0]
+	}
+	return false
+}
+
+// finalizerMinimalEntry accepts a short finalizer handler that reaches the
+// pending-exception check directly without the normal completion-value test.
+// Some minimal finally lowerings save the exception and run cleanup before the
+// ldhole/noteq rethrow guard; the handler entry itself (or an exception-bind
+// block immediately before it) carries that guard. Real catch handlers that
+// only fall through into a shared continuation dispatcher do not qualify.
+func (c *cfg) finalizerMinimalEntry(h tryCatch, end int) bool {
+	if c == nil || h.start < 0 || h.start >= len(c.blocks) {
+		return false
+	}
+	if c.blockIsPendingExceptionCheck(h.start, end) {
+		return true
+	}
+	blk := c.blocks[h.start]
+	if len(blk.insts) == 0 || len(blk.insts) > 2 || len(blk.succ) != 1 || blk.succ[0] != h.start+1 {
+		return false
+	}
+	for _, in := range blk.insts {
+		if in.Insn == nil {
+			return false
+		}
+		switch baseMnemonic(in.Insn.Mnemonic) {
+		case "sta", "nop":
+		default:
+			return false
+		}
+	}
+	return c.blockIsPendingExceptionCheck(h.start+1, end)
 }
 
 // trimFinalizerExit removes trailing pure-jump blocks that only exit the
@@ -177,6 +267,17 @@ func returnUndefinedBlock(b *block) bool {
 	return baseMnemonic(b.insts[len(b.insts)-1].Insn.Mnemonic) == "returnundefined"
 }
 
+func returnValueBlock(b *block) bool {
+	if len(b.insts) == 0 {
+		return false
+	}
+	last := b.insts[len(b.insts)-1]
+	if last.Insn == nil {
+		return false
+	}
+	return baseMnemonic(last.Insn.Mnemonic) == "return"
+}
+
 // hasFinallySentinel reports whether [lo,hi) contains the compiler's finally
 // dispatcher markers: the hole sentinel, the exception comparison and a
 // throw-or-return outcome. Real catch-all handlers do not clear the hole
@@ -246,11 +347,13 @@ func (d *dctx) extractFinally(reg *tryRegion, base *env) ([]Stmt, map[int]bool) 
 		saved := d.env
 		d.env = base.clone()
 		d.env.acc = varExpr("$exception")
+		bodyEnd := d.finalizerBodyEnd(h, f.end)
 		body := d.capture(func() {
-			d.emitRange(h.start, f.end, nil)
+			d.emitRange(h.start, bodyEnd, nil)
 		})
 		d.env = saved
 		body = stripFinallyList(body)
+		body = stripFinallyDeadLocals(body, d.finalizerStaleDebugNames(h, f.end))
 		if finallyBodyHasControlMarkers(body) || finallyBodyHasUnstructured(body) ||
 			finallyBodyHasException(body) || finallyBodyHasValueReturn(body) {
 			d.restoreEmitState(snap)
@@ -270,6 +373,69 @@ func (d *dctx) extractFinally(reg *tryRegion, base *env) ([]Stmt, map[int]bool) 
 		d.need["$exception"] = true
 	}
 	return out, consumed
+}
+
+// finalizerBodyEnd returns the block where the dispatcher's pending-exception
+// check begins. That check and its throw outcome are compiler bookkeeping
+// stripped from the extracted finally body; the source-level finally clause
+// already preserves pending exceptions implicitly. Ending the body before the
+// check lets the cleanup completion guard structure normally, even when the
+// check's non-throw edge jumps across an intervening catch handler to the
+// continuation after the try.
+func (d *dctx) finalizerBodyEnd(h tryCatch, end int) int {
+	n := len(d.cfg.blocks)
+	for b := h.start; b < end && b < n; b++ {
+		if d.cfg.blockIsPendingExceptionCheck(b, end) {
+			return b
+		}
+	}
+	return end
+}
+
+func (c *cfg) blockIsPendingExceptionCheck(b, end int) bool {
+	if c == nil || b < 0 || b >= len(c.blocks) {
+		return false
+	}
+	blk := c.blocks[b]
+	if len(blk.insts) == 0 {
+		return false
+	}
+	last := blk.insts[len(blk.insts)-1]
+	if last.Insn == nil || !last.Insn.Jump || !last.Insn.Cond {
+		return false
+	}
+	sawHole, sawNoteq := false, false
+	for _, in := range blk.insts {
+		if in.Insn == nil {
+			return false
+		}
+		switch baseMnemonic(in.Insn.Mnemonic) {
+		case "ldhole":
+			sawHole = true
+		case "noteq", "eq":
+			if sawHole {
+				sawNoteq = true
+			}
+		}
+	}
+	if !sawHole || !sawNoteq {
+		return false
+	}
+	// The check branches to a throw block that rethrows the pending exception.
+	for _, s := range blk.succ {
+		if s < 0 || s >= len(c.blocks) || s >= end {
+			continue
+		}
+		sb := c.blocks[s]
+		if len(sb.insts) == 0 {
+			continue
+		}
+		tail := sb.insts[len(sb.insts)-1]
+		if tail.Insn != nil && baseMnemonic(tail.Insn.Mnemonic) == "throw" {
+			return true
+		}
+	}
+	return false
 }
 
 // finallyBodyHasControlMarkers reports whether a normalized finalizer body
@@ -320,6 +486,119 @@ func finallyBodyHasValueReturn(stmts []Stmt) bool {
 		}
 	})
 	return found
+}
+
+// finalizerStaleDebugNames returns source debug local names whose live ranges
+// lie entirely outside the finalizer handler span. The compiler reuses those
+// registers as dispatcher completion scratch even though the debug info no
+// longer has the local active. Branch materialization can otherwise name pure
+// staging writebacks after the closed local (for example "f = $acc5"), which
+// leaks an undeclared accumulator or creates a bogus source assignment.
+func (d *dctx) finalizerStaleDebugNames(h tryCatch, end int) map[string]bool {
+	if d == nil || d.debug == nil || d.cfg == nil || h.start < 0 || h.start >= len(d.cfg.blocks) {
+		return nil
+	}
+	last := end - 1
+	if last >= len(d.cfg.blocks) {
+		last = len(d.cfg.blocks) - 1
+	}
+	if last < h.start {
+		last = h.start
+	}
+	lo := d.cfg.blocks[h.start].start
+	hi := d.cfg.blocks[last].end
+	live := map[string]bool{}
+	for _, ranges := range d.debug.ranges {
+		for _, rg := range ranges {
+			endPC := int(rg.end)
+			if rg.end == 0 {
+				endPC = int(^uint32(0))
+			}
+			if int(rg.start) < hi && endPC > lo {
+				live[rg.name] = true
+			}
+		}
+	}
+	stale := map[string]bool{}
+	for _, loc := range d.debug.byReg {
+		if loc.name != "" && !live[loc.name] {
+			stale[loc.name] = true
+		}
+	}
+	if len(stale) == 0 {
+		return nil
+	}
+	return stale
+}
+
+// stripFinallyDeadLocals removes pure dispatcher staging statements that were
+// named after closed debug locals or compiler registers/accumulators. A
+// side-effecting value is kept as a bare expression so cleanup calls survive.
+func stripFinallyDeadLocals(stmts []Stmt, stale map[string]bool) []Stmt {
+	if len(stale) == 0 {
+		return stmts
+	}
+	drop := func(name string) bool {
+		return compilerStagingName(name) || stale[name]
+	}
+	out := make([]Stmt, 0, len(stmts))
+	for _, s := range stmts {
+		switch x := s.(type) {
+		case *Let:
+			if drop(x.Name) && (x.Value == nil || pureExpr(x.Value)) {
+				continue
+			}
+			if drop(x.Name) && x.Value != nil {
+				out = append(out, &ExprStmt{Value: x.Value})
+				continue
+			}
+			out = append(out, x)
+		case *Assign:
+			if v, ok := x.Target.(*Var); ok && drop(v.Name) && (x.Value == nil || pureExpr(x.Value)) {
+				continue
+			}
+			if v, ok := x.Target.(*Var); ok && drop(v.Name) && x.Value != nil {
+				out = append(out, &ExprStmt{Value: x.Value})
+				continue
+			}
+			out = append(out, x)
+		case *If:
+			x.Then = stripFinallyDeadLocals(x.Then, stale)
+			x.Else = stripFinallyDeadLocals(x.Else, stale)
+			out = append(out, x)
+		case *Try:
+			x.Body = stripFinallyDeadLocals(x.Body, stale)
+			x.Catches = append([]Catch(nil), x.Catches...)
+			for i := range x.Catches {
+				x.Catches[i].Body = stripFinallyDeadLocals(x.Catches[i].Body, stale)
+			}
+			x.Finally = stripFinallyDeadLocals(x.Finally, stale)
+			out = append(out, x)
+		case *While:
+			x.Body = stripFinallyDeadLocals(x.Body, stale)
+			out = append(out, x)
+		case *DoWhile:
+			x.Body = stripFinallyDeadLocals(x.Body, stale)
+			out = append(out, x)
+		case *For:
+			x.Init = stripFinallyDeadLocals(x.Init, stale)
+			x.Post = stripFinallyDeadLocals(x.Post, stale)
+			x.Body = stripFinallyDeadLocals(x.Body, stale)
+			out = append(out, x)
+		case *ForOf:
+			x.Body = stripFinallyDeadLocals(x.Body, stale)
+			out = append(out, x)
+		case *Switch:
+			x.Cases = append([]SwitchCase(nil), x.Cases...)
+			for i := range x.Cases {
+				x.Cases[i].Body = stripFinallyDeadLocals(x.Cases[i].Body, stale)
+			}
+			out = append(out, x)
+		default:
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // stripFinallyList removes the compiler's finally bookkeeping from the

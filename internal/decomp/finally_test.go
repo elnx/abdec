@@ -291,3 +291,147 @@ func TestExceptionRethrowGuardAcceptsEitherOperandOrder(t *testing.T) {
 		t.Fatalf("stripFinallyList with reversed guard:\n%s\nwant:\n%s", got, want)
 	}
 }
+
+func TestFinalizerRejectsCatchHandlerFallingThroughToDispatcher(t *testing.T) {
+	// A real catch handler can fall into a shared continuation block that
+	// carries the finally sentinels for a later try. The handler must not be
+	// classified as a finalizer just because the expanded span contains them.
+	blocks := []*block{
+		tryLoopFlowBlock(0, []int{1},
+			isa.Inst{Insn: isa.Table[0x0061]},
+			isa.Inst{Insn: isa.Table[0x0060]},
+			isa.Inst{Insn: isa.Table[0x0042]}),
+		tryLoopFlowBlock(1, []int{3, 2},
+			isa.Inst{Insn: isa.Table[0x0070]},
+			isa.Inst{Insn: isa.Table[0x0061]},
+			isa.Inst{Insn: isa.Table[0x0060]},
+			isa.Inst{Insn: isa.Table[0x0010]},
+			isa.Inst{Insn: isa.Table[0x004f]}),
+		tryLoopFlowBlock(2, nil,
+			isa.Inst{Insn: isa.Table[0x0060]},
+			isa.Inst{Insn: isa.Table[0xfe00]}),
+		tryLoopFlowBlock(3, nil, isa.Inst{Insn: isa.Table[0x0065]}),
+		tryLoopFlowBlock(4, []int{1}, tryLoopTargetInst(0x004d, 1)),
+	}
+	c := regionTestCFG(blocks)
+	h := tryCatch{start: 0, end: 4, typeName: "any"}
+	if end, ok := c.finalizerSpan(h); ok {
+		t.Fatalf("real catch handler was classified as finalizer with span %d", end)
+	}
+}
+
+func TestFinalizerMinimalEntryAcceptsDirectHoleCheck(t *testing.T) {
+	blocks := []*block{
+		tryLoopFlowBlock(0, []int{1, 2},
+			isa.Inst{Insn: isa.Table[0x0061]},
+			isa.Inst{Insn: isa.Table[0x006d]},
+			isa.Inst{Insn: isa.Table[0x0029]},
+			isa.Inst{Insn: isa.Table[0x0070]},
+			isa.Inst{Insn: isa.Table[0x0061]},
+			isa.Inst{Insn: isa.Table[0x0060]},
+			isa.Inst{Insn: isa.Table[0x0010]},
+			isa.Inst{Insn: isa.Table[0x004f]}),
+		tryLoopFlowBlock(1, nil,
+			isa.Inst{Insn: isa.Table[0x0060]},
+			isa.Inst{Insn: isa.Table[0xfe00]}),
+		tryLoopFlowBlock(2, nil, isa.Inst{Insn: isa.Table[0x0065]}),
+	}
+	c := regionTestCFG(blocks)
+	h := tryCatch{start: 0, end: 3, typeName: "any"}
+	end, ok := c.finalizerSpan(h)
+	if !ok || end != 3 {
+		t.Fatalf("minimal finalizer = (%d,%v), want (3,true)", end, ok)
+	}
+}
+
+func TestFinalizerSpanTrimsTrailingValueReturnContinuation(t *testing.T) {
+	// Async lowering resolves the returned promise in a shared epilogue block
+	// after the pending-exception check. That value return is the normal
+	// continuation after the try/finally, not part of the finally body.
+	blocks := []*block{
+		tryLoopFlowBlock(0, []int{2, 1},
+			isa.Inst{Insn: isa.Table[0x0061]},
+			isa.Inst{Insn: isa.Table[0x0000]},
+			isa.Inst{Insn: isa.Table[0x000f]},
+			isa.Inst{Insn: isa.Table[0x004f]}),
+		tryLoopFlowBlock(1, []int{2}, isa.Inst{Insn: isa.Table[0x00d5]}),
+		tryLoopFlowBlock(2, []int{4, 3},
+			isa.Inst{Insn: isa.Table[0x0070]},
+			isa.Inst{Insn: isa.Table[0x0061]},
+			isa.Inst{Insn: isa.Table[0x0060]},
+			isa.Inst{Insn: isa.Table[0x0010]},
+			isa.Inst{Insn: isa.Table[0x004f]}),
+		tryLoopFlowBlock(3, nil,
+			isa.Inst{Insn: isa.Table[0x0060]},
+			isa.Inst{Insn: isa.Table[0xfe00]}),
+		tryLoopFlowBlock(4, nil,
+			isa.Inst{Insn: isa.Table[0x0060]},
+			isa.Inst{Insn: isa.Table[0x0064]}),
+	}
+	c := regionTestCFG(blocks)
+	h := tryCatch{start: 0, end: 5, typeName: "any"}
+	end, ok := c.finalizerSpan(h)
+	if !ok || end != 4 {
+		t.Fatalf("finalizer span = (%d,%v), want (4,true) without trailing return value", end, ok)
+	}
+}
+
+func TestStripFinallyDeadLocalsDropsAccumulatorStaging(t *testing.T) {
+	stmts := []Stmt{
+		&Assign{Target: varExpr("f"), Value: undefinedExpr()},
+		&Let{Name: "e", Decl: true, Value: undefinedExpr()},
+		&Let{Name: "$acc5", Decl: true, Value: &Bin{Op: "==", L: undefinedExpr(), R: undefinedExpr()}},
+		&If{
+			Cond: &Bin{Op: "==", L: undefinedExpr(), R: undefinedExpr()},
+			Then: []Stmt{
+				&Assign{Target: varExpr("gRunning"), Value: boolExpr(false)},
+				&Assign{Target: varExpr("f"), Value: varExpr("$acc5")},
+				&Assign{Target: varExpr("e"), Value: boolExpr(false)},
+				&Assign{Target: varExpr("$acc5"), Value: boolExpr(false)},
+			},
+		},
+	}
+	got := StmtsToString(stripFinallyDeadLocals(stripFinallyList(stmts), map[string]bool{"f": true, "e": true}))
+	if want := "gRunning = false;\n"; got != want {
+		t.Fatalf("staged finalizer = %q, want %q", got, want)
+	}
+	// A live source local keeps its assignment.
+	live := []Stmt{&Assign{Target: varExpr("active"), Value: boolExpr(false)}}
+	if out := StmtsToString(stripFinallyDeadLocals(live, map[string]bool{"f": true})); out != "active = false;\n" {
+		t.Fatalf("live assignment dropped: %q", out)
+	}
+	// A side effect staged through a dead name must stay as a bare call.
+	effect := []Stmt{&Assign{Target: varExpr("f"), Value: &Call{Callee: varExpr("close")}}}
+	if out := StmtsToString(stripFinallyDeadLocals(effect, map[string]bool{"f": true})); out != "close();\n" {
+		t.Fatalf("side effect dropped: %q", out)
+	}
+}
+
+func TestFinalizerStaleDebugNamesOnlyClosedLocals(t *testing.T) {
+	c := &cfg{blocks: []*block{
+		{start: 0, end: 10},
+		{start: 50, end: 70},
+	}}
+	d := &dctx{
+		cfg: c,
+		debug: &debugLocals{
+			byReg: map[uint32]debugLocal{
+				7: {name: "f"},
+				8: {name: "e"},
+				9: {name: "g"},
+			},
+			ranges: map[uint32][]debugRange{
+				7: {{name: "f", start: 0, end: 20}},
+				8: {{name: "e", start: 80, end: 90}},
+				9: {{name: "g", start: 40, end: 100}},
+			},
+		},
+	}
+	stale := d.finalizerStaleDebugNames(tryCatch{start: 1, end: 2, typeName: "any"}, 2)
+	if !stale["f"] || !stale["e"] {
+		t.Fatalf("closed debug locals not stale: %v", stale)
+	}
+	if stale["g"] {
+		t.Fatalf("live debug local marked stale: %v", stale)
+	}
+}

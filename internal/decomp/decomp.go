@@ -806,6 +806,11 @@ func (d *dctx) emitConditional(b *block, i, hi int, lp *loop, last isa.Inst) int
 	}
 	join := d.cfg.ipdom[i]
 	if join <= i || join > hi || join > len(d.cfg.blocks) {
+		if j := d.tryGuardJoin(i, t, f, hi); j > 0 {
+			join = j
+		}
+	}
+	if join <= i || join > hi || join > len(d.cfg.blocks) {
 		// No usable join: flushPath emits the condition and both successors.
 		return d.flushPath(cond, t, f, hi, lp)
 	}

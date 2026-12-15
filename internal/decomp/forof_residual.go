@@ -97,8 +97,235 @@ func forOfRewriteList(d *dctx, stmts []Stmt, proto *forOfProtocol, inLoop, inCat
 	prepared = forOfRecoverLabeledLoops(d, prepared, proto, after)
 	if inLoop {
 		prepared = forOfRecoverFlatList(d, prepared, proto, inLoop, prepared)
+		prepared = forOfDropRawBreakCloseGuards(prepared, proto)
+		prepared = forOfDropBreakCloseGuards(prepared, proto)
 	}
 	return forOfCleanStmtList(prepared, proto, inCatch)
+}
+
+// forOfDropRawBreakCloseGuards removes the label/goto spelling of the break
+// close guard before goto-guard simplification turns it into an if statement:
+//
+//	if (!!flag) goto $L34;
+//	// unstructured conditional jump: if (iter.return == undefined) goto block 34
+//	let $t26 = iter.return();
+//	$L34:
+//	break;
+//
+// The guard is only dropped when the skip label is defined once and targeted
+// only by this guard, the skipped block is just the close call and its
+// diagnostic, and break/continue immediately follows the label. Everything is
+// inside a loop body and the receiver is a proven iterator temporary.
+func forOfDropRawBreakCloseGuards(stmts []Stmt, proto *forOfProtocol) []Stmt {
+	drop := map[int]bool{}
+	for i := range stmts {
+		x, ok := stmts[i].(*If)
+		if !ok || len(x.Else) != 0 || len(x.Then) != 1 {
+			continue
+		}
+		g, ok := x.Then[0].(*Goto)
+		if !ok || !strings.HasPrefix(g.Name, "$L") || !forOfRawCloseSkipCond(x.Cond) {
+			continue
+		}
+		if forOfGotoCount(stmts, g.Name) != 1 || forOfLabelDefCount(stmts, g.Name) != 1 {
+			continue
+		}
+		labelIdx := -1
+		closeIdx := -1
+		bad := false
+		sawMarker := false
+		for j := i + 1; j < len(stmts); j++ {
+			if l, ok := stmts[j].(*Label); ok && l.Name == g.Name {
+				labelIdx = j
+				break
+			}
+			if c, ok := stmts[j].(*Comment); ok {
+				if strings.HasPrefix(c.Text, "unstructured conditional jump") {
+					sawMarker = true
+				}
+				continue
+			}
+			if closeIdx >= 0 {
+				bad = true
+				break
+			}
+			obj, ok := forOfCloseCallReceiver(stmts[j])
+			if !ok {
+				bad = true
+				break
+			}
+			v, ok := obj.(*Var)
+			if !ok || !proto.tempName(v.Name) {
+				bad = true
+				break
+			}
+			closeIdx = j
+		}
+		if bad || labelIdx < 0 || closeIdx < 0 || !sawMarker {
+			continue
+		}
+		next := -1
+		for j := labelIdx + 1; j < len(stmts); j++ {
+			if _, ok := stmts[j].(*Comment); ok {
+				continue
+			}
+			next = j
+			break
+		}
+		if next < 0 {
+			continue
+		}
+		switch stmts[next].(type) {
+		case *Break, *Continue:
+		default:
+			continue
+		}
+		for j := i; j <= labelIdx; j++ {
+			drop[j] = true
+		}
+	}
+	if len(drop) == 0 {
+		return stmts
+	}
+	out := make([]Stmt, 0, len(stmts)-len(drop))
+	for i, s := range stmts {
+		if !drop[i] {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func forOfRawCloseSkipCond(e Expr) bool {
+	for {
+		u, ok := e.(*Un)
+		if !ok || u.Op != "!" && u.Op != "!!" {
+			break
+		}
+		e = u.X
+	}
+	switch x := e.(type) {
+	case *Var:
+		return forLooksLikeTemp(x.Name)
+	case *Const:
+		return x.Text == "true" || x.Text == "false"
+	}
+	return false
+}
+
+// forOfDropBreakCloseGuards removes the compiler's explicit iterator-close
+// guard emitted before break/continue inside a recovered loop body:
+//
+//	if (!flag) {
+//	  // unstructured conditional jump: if (iter.return == undefined) goto block N
+//	  iter.return();
+//	}
+//	break;
+//
+// Iteration semantics already close the iterator on break/continue, so the
+// guard only duplicates that behavior. The condition must be a compiler close
+// flag or a dead literal, the branch body must contain only the close call and
+// its diagnostic, and the receiver must be a proven iterator temporary. A user
+// call to .return() or a guard followed by real work is left untouched.
+func forOfDropBreakCloseGuards(stmts []Stmt, proto *forOfProtocol) []Stmt {
+	drop := map[int]bool{}
+	for i := range stmts {
+		x, ok := stmts[i].(*If)
+		if !ok || len(x.Else) != 0 || !forOfBreakCloseGuard(x, proto) {
+			continue
+		}
+		dead := forOfDeadFalseCond(x.Cond)
+		if !dead {
+			next := -1
+			for j := i + 1; j < len(stmts); j++ {
+				if _, ok := stmts[j].(*Comment); ok {
+					continue
+				}
+				next = j
+				break
+			}
+			if next < 0 {
+				continue
+			}
+			switch stmts[next].(type) {
+			case *Break, *Continue:
+			default:
+				continue
+			}
+		}
+		drop[i] = true
+	}
+	if len(drop) == 0 {
+		return stmts
+	}
+	out := make([]Stmt, 0, len(stmts)-len(drop))
+	for i, s := range stmts {
+		if !drop[i] {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// forOfBreakCloseGuard reports whether x is the compiler's conditional close
+// guard around a single zero-argument .return() call on a proven iterator
+// temporary, accompanied by its unstructured conditional jump diagnostic.
+func forOfBreakCloseGuard(x *If, proto *forOfProtocol) bool {
+	if x == nil || len(x.Then) == 0 {
+		return false
+	}
+	if !forOfCloseFlagCond(x.Cond) && !forOfDeadFalseCond(x.Cond) {
+		return false
+	}
+	var recv Expr
+	sawMarker := false
+	for _, s := range x.Then {
+		if c, ok := s.(*Comment); ok {
+			if strings.HasPrefix(c.Text, "unstructured conditional jump") {
+				sawMarker = true
+			}
+			continue
+		}
+		obj, ok := forOfCloseCallReceiver(s)
+		if !ok {
+			return false
+		}
+		if recv != nil && exprString(recv) != exprString(obj) {
+			return false
+		}
+		recv = obj
+	}
+	if recv == nil || !sawMarker {
+		return false
+	}
+	v, ok := recv.(*Var)
+	if !ok || !proto.tempName(v.Name) {
+		return false
+	}
+	return true
+}
+
+func forOfCloseFlagCond(e Expr) bool {
+	u, ok := e.(*Un)
+	if !ok || u.Op != "!" {
+		return false
+	}
+	switch x := u.X.(type) {
+	case *Var:
+		return forLooksLikeTemp(x.Name)
+	case *Const:
+		return x.Text == "true"
+	}
+	return false
+}
+
+func forOfDeadFalseCond(e Expr) bool {
+	u, ok := e.(*Un)
+	if !ok || u.Op != "!" {
+		return false
+	}
+	c, ok := u.X.(*Const)
+	return ok && c.Text == "true"
 }
 
 // forOfRecoverMarkerLoops recovers flat iterator loops whose termination test

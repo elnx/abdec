@@ -527,3 +527,69 @@ func TestForOfStmtsKeepsFlatLoopWithUnknownInternalGoto(t *testing.T) {
 		}
 	}
 }
+
+func forOfCloseStmt(recv string) Stmt {
+	return &ExprStmt{Value: &Call{Callee: &Prop{Obj: varExpr(recv), Name: "return"}}}
+}
+
+func TestForOfDropsRawBreakCloseGuard(t *testing.T) {
+	proto := &forOfProtocol{temps: map[string]bool{"$it": true}}
+	stmts := []Stmt{
+		&If{Cond: &Un{Op: "!!", X: varExpr("v14")}, Then: []Stmt{&Goto{Name: "$L34"}}},
+		&Comment{Text: "unstructured conditional jump: if ($it.return == undefined) goto block 34"},
+		&Let{Name: "$t26", Decl: true, Value: &Call{Callee: &Prop{Obj: varExpr("$it"), Name: "return"}}},
+		&Label{Name: "$L34"},
+		&Break{},
+	}
+	got := StmtsToString(forOfDropRawBreakCloseGuards(stmts, proto))
+	if want := "break;\n"; got != want {
+		t.Fatalf("raw break close guard = %q, want %q", got, want)
+	}
+
+	// The skip label must be targeted only by this guard.
+	shared := append([]Stmt{&Goto{Name: "$L34"}}, stmts...)
+	got = StmtsToString(forOfDropRawBreakCloseGuards(shared, proto))
+	if !strings.Contains(got, "$L34:") || !strings.Contains(got, "$it.return()") {
+		t.Fatalf("shared close label guard was dropped:\n%s", got)
+	}
+
+	// A user receiver is not a proven iterator temporary.
+	user := append([]Stmt(nil), stmts...)
+	user[2] = &Let{Name: "$t26", Decl: true, Value: &Call{Callee: &Prop{Obj: varExpr("obj"), Name: "return"}}}
+	got = StmtsToString(forOfDropRawBreakCloseGuards(user, proto))
+	if !strings.Contains(got, "obj.return()") || !strings.Contains(got, "$L34:") {
+		t.Fatalf("user return call guard was dropped:\n%s", got)
+	}
+}
+
+func TestForOfDropsStructuredBreakCloseGuard(t *testing.T) {
+	proto := &forOfProtocol{temps: map[string]bool{"$it": true}}
+	stmts := []Stmt{
+		&If{
+			Cond: &Un{Op: "!", X: varExpr("v14")},
+			Then: []Stmt{
+				&Comment{Text: "unstructured conditional jump: if ($it.return == undefined) goto block 34"},
+				forOfCloseStmt("$it"),
+			},
+		},
+		&Break{},
+	}
+	if got := StmtsToString(forOfDropBreakCloseGuards(stmts, proto)); got != "break;\n" {
+		t.Fatalf("structured break close guard = %q, want break", got)
+	}
+
+	// A close guard followed by real work is not the for-of break protocol.
+	stmts[1] = &ExprStmt{Value: &Call{Callee: varExpr("work")}}
+	got := StmtsToString(forOfDropBreakCloseGuards(stmts, proto))
+	if !strings.Contains(got, "$it.return()") || !strings.Contains(got, "work();") {
+		t.Fatalf("non-break close guard was dropped:\n%s", got)
+	}
+
+	// A user receiver is preserved even before a break.
+	stmts[0].(*If).Then[1] = forOfCloseStmt("obj")
+	stmts[1] = &Break{}
+	got = StmtsToString(forOfDropBreakCloseGuards(stmts, proto))
+	if !strings.Contains(got, "obj.return()") {
+		t.Fatalf("user .return() before break was dropped:\n%s", got)
+	}
+}

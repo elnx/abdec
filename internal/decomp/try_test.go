@@ -762,3 +762,47 @@ func TestHandlerBodyEndFixtureSharedReturn(t *testing.T) {
 		t.Fatal("completion block was not classified as shared")
 	}
 }
+
+func TestTryGuardJoinStructuresTryArm(t *testing.T) {
+	// Guard block 0 branches to join 5 or falls into try protected range
+	// [1,4); the protected body has a terminal throw path and a normal jump to
+	// the join, and handler 4 terminates. ipdom is unavailable because of the
+	// terminal throw, so the explicit try-region proof must identify join 5.
+	blocks := []*block{
+		tryLoopFlowBlock(0, []int{5, 1}, tryLoopTargetInst(0x004f, 5)),
+		tryLoopFlowBlock(1, []int{2, 3}),
+		tryLoopFlowBlock(2, nil),
+		tryLoopFlowBlock(3, []int{5}, tryLoopTargetInst(0x004d, 5)),
+		tryLoopFlowBlock(4, nil, isa.Inst{Insn: isa.Table[0x0065]}),
+		tryLoopFlowBlock(5, nil, isa.Inst{Insn: isa.Table[0x0065]}),
+	}
+	c := regionTestCFG(blocks)
+	attachTryTestMetadata(c, tryRegion{
+		blockStart: 1, blockEnd: 4,
+		catches: []tryCatch{{start: 4, end: 5, typeName: "any"}},
+	})
+	d := newTestDctx()
+	d.cfg = c
+	d.tryEmitted = make([]bool, len(c.tries))
+	d.handled = map[int]bool{}
+	if join := d.tryGuardJoin(0, 5, 1, 6); join != 5 {
+		t.Fatalf("tryGuardJoin = %d, want 5", join)
+	}
+
+	// An edge leaving the guarded try body to an unrelated block makes the
+	// region unsafe to wrap.
+	blocks[2].succ = []int{6}
+	blocks = append(blocks, tryLoopFlowBlock(6, nil))
+	c = regionTestCFG(blocks)
+	attachTryTestMetadata(c, tryRegion{
+		blockStart: 1, blockEnd: 4,
+		catches: []tryCatch{{start: 4, end: 5, typeName: "any"}},
+	})
+	d = newTestDctx()
+	d.cfg = c
+	d.tryEmitted = make([]bool, len(c.tries))
+	d.handled = map[int]bool{}
+	if join := d.tryGuardJoin(0, 5, 1, 7); join != -1 {
+		t.Fatalf("unsafe try guard accepted with join %d", join)
+	}
+}
