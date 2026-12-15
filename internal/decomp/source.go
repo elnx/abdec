@@ -51,8 +51,9 @@ type sourceGroup struct {
 }
 
 type methodEntry struct {
-	res *Result
-	err error
+	res   *Result
+	err   error
+	types *methodTypes
 }
 
 type methodCache struct {
@@ -73,6 +74,10 @@ func (c *methodCache) get(f *abc.File, m *abc.Method) *methodEntry {
 	c.mu.Unlock()
 	r, err := Method(f, m)
 	e := &methodEntry{res: r, err: err}
+	if r != nil {
+		mt := inferMethodTypes(f, m, r.Stmts, r.Decls)
+		e.types = &mt
+	}
 	c.mu.Lock()
 	if old, ok := c.m[m]; ok {
 		c.mu.Unlock()
@@ -81,6 +86,18 @@ func (c *methodCache) get(f *abc.File, m *abc.Method) *methodEntry {
 	c.m[m] = e
 	c.mu.Unlock()
 	return e
+}
+
+// methodTypesForEntry returns the cached signature/types for m, computing them
+// on demand for unit tests that insert a manual Result into the cache.
+func methodTypesForEntry(f *abc.File, m *abc.Method, e *methodEntry) methodTypes {
+	if e == nil || e.res == nil {
+		return methodTypes{}
+	}
+	if e.types != nil {
+		return *e.types
+	}
+	return inferMethodTypes(f, m, e.res.Stmts, e.res.Decls)
 }
 
 // prewarmMethods decompiles a group's methods with a global concurrency
@@ -245,7 +262,9 @@ func buildGroup(f *abc.File, g *sourceGroup, abcName string, sem chan struct{}, 
 			if methodHasAwait(f, m, cache) {
 				async = "async "
 			}
-			fmt.Fprintf(&body, "%sfunction %s(...args: any[]): any {\n", async, name)
+			mt := methodTypesForEntry(f, m, cache.get(f, m))
+			ret := methodReturnAnnotation(f, m, cache, mt)
+			fmt.Fprintf(&body, "%sfunction %s(...args: any[]): %s {\n", async, name, ret)
 			renderMethodBody(&body, f, m, cache)
 			body.WriteString("}\n\n")
 		}
@@ -707,11 +726,13 @@ func renderClass(b *strings.Builder, f *abc.File, c *abc.Class, seen map[string]
 			continue
 		}
 		mods := methodModifiers(m, methodHasAwait(f, m, cache))
+		mt := methodTypesForEntry(f, m, cache.get(f, m))
+		ret := methodReturnAnnotation(f, m, cache, mt)
 		if m.Code == nil && m.AccessFlags&accessAbstract != 0 {
-			fmt.Fprintf(b, "  %s%s(...args: any[]): any;\n\n", mods, mn)
+			fmt.Fprintf(b, "  %s%s(...args: any[]): %s;\n\n", mods, mn, ret)
 			continue
 		}
-		fmt.Fprintf(b, "  %s%s(...args: any[]): any {\n", mods, mn)
+		fmt.Fprintf(b, "  %s%s(...args: any[]): %s {\n", mods, mn, ret)
 		renderMethodBody(b, f, m, cache)
 		b.WriteString("  }\n\n")
 	}
@@ -1021,6 +1042,7 @@ func renderMethodBody(b *strings.Builder, f *abc.File, m *abc.Method, cache *met
 	if r == nil {
 		return
 	}
+	mt := methodTypesForEntry(f, m, e)
 	// Source-level adjustments (hidden receiver, debug parameter names) are
 	// applied to a copy-on-write tree so the cached Result stays pristine and
 	// repeated rendering produces identical output.
@@ -1055,7 +1077,11 @@ func renderMethodBody(b *strings.Builder, f *abc.File, m *abc.Method, cache *met
 			if !read[name] {
 				continue
 			}
-			binds = append(binds, fmt.Sprintf("%s = args[%d]", name, i))
+			if i < len(mt.Params) && mt.Params[i] != "" {
+				binds = append(binds, fmt.Sprintf("%s: %s = args[%d]", name, mt.Params[i], i))
+			} else {
+				binds = append(binds, fmt.Sprintf("%s = args[%d]", name, i))
+			}
 		}
 		if len(binds) > 0 {
 			b.WriteString("    let ")
@@ -1085,7 +1111,61 @@ func renderMethodBody(b *strings.Builder, f *abc.File, m *abc.Method, cache *met
 		}
 		b.WriteString(";\n")
 	}
+	stmts = applyRewrittenCasts(f, m, stmts, mt, rewrite.renames)
 	for _, s := range stmts {
 		s.writeStmt(b, 2)
 	}
+}
+
+// methodReturnAnnotation renders the inferred return type, keeping any for
+// unknown/conflicting returns and for async or generator methods whose source
+// type is a Promise/Generator rather than the yielded value type.
+func methodReturnAnnotation(f *abc.File, m *abc.Method, cache *methodCache, mt methodTypes) string {
+	if mt.Return == "" {
+		return "any"
+	}
+	if methodHasAwait(f, m, cache) {
+		return "any"
+	}
+	if e := cache.get(f, m); e.res != nil && stmtsHaveYield(e.res.Stmts) {
+		return "any"
+	}
+	return mt.Return
+}
+
+func stmtsHaveYield(stmts []Stmt) bool {
+	found := false
+	walkBody(stmts, func(e Expr) {
+		if u, ok := e.(*Un); ok && strings.TrimSpace(u.Op) == "yield" {
+			found = true
+		}
+	}, nil)
+	return found
+}
+
+// applyRewrittenCasts maps inferred types onto the renamed argument bindings
+// (aN -> source receiver/parameter name) before inserting metadata-proven
+// downcasts in the rendered statement tree.
+func applyRewrittenCasts(f *abc.File, m *abc.Method, stmts []Stmt, mt methodTypes, renames map[string]string) []Stmt {
+	types := make(map[string]string, len(mt.Types)+len(mt.Params)+len(renames))
+	maps.Copy(types, mt.Types)
+	for i, typ := range mt.Params {
+		old := argVarName(i)
+		if typed := mt.Types[old]; typed != "" {
+			typ = typed
+		}
+		if typ == "" {
+			continue
+		}
+		types[old] = typ
+		if name := renames[old]; name != "" && name != "this" {
+			types[name] = typ
+		}
+	}
+	for old, name := range renames {
+		if typ := mt.Types[old]; typ != "" && name != "this" {
+			types[name] = typ
+		}
+	}
+	return applyMethodCasts(f, m, stmts, types, mt.Decls)
 }

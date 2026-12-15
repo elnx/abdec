@@ -241,6 +241,313 @@ func arrayMethodType(name, elem, recv string) string {
 	return declUnknown
 }
 
+// Branch and condition constraints.
+//
+// The AST carries no Phi nodes, so branch joins are modeled by collecting each
+// arm independently from the type accumulator at the branch entry and joining
+// the results by equality. An assignment present on only one path therefore
+// leaves that name unknown instead of leaking into the other path. Conditions
+// proven by typeof, strict/loose literal equality and instanceof narrow the
+// guarded operand while its branch is collected.
+
+func cloneAccMap(in map[string]*typeAccum) map[string]*typeAccum {
+	out := make(map[string]*typeAccum, len(in))
+	for name, a := range in {
+		if a == nil {
+			continue
+		}
+		cp := *a
+		out[name] = &cp
+	}
+	return out
+}
+
+func joinAcc(a, b *typeAccum) *typeAccum {
+	if a == nil || b == nil {
+		return &typeAccum{unknown: true}
+	}
+	if a.unknown || b.unknown || a.typ == "" || b.typ == "" || a.typ != b.typ {
+		return &typeAccum{unknown: true}
+	}
+	return &typeAccum{typ: a.typ}
+}
+
+func joinAccMaps(a, b map[string]*typeAccum) map[string]*typeAccum {
+	out := make(map[string]*typeAccum, len(a)+len(b))
+	for name, av := range a {
+		out[name] = joinAcc(av, b[name])
+	}
+	for name, bv := range b {
+		if _, ok := a[name]; !ok {
+			out[name] = joinAcc(nil, bv)
+		}
+	}
+	return out
+}
+
+func (c *typeInfer) collectIsolated(stmts []Stmt, cond Expr, truth bool) map[string]*typeAccum {
+	saved := c.acc
+	c.acc = cloneAccMap(saved)
+	c.collectNarrowed(stmts, cond, truth)
+	out := c.acc
+	c.acc = saved
+	return out
+}
+
+func (c *typeInfer) collectNarrowed(stmts []Stmt, cond Expr, truth bool) {
+	if len(stmts) == 0 {
+		return
+	}
+	c.collectWithTypes(stmts, c.conditionTypes(cond, truth))
+}
+
+func (c *typeInfer) collectWithTypes(stmts []Stmt, extra map[string]string) {
+	if len(stmts) == 0 {
+		return
+	}
+	if len(extra) == 0 {
+		c.collect(stmts)
+		return
+	}
+	old := c.types
+	merged := make(map[string]string, len(old)+len(extra))
+	for name, typ := range old {
+		merged[name] = typ
+	}
+	changed := false
+	for name, typ := range extra {
+		if name == "" || typ == "" || typ == declAny {
+			continue
+		}
+		cur := merged[name]
+		switch {
+		case cur == "" || cur == typ || cur == declAny:
+			merged[name] = typ
+			changed = true
+		case c.typeAssignable(typ, cur):
+			// The narrowed class is a subclass of the known declaration.
+			merged[name] = typ
+			changed = true
+		}
+	}
+	if !changed {
+		c.collect(stmts)
+		return
+	}
+	c.types = merged
+	c.collect(stmts)
+	c.types = old
+}
+
+func (c *typeInfer) collectForOf(x *ForOf) {
+	constraints := map[string]string{}
+	if x.Decl != "" {
+		switch {
+		case x.Key:
+			constraints[x.Decl] = declString
+		default:
+			iter := c.exprType(x.Iterable, 0)
+			if iter == declString {
+				constraints[x.Decl] = declString
+			} else if elem, ok := arrayElemType(iter); ok && elem != declAny {
+				constraints[x.Decl] = elem
+			}
+		}
+	}
+	c.collectWithTypes(x.Body, constraints)
+}
+
+func (c *typeInfer) collectSwitch(x *Switch) {
+	if len(x.Cases) == 0 {
+		return
+	}
+	var joined map[string]*typeAccum
+	hasDefault := false
+	for _, cs := range x.Cases {
+		if cs.Value == nil {
+			hasDefault = true
+		}
+		acc := c.collectIsolated(cs.Body, nil, true)
+		if joined == nil {
+			joined = acc
+		} else {
+			joined = joinAccMaps(joined, acc)
+		}
+	}
+	if !hasDefault {
+		// The no-match path keeps the entry state.
+		entry := c.collectIsolated(nil, nil, true)
+		joined = joinAccMaps(joined, entry)
+	}
+	if joined != nil {
+		c.acc = joined
+	}
+}
+
+func (c *typeInfer) collectTry(x *Try) {
+	joined := c.collectIsolated(x.Body, nil, true)
+	for _, cs := range x.Catches {
+		joined = joinAccMaps(joined, c.collectIsolated(cs.Body, nil, true))
+	}
+	if joined != nil {
+		c.acc = joined
+	}
+	if len(x.Finally) > 0 {
+		c.collect(x.Finally)
+	}
+}
+
+func (c *typeInfer) conditionTypes(cond Expr, truth bool) map[string]string {
+	out := map[string]string{}
+	c.addConditionTypes(out, cond, truth)
+	return out
+}
+
+func narrowAdd(out map[string]string, name, typ string) {
+	if name == "" || typ == "" || typ == declAny {
+		return
+	}
+	if old, ok := out[name]; ok {
+		if old != typ {
+			out[name] = ""
+		}
+		return
+	}
+	out[name] = typ
+}
+
+func narrowMerge(dst, src map[string]string) {
+	for name, typ := range src {
+		if old, ok := dst[name]; ok {
+			if old != typ {
+				dst[name] = ""
+			}
+			continue
+		}
+		dst[name] = typ
+	}
+}
+
+func (c *typeInfer) addConditionTypes(out map[string]string, cond Expr, truth bool) {
+	if cond == nil {
+		return
+	}
+	switch x := cond.(type) {
+	case *Un:
+		if x.Op == "!" {
+			c.addConditionTypes(out, x.X, !truth)
+		}
+	case *Bin:
+		switch x.Op {
+		case "&&":
+			if truth {
+				left := c.conditionTypes(x.L, true)
+				right := c.conditionTypes(x.R, true)
+				narrowMerge(out, left)
+				narrowMerge(out, right)
+			}
+		case "||":
+			if !truth {
+				left := c.conditionTypes(x.L, false)
+				right := c.conditionTypes(x.R, false)
+				narrowMerge(out, left)
+				narrowMerge(out, right)
+			}
+		case "instanceof":
+			if truth {
+				if name, ok := condVarName(x.L); ok {
+					if cls := c.condClassRef(x.R); cls != "" {
+						narrowAdd(out, name, cls)
+					}
+				}
+			}
+		case "==", "===", "!=", "!==":
+			eqOp := x.Op == "==" || x.Op == "==="
+			if truth != eqOp {
+				return
+			}
+			c.addEqualityTypes(out, x.L, x.R)
+			c.addEqualityTypes(out, x.R, x.L)
+		}
+	}
+}
+
+func condVarName(e Expr) (string, bool) {
+	v, ok := e.(*Var)
+	if !ok || v.Name == "" || v.Name == "this" || v.Name == "super" || v.Name == "arguments" {
+		return "", false
+	}
+	return v.Name, true
+}
+
+func (c *typeInfer) addEqualityTypes(out map[string]string, target, other Expr) {
+	if name, ok := condVarName(target); ok {
+		if typ := constTypeOf(other); typ != "" && typ != declAny {
+			narrowAdd(out, name, typ)
+		}
+		return
+	}
+	u, ok := target.(*Un)
+	if !ok || u.Op != "typeof" {
+		return
+	}
+	v, ok := u.X.(*Var)
+	if !ok || v.Name == "" {
+		return
+	}
+	text, ok := constStringText(other)
+	if !ok {
+		return
+	}
+	switch text {
+	case "string":
+		narrowAdd(out, v.Name, declString)
+	case "number":
+		narrowAdd(out, v.Name, declNumber)
+	case "boolean":
+		narrowAdd(out, v.Name, declBoolean)
+	}
+}
+
+func constTypeOf(e Expr) string {
+	c, ok := e.(*Const)
+	if !ok {
+		return ""
+	}
+	return constType(c.Text)
+}
+
+func constStringText(e Expr) (string, bool) {
+	c, ok := e.(*Const)
+	if !ok {
+		return "", false
+	}
+	return stringKey(c)
+}
+
+func (c *typeInfer) condClassRef(e Expr) string {
+	if c == nil || c.f == nil {
+		return ""
+	}
+	var name string
+	switch x := e.(type) {
+	case *Var:
+		if c.decls[x.Name] {
+			return ""
+		}
+		name = x.Name
+	case *Prop:
+		name = x.Name
+	default:
+		return ""
+	}
+	name = constructedType(name)
+	if name == "" || classByName(c.f, name) == nil {
+		return ""
+	}
+	return name
+}
+
 // Use constraints.
 //
 // An assignment to a typed field and a return from a method with a prototype

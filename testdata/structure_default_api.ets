@@ -4,7 +4,7 @@
 
 // record: L_GLOBAL; (0x1e8)
 export class _GLOBAL {
-  create(...args: any[]): any {
+  create(...args: any[]): BetaModel {
     // source: structure_beta.ts:14
     return new BetaModel();
   }
@@ -19,7 +19,7 @@ export class _GLOBAL {
     return this.title;
   }
 
-  category(...args: any[]): any {
+  category(...args: any[]): string {
     // source: structure_beta.ts:30
     return "model";
   }
@@ -35,7 +35,7 @@ export class _GLOBAL {
     return this;
   }
 
-  betaHelper(...args: any[]): any {
+  betaHelper(...args: any[]): number {
     // source: structure_beta.ts:3
     let a3 = args[3];
     return 7 * a3;

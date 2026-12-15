@@ -96,6 +96,220 @@ func inferDeclTypes(f *abc.File, m *abc.Method, stmts []Stmt, decls []string) ma
 	return cur
 }
 
+// methodTypes is the conservative signature and expression-type environment
+// inferred for one method. Params is indexed by argument register order and
+// only holds types sourced from debug/proto metadata (never from names).
+// Return is empty when the return type is unknown or any; Types holds the
+// inferred declaration types used for cast checks.
+type methodTypes struct {
+	Params []string
+	Return string
+	Types  map[string]string
+	Decls  map[string]bool
+}
+
+// inferMethodTypes infers the method's signature and declaration types in one
+// pass. The return type is the equality join of every return expression; mixed
+// or unknown returns fall back to any. Parameter types come only from
+// prototype and debug local metadata.
+func inferMethodTypes(f *abc.File, m *abc.Method, stmts []Stmt, decls []string) methodTypes {
+	mt := methodTypes{Params: inferMethodParamTypes(m)}
+	names := collectBindingNames(m, stmts, decls)
+	types := inferDeclTypes(f, m, stmts, names)
+	declSet := make(map[string]bool, len(names))
+	for _, name := range names {
+		if name != "" {
+			declSet[name] = true
+		}
+	}
+	c := &typeInfer{f: f, m: m, decls: declSet, types: types}
+	mt.Types = types
+	mt.Decls = declSet
+	mt.Return = c.inferMethodReturnType(stmts)
+	return mt
+}
+
+// inferMethodParamTypes reads parameter types from prototype and debug local
+// metadata only. The compiler copies incoming arguments into the first NumArgs
+// frame registers (mov vK, aK), so a debug local at register K names argument
+// K; older/synthetic tables may instead use NumVRegs+K. Both are accepted, and
+// disagreeing observations drop the type.
+func inferMethodParamTypes(m *abc.Method) []string {
+	if m == nil || m.Code == nil || m.Code.NumArgs == 0 {
+		return nil
+	}
+	n := int(m.Code.NumArgs)
+	acc := make([]*typeAccum, n)
+	observe := func(i int, raw string) {
+		if i < 0 || i >= n {
+			return
+		}
+		typ := seedType(raw)
+		if typ == "" {
+			return
+		}
+		if acc[i] == nil {
+			acc[i] = &typeAccum{}
+		}
+		acc[i].observe(typ)
+	}
+	if m.Proto != nil {
+		for i, raw := range m.Proto.Params {
+			if i >= n {
+				break
+			}
+			observe(i, raw)
+		}
+	}
+	if m.DebugInfo != nil {
+		nv := int32(m.Code.NumVRegs)
+		for _, lv := range m.DebugInfo.Locals {
+			if lv.Register < 0 {
+				continue
+			}
+			r := lv.Register
+			switch {
+			case r < int32(n):
+				observe(int(r), lv.Type)
+			case r >= nv && r < nv+int32(n):
+				observe(int(r-nv), lv.Type)
+			}
+		}
+	}
+	out := make([]string, n)
+	for i, a := range acc {
+		if a != nil {
+			out[i] = a.result()
+		}
+	}
+	return out
+}
+
+func collectBindingNames(m *abc.Method, stmts []Stmt, decls []string) []string {
+	names := make([]string, 0, len(decls)+8)
+	seen := make(map[string]bool, len(decls)+8)
+	add := func(name string) {
+		if name == "" || seen[name] {
+			return
+		}
+		seen[name] = true
+		names = append(names, name)
+	}
+	for _, name := range decls {
+		add(name)
+	}
+	if m != nil && m.Code != nil {
+		for i := range int(m.Code.NumArgs) {
+			add(argVarName(i))
+		}
+	}
+	forEachStmt(stmts, func(s Stmt) {
+		switch x := s.(type) {
+		case *Let:
+			add(x.Name)
+		case *Assign:
+			if v, ok := x.Target.(*Var); ok {
+				add(v.Name)
+			}
+		}
+	})
+	return names
+}
+
+// inferMethodReturnType joins every return expression in stmts. A bare return
+// or an untyped expression makes the result unknown; a typed prototype return
+// that contradicts the inferred type also degrades to unknown. When the method
+// has no return statement at all, a typed prototype return is the only
+// evidence.
+func (c *typeInfer) inferMethodReturnType(stmts []Stmt) string {
+	var acc typeAccum
+	seen := false
+	var walk func([]Stmt, map[string]string)
+	walk = func(list []Stmt, narrow map[string]string) {
+		for _, s := range list {
+			switch x := s.(type) {
+			case *Return:
+				seen = true
+				if x.Value == nil {
+					acc.observe("")
+					continue
+				}
+				old := c.types
+				if len(narrow) > 0 {
+					merged := make(map[string]string, len(old)+len(narrow))
+					for k, v := range old {
+						merged[k] = v
+					}
+					for k, v := range narrow {
+						if k != "" && v != "" && v != declAny {
+							merged[k] = v
+						}
+					}
+					c.types = merged
+				}
+				acc.observe(c.exprType(x.Value, 0))
+				c.types = old
+			case *If:
+				walk(x.Then, mergeNarrow(narrow, c.conditionTypes(x.Cond, true)))
+				walk(x.Else, mergeNarrow(narrow, c.conditionTypes(x.Cond, false)))
+			case *While:
+				walk(x.Body, mergeNarrow(narrow, c.conditionTypes(x.Cond, true)))
+			case *DoWhile:
+				walk(x.Body, narrow)
+			case *For:
+				walk(x.Init, narrow)
+				walk(x.Post, narrow)
+				walk(x.Body, mergeNarrow(narrow, c.conditionTypes(x.Cond, true)))
+			case *ForOf:
+				walk(x.Body, narrow)
+			case *Switch:
+				for _, cs := range x.Cases {
+					walk(cs.Body, narrow)
+				}
+			case *Try:
+				walk(x.Body, narrow)
+				for _, cs := range x.Catches {
+					walk(cs.Body, narrow)
+				}
+				walk(x.Finally, narrow)
+			}
+		}
+	}
+	walk(stmts, nil)
+	if !seen {
+		return seedType(c.returnType())
+	}
+	ret := acc.result()
+	if ret == declUnknown || ret == declAny {
+		return ""
+	}
+	if proto := seedType(c.returnType()); proto != "" && !c.typeAssignable(ret, proto) {
+		return ""
+	}
+	return ret
+}
+
+func mergeNarrow(base, extra map[string]string) map[string]string {
+	if len(extra) == 0 {
+		return base
+	}
+	out := make(map[string]string, len(base)+len(extra))
+	for k, v := range base {
+		out[k] = v
+	}
+	for k, v := range extra {
+		if k == "" || v == "" || v == declAny {
+			continue
+		}
+		if old, ok := out[k]; ok && old != v {
+			out[k] = ""
+			continue
+		}
+		out[k] = v
+	}
+	return out
+}
+
 // typeAccum merges type observations for one declaration. An unknown or
 // conflicting observation makes the result unknown for good.
 type typeAccum struct {
@@ -214,6 +428,17 @@ func (c *typeInfer) addDebugSeeds(add func(string, string)) {
 				add(name, seedType(locals[i].Type))
 			}
 		}
+		if c.m.Code != nil {
+			if idx, ok := argIndex(name, int(c.m.Code.NumArgs)); ok {
+				// The compiler copies incoming arguments into the first
+				// NumArgs frame registers (mov vK, aK), so the debug local
+				// table names the argument at register K rather than at
+				// NumVRegs+K.
+				for _, i := range byReg[int32(idx)] {
+					add(name, seedType(locals[i].Type))
+				}
+			}
+		}
 	}
 }
 
@@ -237,42 +462,44 @@ func (c *typeInfer) addProtoSeeds(add func(string, string)) {
 	}
 }
 
-// collect records assignment observations from stmts. Branches are merged by
-// the typeAccum equality rule, so a name assigned the same type on every path
-// keeps that type and any disagreement leaves it unknown.
+// collect records assignment observations from stmts. Sequential assignments
+// merge by equality; branches collect independently from the entry state and
+// join, so an assignment present on only one path leaves the declaration
+// unknown instead of leaking into the other path. Branch conditions narrow
+// proven types (typeof, literal comparisons, instanceof) while collecting
+// their guarded statements.
 func (c *typeInfer) collect(stmts []Stmt) {
 	for _, s := range stmts {
-		switch x := s.(type) {
-		case *Let:
-			c.observe(x.Name, x.Value)
-		case *Assign:
-			if v, ok := x.Target.(*Var); ok {
-				c.observe(v.Name, x.Value)
-			}
-		case *If:
-			c.collect(x.Then)
-			c.collect(x.Else)
-		case *While:
-			c.collect(x.Body)
-		case *DoWhile:
-			c.collect(x.Body)
-		case *For:
-			c.collect(x.Init)
-			c.collect(x.Post)
-			c.collect(x.Body)
-		case *ForOf:
-			c.collect(x.Body)
-		case *Switch:
-			for _, cs := range x.Cases {
-				c.collect(cs.Body)
-			}
-		case *Try:
-			c.collect(x.Body)
-			for _, cs := range x.Catches {
-				c.collect(cs.Body)
-			}
-			c.collect(x.Finally)
+		c.collectStmt(s)
+	}
+}
+
+func (c *typeInfer) collectStmt(s Stmt) {
+	switch x := s.(type) {
+	case *Let:
+		c.observe(x.Name, x.Value)
+	case *Assign:
+		if v, ok := x.Target.(*Var); ok {
+			c.observe(v.Name, x.Value)
 		}
+	case *If:
+		thenAcc := c.collectIsolated(x.Then, x.Cond, true)
+		elseAcc := c.collectIsolated(x.Else, x.Cond, false)
+		c.acc = joinAccMaps(thenAcc, elseAcc)
+	case *While:
+		c.collectNarrowed(x.Body, x.Cond, true)
+	case *DoWhile:
+		c.collect(x.Body)
+	case *For:
+		c.collect(x.Init)
+		c.collect(x.Post)
+		c.collectNarrowed(x.Body, x.Cond, true)
+	case *ForOf:
+		c.collectForOf(x)
+	case *Switch:
+		c.collectSwitch(x)
+	case *Try:
+		c.collectTry(x)
 	}
 }
 

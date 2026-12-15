@@ -282,6 +282,28 @@ func (a *Await) write(b *strings.Builder, _ int) {
 	writeChild(b, a.X, int(precUnary))
 }
 
+// Cast is expr as Type. The decompiler only creates a Cast when bytecode
+// metadata proves a narrowing (a typed field or prototype return expects a
+// subclass of the expression's proven type).
+type Cast struct {
+	X    Expr
+	Type string
+}
+
+func (c *Cast) prec() int { return int(precRelational) }
+func (c *Cast) write(b *strings.Builder, parent int) {
+	wrap := int(precRelational) < parent
+	if wrap {
+		b.WriteByte('(')
+	}
+	writeChild(b, c.X, int(precRelational))
+	b.WriteString(" as ")
+	b.WriteString(c.Type)
+	if wrap {
+		b.WriteByte(')')
+	}
+}
+
 func writeChild(b *strings.Builder, e Expr, parent int) {
 	if e == nil {
 		b.WriteString("undefined")
