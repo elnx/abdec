@@ -464,6 +464,14 @@ func (d *dctx) emitRange(lo, hi int, lp *loop) {
 			}
 			continue
 		}
+		if next, ok := d.emitRegionTryAt(i, hi, lp); ok {
+			if next > i {
+				i = next
+			} else {
+				i++
+			}
+			continue
+		}
 		if next, ok := d.recoverSwitch(i, hi, lp); ok {
 			if next > i {
 				i = next

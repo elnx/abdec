@@ -49,9 +49,10 @@ type region struct {
 	loop *loop
 
 	// Try region fields.
-	try     *tryRegion
-	catches []*region
-	finally *region
+	try      *tryRegion
+	tryIndex int
+	catches  []*region
+	finally  *region
 }
 
 // buildRegionTree constructs the CFG-derived region tree. A builder must
@@ -323,7 +324,7 @@ func (b *regionBuilder) parseTry(i, ti, hi int) *region {
 	for _, h := range handlers {
 		catches = append(catches, b.parse(h.start, h.end))
 	}
-	return &region{kind: regionTry, lo: tr.blockStart, hi: tr.blockEnd, try: tr, body: body, catches: catches}
+	return &region{kind: regionTry, lo: tr.blockStart, hi: tr.blockEnd, try: tr, tryIndex: ti, body: body, catches: catches}
 }
 
 // sortTryCatches orders handlers by source position. Stacked catch clauses
@@ -409,7 +410,23 @@ func indexRegionStarts(root *region) map[int]*region {
 			}
 		}
 	})
+	// A try region starts at the protected body's first block, which may also
+	// be parsed as a nested if/loop. The try wrapper owns that start so the
+	// exception table is emitted before the body.
+	root.walk(func(r *region) {
+		if r.kind == regionTry {
+			out[r.lo] = r
+		}
+	})
 	return out
+}
+
+func (d *dctx) emitRegionTryAt(i, hi int, lp *loop) (int, bool) {
+	r := d.regionAt(i)
+	if r == nil || r.kind != regionTry || r.tryIndex < 0 || r.tryIndex >= len(d.cfg.tries) || r.lo != i || r.try.blockEnd > hi {
+		return 0, false
+	}
+	return d.emitRegionTry(r, i, hi, lp)
 }
 
 func (d *dctx) emitRegionIfAt(i, hi int, lp *loop) (int, bool) {
