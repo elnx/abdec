@@ -81,7 +81,15 @@ func (d *dctx) emitSwitchPlan(plan *switchPlan, i int, lp *loop) (int, bool) {
 		base = d.env
 	}
 	cases := make([]SwitchCase, 0, len(plan.clauses))
-	for _, c := range plan.clauses {
+	for ci, c := range plan.clauses {
+		// Multiple case labels can share one body block (source `case 1:
+		// case 3:` grouped labels). Emit the earlier labels with an empty body
+		// so the rendered switch falls through to the shared body emitted on
+		// the last label of the group.
+		if ci+1 < len(plan.clauses) && plan.clauses[ci+1].entry == c.entry {
+			cases = append(cases, SwitchCase{Value: c.value})
+			continue
+		}
 		d.env = base.clone()
 		var body []Stmt
 		continues := loopJoin || c.continueLoop
@@ -266,7 +274,10 @@ func (d *dctx) planSwitchRegion(i, hi int, lp *loop, scope *region) (plan *switc
 				} else if text != discrText {
 					return nil, false
 				}
-				key := switchConstKey(altValue)
+				if len(tests) == 0 && switchConstKey(altValue) == "" {
+					return nil, false
+				}
+				key := switchCaseLabelKey(altValue)
 				if key == "" || keys[key] {
 					return nil, false
 				}
@@ -287,7 +298,10 @@ func (d *dctx) planSwitchRegion(i, hi int, lp *loop, scope *region) (plan *switc
 			if t < 0 || t <= cursor || t >= hi || !d.cfg.reachable[t] || d.emitted[t] || t == f {
 				return nil, false
 			}
-			key := switchConstKey(altValue)
+			if switchConstKey(altValue) == "" {
+				return nil, false
+			}
+			key := switchCaseLabelKey(altValue)
 			if key == "" {
 				return nil, false
 			}
@@ -315,10 +329,7 @@ func (d *dctx) planSwitchRegion(i, hi int, lp *loop, scope *region) (plan *switc
 		if t < 0 || t <= cursor || t >= hi || !d.cfg.reachable[t] || d.emitted[t] {
 			return nil, false
 		}
-		if targets[t] {
-			return nil, false
-		}
-		key := switchConstKey(value)
+		key := switchCaseLabelKey(value)
 		if key == "" || keys[key] {
 			return nil, false
 		}
@@ -448,18 +459,25 @@ func (d *dctx) planSwitchRegion(i, hi int, lp *loop, scope *region) (plan *switc
 	}
 
 	entries := make([]int, 0, len(tests)+1)
+	seenEntry := map[int]bool{}
 	for _, t := range tests {
+		if seenEntry[t.target] {
+			continue
+		}
+		seenEntry[t.target] = true
 		entries = append(entries, t.target)
 	}
 	if defaultEntry >= 0 {
-		entries = append(entries, defaultEntry)
-	}
-	seenEntry := map[int]bool{}
-	for _, e := range entries {
-		if e <= i || e >= hi || !d.cfg.reachable[e] || d.emitted[e] || reserved[e] || seenEntry[e] {
+		if seenEntry[defaultEntry] {
 			return nil, false
 		}
-		seenEntry[e] = true
+		seenEntry[defaultEntry] = true
+		entries = append(entries, defaultEntry)
+	}
+	for _, e := range entries {
+		if e <= i || e >= hi || !d.cfg.reachable[e] || d.emitted[e] || reserved[e] {
+			return nil, false
+		}
 	}
 
 	baseConsumed := map[int]bool{}
@@ -717,7 +735,7 @@ func (d *dctx) replaySwitchTests(plan *switchPlan) (Expr, bool) {
 			cond = negate(cond)
 		}
 		value, discr, ok := switchCaseCond(cond)
-		if !ok || switchConstKey(value) != t.key {
+		if !ok || switchCaseLabelKey(value) != t.key {
 			return nil, false
 		}
 		text := exprString(discr)
@@ -840,20 +858,74 @@ func switchTextMentionsResume(text string) bool {
 	return mentionsIdent(text, generatorResumeMode) || mentionsIdent(text, generatorResumeValue)
 }
 
-// switchCaseCond splits an equality condition into its constant case value and
-// discriminant expression. Only simple discriminants are accepted.
+// switchCaseCond splits an equality condition into its case label and
+// discriminant expression. Literal labels are preferred so an ordinary
+// comparison like x === 1 keeps the variable as discriminant; otherwise one
+// side must be a constant-like identifier/property label (ENUM_MEMBER or
+// Namespace.MEMBER) and the other a pure simple discriminant. Ordinary
+// variable-to-variable equalities (x === y) are never claimed.
 func switchCaseCond(cond Expr) (Expr, Expr, bool) {
 	b, ok := cond.(*Bin)
 	if !ok || (b.Op != "===" && b.Op != "==") {
 		return nil, nil, false
 	}
-	if switchConstKey(b.L) != "" && switchSimpleDiscriminant(b.R) {
+	litL, litR := switchConstKey(b.L) != "", switchConstKey(b.R) != ""
+	if litL && !litR && switchSimpleDiscriminant(b.R) {
 		return b.L, b.R, true
 	}
-	if switchConstKey(b.R) != "" && switchSimpleDiscriminant(b.L) {
+	if litR && !litL && switchSimpleDiscriminant(b.L) {
 		return b.R, b.L, true
 	}
+	if !litL && !litR {
+		labelL, labelR := switchCaseLabelKey(b.L) != "", switchCaseLabelKey(b.R) != ""
+		if labelL && !labelR && switchSimpleDiscriminantExpr(b.R) {
+			return b.L, b.R, true
+		}
+		if labelR && !labelL && switchSimpleDiscriminantExpr(b.L) {
+			return b.R, b.L, true
+		}
+	}
 	return nil, nil, false
+}
+
+// switchCaseLabelKey returns a non-empty identity for a case label: an int,
+// string, or boolean literal, or a constant-like identifier/property such as
+// CB_TX_CONFIGED or ProbeState.RUNNING. The uppercase/leading-underscore leaf
+// restriction keeps ordinary variable equalities out of switch recovery.
+func switchCaseLabelKey(e Expr) string {
+	if k := switchConstKey(e); k != "" {
+		return k
+	}
+	if switchCaseIdentLabel(e) {
+		return "id:" + exprString(e)
+	}
+	return ""
+}
+
+func switchCaseIdentLabel(e Expr) bool {
+	switch x := e.(type) {
+	case *Var:
+		return switchCaseConstName(x.Name)
+	case *Prop:
+		if !switchCaseConstName(x.Name) {
+			return false
+		}
+		switch obj := x.Obj.(type) {
+		case *Var:
+			return obj.Name != ""
+		case *Prop:
+			return switchCaseIdentLabel(obj)
+		}
+	}
+	return false
+}
+
+func switchCaseConstName(name string) bool {
+	if name == "" {
+		return false
+	}
+	c := name[0]
+	return c >= 'A' && c <= 'Z' || c == '_'
 }
 
 func switchSimpleDiscriminant(e Expr) bool {
@@ -864,6 +936,24 @@ func switchSimpleDiscriminant(e Expr) bool {
 		return switchSimpleOperand(x.X)
 	case *Bin:
 		return switchSimpleOperand(x.L) && switchSimpleOperand(x.R)
+	}
+	return false
+}
+
+// switchSimpleDiscriminantExpr additionally allows property reads for
+// constant-like identifier labels (enum switches like snap.state ===
+// ProbeState.RUNNING). Literal case labels keep the stricter rule so ordinary
+// if/else comparisons on properties are not rewritten as switches.
+func switchSimpleDiscriminantExpr(e Expr) bool {
+	switch x := e.(type) {
+	case *Var, *Raw:
+		return true
+	case *Prop:
+		return switchSimpleOperandWithProp(x.Obj)
+	case *Un:
+		return switchSimpleOperandWithProp(x.X)
+	case *Bin:
+		return switchSimpleOperandWithProp(x.L) && switchSimpleOperandWithProp(x.R)
 	}
 	return false
 }
@@ -880,6 +970,19 @@ func switchSimpleOperand(e Expr) bool {
 		return switchSimpleOperand(x.L) && switchSimpleOperand(x.R)
 	}
 	return false
+}
+
+func switchSimpleOperandWithProp(e Expr) bool {
+	if p, ok := e.(*Prop); ok {
+		return switchSimpleOperandWithProp(p.Obj)
+	}
+	switch x := e.(type) {
+	case *Un:
+		return switchSimpleOperandWithProp(x.X)
+	case *Bin:
+		return switchSimpleOperandWithProp(x.L) && switchSimpleOperandWithProp(x.R)
+	}
+	return switchSimpleOperand(e)
 }
 
 // switchConstKey returns a non-empty identity for int, string, and boolean

@@ -481,3 +481,86 @@ func TestRecoverSwitchMultiBlockCasesOutsideLoop(t *testing.T) {
 		}
 	}
 }
+
+func TestRecoverSwitchGroupedCaseLabels(t *testing.T) {
+	// switch (x) { case 1: case 3: v2 = 1; break; default: v2 = 2; break; }
+	// case 1 and case 3 share one body block, as the compiler emits for
+	// adjacent labels with fallthrough.
+	blocks := []*block{
+		syntheticSwitchTestBlock(0, 30, 1),
+		syntheticSwitchTestBlock(10, 30, 3),
+		syntheticSwitchJumpBlock(20, 40),
+		syntheticCaseBlock(30, 60, 1, 2),
+		syntheticCaseBlock(40, 60, 2, 2),
+		{start: 60, insts: []isa.Inst{{Offset: 60, Insn: isa.Table[0x64]}}},
+	}
+	succ := [][]int{{3, 1}, {3, 2}, {4}, {5}, {5}, nil}
+	c := buildSyntheticSwitchCFG(blocks, succ)
+	c.computeDominators()
+	c.computePostDominators()
+	d := newTestDctx()
+	d.cfg = c
+	d.env.reg[1] = varExpr("x")
+	if _, ok := d.recoverSwitch(0, len(blocks), nil); !ok {
+		t.Fatal("grouped case labels switch was declined")
+	}
+	got := StmtsToString(d.stmts)
+	for _, want := range []string{"switch (v1)", "case 1:", "case 3:", "default:", "v2 = 1;", "v2 = 2;"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("grouped switch missing %q:\n%s", want, got)
+		}
+	}
+	if strings.Count(got, "v2 = 1;") != 1 {
+		t.Fatalf("shared case body duplicated or lost:\n%s", got)
+	}
+}
+
+func TestSwitchCaseCondConstantLikeLabels(t *testing.T) {
+	code := varExpr("code")
+	state := &Prop{Obj: varExpr("snap"), Name: "state"}
+	cfgConst := varExpr("CB_TX_CONFIGED")
+	enumMember := &Prop{Obj: varExpr("ProbeState"), Name: "RUNNING"}
+
+	value, discr, ok := switchCaseCond(&Bin{Op: "===", L: code, R: cfgConst})
+	if !ok || exprString(value) != "CB_TX_CONFIGED" || exprString(discr) != "code" {
+		t.Fatalf("constant-like identifier label not recognized: ok=%v value=%v discr=%v", ok, exprString(value), exprString(discr))
+	}
+	value, discr, ok = switchCaseCond(&Bin{Op: "===", L: state, R: enumMember})
+	if !ok || exprString(value) != "ProbeState.RUNNING" || exprString(discr) != "snap.state" {
+		t.Fatalf("enum property label not recognized: ok=%v value=%v discr=%v", ok, exprString(value), exprString(discr))
+	}
+	if _, _, ok := switchCaseCond(&Bin{Op: "===", L: varExpr("x"), R: varExpr("y")}); ok {
+		t.Fatal("ordinary variable equality was claimed as a switch case")
+	}
+	if _, _, ok := switchCaseCond(&Bin{Op: "===", L: varExpr("CB_TX_A"), R: varExpr("CB_TX_B")}); ok {
+		t.Fatal("ambiguous two-label equality was claimed as a switch case")
+	}
+}
+
+func TestRecoverSwitchDeclinesAmbiguousCaseFallthrough(t *testing.T) {
+	// Case 1 falls into the case 2 entry instead of the switch join; without
+	// proving that this is an intentional source fallthrough the recovery must
+	// stay fail-closed.
+	blocks := []*block{
+		syntheticSwitchTestBlock(0, 30, 1),
+		syntheticSwitchTestBlock(10, 40, 2),
+		syntheticSwitchJumpBlock(20, 50),
+		{start: 30, insts: []isa.Inst{
+			{Offset: 30, Insn: isa.Table[0x62], Values: []isa.Value{{Kind: isa.Imm, Type: "i32", I: 11}}},
+			{Offset: 32, Insn: isa.Table[0x61], Values: []isa.Value{{Kind: isa.Reg, Reg: 2}}},
+		}},
+		syntheticCaseBlock(40, 60, 21, 2),
+		syntheticCaseBlock(50, 60, 31, 2),
+		{start: 60, insts: []isa.Inst{{Offset: 60, Insn: isa.Table[0x64]}}},
+	}
+	succ := [][]int{{3, 1}, {4, 2}, {5}, {4}, {6}, {6}, nil}
+	c := buildSyntheticSwitchCFG(blocks, succ)
+	c.computeDominators()
+	c.computePostDominators()
+	d := newTestDctx()
+	d.cfg = c
+	d.env.reg[1] = varExpr("x")
+	if _, ok := d.recoverSwitch(0, len(blocks), nil); ok {
+		t.Fatal("ambiguous case fallthrough was recovered as a switch")
+	}
+}

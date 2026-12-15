@@ -315,3 +315,215 @@ func TestForOfStmtsKeepsExpressionCloseTryWithUserBody(t *testing.T) {
 		}
 	}
 }
+
+func TestForOfStructuredResultSpillAndNextWrite(t *testing.T) {
+	d := newTestDctx()
+	d.stmts = []Stmt{
+		&ExprStmt{Value: &Call{Callee: varExpr("use"), Args: []Expr{varExpr("spill"), varExpr("nextFn")}}},
+		&Let{Name: "$it", Value: &Raw{Text: "getIterator(xs)"}, Decl: true},
+		&Assign{Target: varExpr("nextFn"), Value: &Prop{Obj: varExpr("$it"), Name: "next"}},
+	}
+	d.decls["nextFn"] = true
+	body := []Stmt{
+		&Let{Name: "$r", Value: &Call{Callee: &Prop{Obj: varExpr("nextFn"), Name: "call"}, Args: []Expr{varExpr("$it")}}, Decl: true},
+		&If{Cond: &Prop{Obj: varExpr("$r"), Name: "done"}, Then: []Stmt{&Break{}}},
+		&Try{
+			Body: []Stmt{
+				&Let{Name: "x", Value: &Prop{Obj: varExpr("$r"), Name: "value"}, Decl: true},
+				&Assign{Target: varExpr("acc"), Value: &Bin{Op: "+", L: varExpr("x"), R: varExpr("acc")}},
+				&Assign{Target: varExpr("nextFn"), Value: &Prop{Obj: varExpr("obj"), Name: "other"}},
+			},
+			Catches: []Catch{{Type: "any", Param: "$exception", Body: []Stmt{
+				&Throw{Value: varExpr("$exception")},
+				&Throw{Value: varExpr("$exception")},
+			}}},
+		},
+		&Assign{Target: varExpr("spill"), Value: varExpr("$r")},
+	}
+	out := d.recoverForOf(&While{Body: body})
+	loop, ok := out.(*ForOf)
+	if !ok {
+		t.Fatalf("spilled next/result iterator loop not recovered: %T", out)
+	}
+	if got := exprString(loop.Iterable); got != "xs" {
+		t.Fatalf("iterable = %s, want xs", got)
+	}
+	text := StmtsToString(loop.Body)
+	for _, want := range []string{"let x = v;", "acc = x + acc;", "nextFn = obj.other;"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("recovered body missing %q:\n%s", want, text)
+		}
+	}
+	for _, bad := range []string{"$it", "$r", "spill =", ".call("} {
+		if strings.Contains(text, bad) {
+			t.Fatalf("protocol leftover %q after recovery:\n%s", bad, text)
+		}
+	}
+	if forOfMentionsStmts(d.stmts, "$it") || forOfHasProtocolCall(d.stmts) {
+		t.Fatalf("iterator setup not removed:\n%s", StmtsToString(d.stmts))
+	}
+	if got := StmtsToString(d.stmts); got != "use(spill, nextFn);\n" {
+		t.Fatalf("non-setup statement changed: %q", got)
+	}
+}
+
+func TestForOfRejectsNextMethodRead(t *testing.T) {
+	d := newTestDctx()
+	d.stmts = []Stmt{
+		&Let{Name: "$it", Value: &Raw{Text: "getIterator(xs)"}, Decl: true},
+		&Assign{Target: varExpr("nextFn"), Value: &Prop{Obj: varExpr("$it"), Name: "next"}},
+	}
+	d.decls["nextFn"] = true
+	body := []Stmt{
+		&Let{Name: "$r", Value: &Call{Callee: &Prop{Obj: varExpr("nextFn"), Name: "call"}, Args: []Expr{varExpr("$it")}}, Decl: true},
+		&If{Cond: &Prop{Obj: varExpr("$r"), Name: "done"}, Then: []Stmt{&Break{}}},
+		&Let{Name: "keep", Value: varExpr("nextFn"), Decl: true},
+		&Assign{Target: varExpr("acc"), Value: &Prop{Obj: varExpr("$r"), Name: "value"}},
+	}
+	out := d.recoverForOf(&While{Body: body})
+	if _, ok := out.(*ForOf); ok {
+		t.Fatal("loop reading the next method was recovered as for-of")
+	}
+	got := StmtsToString([]Stmt{out})
+	for _, want := range []string{"while (true)", "nextFn.call($it)", "let keep = nextFn;"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("rejected iterator loop lost %q:\n%s", want, got)
+		}
+	}
+}
+
+func TestForOfStructuredBooleanDoneGuard(t *testing.T) {
+	d := newTestDctx()
+	d.stmts = []Stmt{
+		&Let{Name: "$it", Value: &Raw{Text: "getIterator(xs)"}, Decl: true},
+	}
+	body := []Stmt{
+		&Let{Name: "$r", Value: &Call{Callee: &Prop{Obj: varExpr("$it"), Name: "next"}}, Decl: true},
+		&If{
+			Cond: &Bin{Op: "===", L: &Prop{Obj: varExpr("$r"), Name: "done"}, R: &Const{Text: "true"}},
+			Then: []Stmt{&Break{}},
+		},
+		&Assign{Target: varExpr("acc"), Value: &Bin{Op: "+", L: &Prop{Obj: varExpr("$r"), Name: "value"}, R: varExpr("acc")}},
+	}
+	out := d.recoverForOf(&While{Body: body})
+	loop, ok := out.(*ForOf)
+	if !ok {
+		t.Fatalf("boolean done guard iterator loop not recovered: %T", out)
+	}
+	if got := StmtsToString(loop.Body); !strings.Contains(got, "acc = v + acc;") {
+		t.Fatalf("body lost:\n%s", got)
+	}
+}
+
+func TestForOfFlatLabeledDeclarationsDeadGuardAndInternalLabel(t *testing.T) {
+	stmts := []Stmt{
+		&Let{Name: "$it", Value: &Raw{Text: "getIterator(xs)"}, Decl: true},
+		&Label{Name: "$L1"},
+		&Let{Name: "$r", Value: &Call{Callee: &Prop{Obj: varExpr("$it"), Name: "next"}}, Decl: true},
+		&Let{Name: "c", Decl: true},
+		&Let{Name: "$acc0", Value: &Un{Op: "!!", X: &Prop{Obj: varExpr("$r"), Name: "done"}}},
+		&If{
+			Cond: &Un{Op: "!", X: &Prop{Obj: varExpr("$r"), Name: "done"}},
+			Then: []Stmt{
+				&Try{
+					Body: []Stmt{
+						&Let{Name: "n", Value: &Prop{Obj: varExpr("$r"), Name: "value"}, Decl: true},
+						&If{Cond: &Bin{Op: ">", L: varExpr("n"), R: intExpr(4)}, Then: []Stmt{&Goto{Name: "$L2"}}},
+						&Assign{Target: varExpr("acc"), Value: &Bin{Op: "+", L: varExpr("n"), R: varExpr("acc")}},
+					},
+					Catches: []Catch{{Type: "any", Param: "$exception", Body: []Stmt{
+						&Throw{Value: varExpr("$exception")},
+						&Throw{Value: varExpr("$exception")},
+					}}},
+				},
+				&Label{Name: "$L2"},
+				&Assign{Target: varExpr("tail"), Value: intExpr(1)},
+				&Comment{Text: "unstructured jump to block 1"},
+				&Goto{Name: "$L1"},
+			},
+		},
+		&ExprStmt{Value: &Call{Callee: varExpr("use"), Args: []Expr{varExpr("tail")}}},
+	}
+	d := newTestDctx()
+	d.stmts = stmts
+	out := d.recoverForOfStmts(stmts)
+	got := StmtsToString(out)
+	if !strings.Contains(got, "for (const v of xs) {") {
+		t.Fatalf("flat labeled loop with declarations/internal label not recovered:\n%s", got)
+	}
+	for _, want := range []string{"let c;", "if (!(n > 4)) {", "acc = n + acc;", "tail = 1;", "use(tail);"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("recovered flat loop body missing %q:\n%s", want, got)
+		}
+	}
+	for _, bad := range []string{"$L1", "$it", "$r", "$acc0", "getIterator", "unstructured"} {
+		if strings.Contains(got, bad) {
+			t.Fatalf("flat loop leftover %q:\n%s", bad, got)
+		}
+	}
+}
+
+func TestForOfMarkerLoopWithSetupBinding(t *testing.T) {
+	stmts := []Stmt{
+		&Let{Name: "$it", Value: &Raw{Text: "getIterator(urls)"}, Decl: true},
+		&Label{Name: "$L1"},
+		&Let{Name: "$r", Value: &Call{Callee: &Prop{Obj: varExpr("$it"), Name: "next"}}, Decl: true},
+		&Comment{Text: "unstructured conditional jump: if (!!$r.done) goto block 9"},
+		&Try{
+			Body: []Stmt{
+				&Let{Name: "u", Value: &Prop{Obj: varExpr("$r"), Name: "value"}, Decl: true},
+				&Assign{Target: varExpr("acc"), Value: &Bin{Op: "+", L: varExpr("u"), R: varExpr("acc")}},
+			},
+			Catches: []Catch{{Type: "any", Param: "$exception", Body: []Stmt{
+				&Throw{Value: varExpr("$exception")},
+				&Throw{Value: varExpr("$exception")},
+			}}},
+		},
+		&Comment{Text: "unstructured jump to block 1"},
+		&Goto{Name: "$L1"},
+		&Return{Value: varExpr("acc")},
+	}
+	d := newTestDctx()
+	d.stmts = stmts
+	out := d.recoverForOfStmts(stmts)
+	got := StmtsToString(out)
+	if !strings.Contains(got, "for (const v of urls) {") {
+		t.Fatalf("marker loop with setup binding not recovered:\n%s", got)
+	}
+	if !strings.Contains(got, "let u = v;") || !strings.Contains(got, "acc = u + acc;") || !strings.Contains(got, "return acc;") {
+		t.Fatalf("marker loop body or continuation lost:\n%s", got)
+	}
+	for _, bad := range []string{"$L1", "$it", "$r", "getIterator", "unstructured", "goto"} {
+		if strings.Contains(got, bad) {
+			t.Fatalf("marker loop leftover %q:\n%s", bad, got)
+		}
+	}
+}
+
+func TestForOfStmtsKeepsFlatLoopWithUnknownInternalGoto(t *testing.T) {
+	stmts := []Stmt{
+		&Let{Name: "$it", Value: &Raw{Text: "getIterator(xs)"}, Decl: true},
+		&Label{Name: "$L1"},
+		&Let{Name: "$r", Value: &Call{Callee: &Prop{Obj: varExpr("$it"), Name: "next"}}, Decl: true},
+		&If{
+			Cond: &Un{Op: "!", X: &Prop{Obj: varExpr("$r"), Name: "done"}},
+			Then: []Stmt{
+				&If{Cond: varExpr("cond"), Then: []Stmt{&Goto{Name: "$L9"}}},
+				&Assign{Target: varExpr("acc"), Value: &Prop{Obj: varExpr("$r"), Name: "value"}},
+				&Goto{Name: "$L1"},
+			},
+		},
+	}
+	d := newTestDctx()
+	d.stmts = stmts
+	out := d.recoverForOfStmts(stmts)
+	got := StmtsToString(out)
+	if strings.Contains(got, "for (const") {
+		t.Fatalf("flat loop with unknown internal goto was recovered:\n%s", got)
+	}
+	for _, want := range []string{"$L1:", "$L9", "$r.value", "getIterator(xs)"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("failed-closed flat loop lost %q:\n%s", want, got)
+		}
+	}
+}

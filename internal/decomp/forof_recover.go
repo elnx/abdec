@@ -75,15 +75,22 @@ func (d *dctx) recoverForOfIterator(lp *While) (Stmt, bool) {
 		newBody = append(newBody, forOfSubstValueStmt(s, shape.resultName, elem))
 	}
 	newBody = forOfRecoverFlatList(d, newBody, proto, true, newBody)
-	newBody = forOfPruneDeadStores(d, newBody)
+	newBody = forOfPruneDeadStores(d, newBody, shape.resultName)
 	// Every reference to the protocol temporaries must be gone before the
 	// setup statements are removed, otherwise the output would name undefined
 	// variables. Protocol calls left in the body also mean the loop is not
 	// fully understood yet.
 	for _, name := range []string{shape.iterName, shape.nextName, shape.resultName} {
-		if name != "" && forOfMentionsStmts(newBody, name) {
-			return nil, false
+		if name == "" || !forOfMentionsStmts(newBody, name) {
+			continue
 		}
+		// A reused debug local can retain pure writes to the spilled next
+		// method (the call is gone with the protocol prefix). Those writes do
+		// not read the removed iterator and leave a declared local intact.
+		if name == shape.nextName && d.decls[name] && forOfOnlyWriteMentions(newBody, name) {
+			continue
+		}
+		return nil, false
 	}
 	if shape.iterable == nil || forOfMentionsExpr(shape.iterable, shape.iterName) ||
 		forOfHasProtocolCall(newBody) {
@@ -104,7 +111,7 @@ func (d *dctx) recoverForOfKeys(lp *While) (Stmt, bool) {
 	if !ok {
 		return nil, false
 	}
-	newBody := forOfPruneDeadStores(d, forOfCleanBody(body, proto))
+	newBody := forOfPruneDeadStores(d, forOfCleanBody(body, proto), "")
 	if forOfMentionsStmts(newBody, shape.iterName) {
 		return nil, false
 	}
@@ -467,12 +474,7 @@ func forOfDoneGuard(st Stmt, resultName string) bool {
 	if _, ok := guard.Then[0].(*Break); !ok {
 		return false
 	}
-	e := guard.Cond
-	if u, ok := e.(*Un); ok && u.Op == "!!" {
-		e = u.X
-	}
-	p, ok := e.(*Prop)
-	return ok && p.Name == "done" && isVar(p.Obj, resultName)
+	return forOfDoneCondNames(guard.Cond, []string{resultName}, true)
 }
 
 // forOfUndefinedTest recognizes the for-in termination test
@@ -2049,7 +2051,7 @@ func forOfSubstValueExpr(e Expr, resultName, elem string) Expr {
 // the backedge; after the protocol has been removed they would otherwise
 // reference deleted temporaries or add noise. Assignments with side effects
 // and assignments to read variables are kept.
-func forOfPruneDeadStores(d *dctx, body []Stmt) []Stmt {
+func forOfPruneDeadStores(d *dctx, body []Stmt, resultName string) []Stmt {
 	// emitLoop materializes loop-written registers as a trailing run of plain
 	// assignments at the backedge. Only that run is considered; user
 	// statements earlier in the body are always preserved.
@@ -2064,10 +2066,17 @@ func forOfPruneDeadStores(d *dctx, body []Stmt) []Stmt {
 		}
 		start--
 	}
-	out := append([]Stmt(nil), body[:start]...)
+	before := body[:start]
+	out := append([]Stmt(nil), before...)
 	for _, s := range body[start:] {
 		a := s.(*Assign)
 		v := a.Target.(*Var)
+		if resultName != "" {
+			if rv, ok := a.Value.(*Var); ok && rv.Name == resultName &&
+				forOfReadCount(v.Name, before) == 0 {
+				continue
+			}
+		}
 		if forOfReadCount(v.Name, d.stmts) == 0 && forOfReadCount(v.Name, body) == 0 {
 			continue
 		}
@@ -2149,6 +2158,13 @@ func forOfReadCountExpr(e Expr, name string) int {
 		}
 	})
 	return n
+}
+
+// forOfOnlyWriteMentions reports that name is never read in stmts. Writes
+// (including declaration slots) may remain because they cannot touch the
+// removed iterator protocol.
+func forOfOnlyWriteMentions(stmts []Stmt, name string) bool {
+	return forOfReadCount(name, stmts) == 0
 }
 
 // forOfMentionsStmts reports whether any statement names name.

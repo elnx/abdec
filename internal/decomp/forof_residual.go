@@ -138,32 +138,63 @@ func forOfRecoverMarkerLoops(d *dctx, stmts []Stmt, proto *forOfProtocol, avoid 
 // they already targeted; any transfer whose destination would change with the
 // new loop makes recovery refuse and keep the original statements.
 func forOfMarkerLoopAt(d *dctx, stmts []Stmt, i int, proto *forOfProtocol, avoid []Stmt) (*ForOf, int, int, bool) {
-	setupIdx := -1
 	labelIdx := i
 	if _, ok := stmts[i].(*Label); !ok {
-		if i+1 >= len(stmts) {
+		// One or two protocol bindings may precede the header label.
+		for k := i; k < len(stmts) && k <= i+2; k++ {
+			if _, ok := stmts[k].(*Label); ok {
+				labelIdx = k
+				break
+			}
+			name, value, bind := forOfBindStmt(stmts[k])
+			if !bind || name == "" || value == nil {
+				return nil, 0, 0, false
+			}
+			if _, ok := forOfIterRawArg(value); ok {
+				continue
+			}
+			if p, ok := value.(*Prop); ok && p.Name == "next" {
+				continue
+			}
 			return nil, 0, 0, false
 		}
-		if _, ok := stmts[i+1].(*Label); !ok {
+		if labelIdx == i {
 			return nil, 0, 0, false
 		}
-		_, value, ok := forOfBindStmt(stmts[i])
-		if !ok || value == nil {
-			return nil, 0, 0, false
-		}
-		if _, ok := forOfIterRawArg(value); !ok {
-			return nil, 0, 0, false
-		}
-		setupIdx = i
-		labelIdx = i + 1
 	}
 	label, ok := stmts[labelIdx].(*Label)
 	if !ok || !strings.HasPrefix(label.Name, "$L") || labelIdx+3 >= len(stmts) {
 		return nil, 0, 0, false
 	}
+	setupStart, setupIter, setupArg, setupNext, setupOK := forOfLabeledSetup(stmts, labelIdx)
+	if labelIdx > i {
+		if !setupOK || setupStart != i {
+			return nil, 0, 0, false
+		}
+	} else if setupOK && setupStart < i {
+		setupOK = false
+	}
 	res, ok := forOfResultCall(stmts[labelIdx+1])
-	if !ok || res.name == "" || res.iterable == nil {
+	if !ok || res.name == "" {
 		return nil, 0, 0, false
+	}
+	if res.nextName != "" {
+		if !setupOK || setupNext == "" || res.nextName != setupNext {
+			return nil, 0, 0, false
+		}
+	}
+	if res.iterName != "" && setupOK && setupIter != "" && res.iterName != setupIter {
+		return nil, 0, 0, false
+	}
+	iterable := res.iterable
+	if iterable != nil && setupOK && setupArg != "" && !forOfSameIterable(&Raw{Text: setupArg}, iterable) {
+		return nil, 0, 0, false
+	}
+	if iterable == nil {
+		if !setupOK || setupArg == "" {
+			return nil, 0, 0, false
+		}
+		iterable = &Raw{Text: setupArg}
 	}
 	marker, ok := stmts[labelIdx+2].(*Comment)
 	if !ok || !forOfDoneMarkerCond(marker.Text, res.name) {
@@ -174,14 +205,13 @@ func forOfMarkerLoopAt(d *dctx, stmts []Stmt, i int, proto *forOfProtocol, avoid
 	for j := bodyStart; j < len(stmts) && back < 0; j++ {
 		switch x := stmts[j].(type) {
 		case *Goto:
-			if x.Name != label.Name {
-				return nil, 0, 0, false
+			if x.Name == label.Name {
+				back = j
 			}
-			back = j
-		case *Break, *Continue, *labeledBreak, *labeledContinue, *Label:
+		case *Break, *Continue, *labeledBreak, *labeledContinue:
 			return nil, 0, 0, false
 		case *RawStmt:
-			if strings.Contains(x.Text, "goto ") {
+			if strings.Contains(x.Text, "goto ") && !strings.Contains(x.Text, "goto "+label.Name) {
 				return nil, 0, 0, false
 			}
 		}
@@ -212,15 +242,9 @@ func forOfMarkerLoopAt(d *dctx, stmts []Stmt, i int, proto *forOfProtocol, avoid
 	if !forOfMarkerLoopSafe(bodyRaw, label.Name, labels, forOfLoopScope{}) {
 		return nil, 0, 0, false
 	}
-	setupName := ""
 	start := labelIdx
-	if setupIdx >= 0 {
-		name, value, _ := forOfBindStmt(stmts[setupIdx])
-		arg, ok := forOfIterRawArg(value)
-		if ok && forOfSameIterable(&Raw{Text: arg}, res.iterable) {
-			setupName = name
-			start = setupIdx
-		}
+	if setupOK && setupStart < start {
+		start = setupStart
 	}
 	elem := forOfFreshNameAvoid(d, bodyRaw, avoid, "v")
 	newBody := make([]Stmt, 0, len(bodyRaw))
@@ -228,16 +252,20 @@ func forOfMarkerLoopAt(d *dctx, stmts []Stmt, i int, proto *forOfProtocol, avoid
 		newBody = append(newBody, forOfSubstValueStmt(s, res.name, elem))
 	}
 	newBody = forOfLoopLabelContinue(newBody, label.Name)
-	newBody = forOfPruneDeadStores(d, newBody)
-	for _, name := range []string{setupName, res.name} {
-		if name != "" && forOfMentionsStmts(newBody, name) {
-			return nil, 0, 0, false
+	newBody = forOfPruneDeadStores(d, newBody, res.name)
+	for _, name := range []string{setupIter, setupNext, res.name} {
+		if name == "" || !forOfMentionsStmts(newBody, name) {
+			continue
 		}
+		if name == setupNext && d.decls[name] && forOfOnlyWriteMentions(newBody, name) {
+			continue
+		}
+		return nil, 0, 0, false
 	}
 	if forOfHasProtocolCall(newBody) {
 		return nil, 0, 0, false
 	}
-	return &ForOf{Decl: elem, Iterable: res.iterable, Body: newBody}, start, back - start + 1, true
+	return &ForOf{Decl: elem, Iterable: iterable, Body: newBody}, start, back - start + 1, true
 }
 
 // forOfDoneMarkerCond reports whether marker names an iterator done guard on
@@ -248,12 +276,23 @@ func forOfDoneMarkerCond(text, resultName string) bool {
 	if !ok || resultName == "" {
 		return false
 	}
+	done := resultName + ".done"
+	if cond == done {
+		return true
+	}
 	for _, prefix := range []string{"!!", "!"} {
-		if rest, ok := strings.CutPrefix(cond, prefix); ok && rest == resultName+".done" {
+		if rest, ok := strings.CutPrefix(cond, prefix); ok && rest == done {
 			return true
 		}
 	}
-	return cond == resultName+".done"
+	for _, op := range []string{"===", "!==", "==", "!="} {
+		for _, val := range []string{"true", "false"} {
+			if cond == done+" "+op+" "+val || cond == val+" "+op+" "+done {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // forOfGotoCount counts gotos to name, including nested statement lists.
@@ -531,7 +570,7 @@ func forOfFlatLoopAt(d *dctx, stmts []Stmt, i int, proto *forOfProtocol, avoid [
 	for _, s := range forOfCleanBody(bodyRaw, proto) {
 		newBody = append(newBody, forOfSubstValueStmt(s, res.name, elem))
 	}
-	newBody = forOfPruneDeadStores(d, newBody)
+	newBody = forOfPruneDeadStores(d, newBody, res.name)
 	for _, name := range []string{setupName, res.name} {
 		if name != "" && forOfMentionsStmts(newBody, name) {
 			return nil, 0, 0, false
@@ -1026,20 +1065,44 @@ func forOfLabeledLoopAt(d *dctx, stmts []Stmt, i int, proto *forOfProtocol, avoi
 	}
 	j++
 	aliases := make([]string, 0, 2)
+	var prefixDecls []Stmt
 	for j < len(stmts) {
 		name, value, bind := forOfBindStmt(stmts[j])
-		if !bind || value == nil {
-			break
+		if bind && value != nil {
+			v, isVar := value.(*Var)
+			if isVar && v.Name == res.name && (strings.HasPrefix(name, "$") || forLooksLikeTemp(name)) {
+				aliases = append(aliases, name)
+				j++
+				continue
+			}
 		}
-		v, isVar := value.(*Var)
-		if !isVar || v.Name != res.name || !(strings.HasPrefix(name, "$") || forLooksLikeTemp(name)) {
-			break
+		if forOfDoneExprStmt(stmts[j], res.name, aliases) {
+			j++
+			continue
 		}
-		aliases = append(aliases, name)
-		j++
-	}
-	if j < len(stmts) && forOfDoneExprStmt(stmts[j], res.name, aliases) {
-		j++
+		// Loop-local declarations and dead pure register stores can be
+		// materialized between the next() call and the done guard. Keep
+		// declarations in the recovered body; drop a pure store only when its
+		// target is read nowhere in the method.
+		if l, ok := stmts[j].(*Let); ok {
+			if l.Value == nil {
+				prefixDecls = append(prefixDecls, stmts[j])
+				j++
+				continue
+			}
+			if l.Name != "" && pureExpr(l.Value) && forOfReadCount(l.Name, d.stmts) == 0 {
+				j++
+				continue
+			}
+		}
+		if a, ok := stmts[j].(*Assign); ok {
+			if tv, ok := a.Target.(*Var); ok && pureExpr(a.Value) &&
+				forOfReadCount(tv.Name, d.stmts) == 0 {
+				j++
+				continue
+			}
+		}
+		break
 	}
 	if j >= len(stmts) {
 		return nil, 0, 0, false
@@ -1111,14 +1174,8 @@ func forOfLabeledLoopAt(d *dctx, stmts []Stmt, i int, proto *forOfProtocol, avoi
 	if avoidGotos != bodyGotos+1 {
 		return nil, 0, 0, false
 	}
-	// A top-level label inside the body (other than the trailing continue
-	// aliases stripped above) is a join for an inner path the flat loop cannot
-	// safely fold.
-	for _, s := range bodyRaw {
-		if _, ok := s.(*Label); ok {
-			return nil, 0, 0, false
-		}
-	}
+	// Internal labels are preserved inside the recovered body; the safety
+	// checks below reject transfers that would retarget or escape the loop.
 	aliasSet := map[string]bool{}
 	for _, name := range headerAliases {
 		if name == exitLabel || name == label.Name {
@@ -1138,6 +1195,9 @@ func forOfLabeledLoopAt(d *dctx, stmts []Stmt, i int, proto *forOfProtocol, avoi
 	if exitLabel != "" && labels[exitLabel] {
 		return nil, 0, 0, false
 	}
+	if labels[headerLabel] {
+		return nil, 0, 0, false
+	}
 	if !forOfLabeledSafe(bodyRaw, headerLabel, exitLabel, labels, forOfLoopScope{}) {
 		return nil, 0, 0, false
 	}
@@ -1152,12 +1212,15 @@ func forOfLabeledLoopAt(d *dctx, stmts []Stmt, i int, proto *forOfProtocol, avoi
 	}
 	// Rewrite the remaining result alias copies before cleaning so protocol
 	// cleanup does not mistake a value extraction for a dead temporary store.
-	newBody := make([]Stmt, 0, len(bodyRaw))
+	newBody := make([]Stmt, 0, len(prefixDecls)+len(bodyRaw))
+	for _, s := range forOfCleanBody(prefixDecls, proto) {
+		newBody = append(newBody, forOfSubstValueStmt(s, res.name, elem))
+	}
 	for _, s := range forOfCleanBody(bodyRaw, proto) {
 		newBody = append(newBody, forOfSubstValueStmt(s, res.name, elem))
 	}
 	newBody = forOfRewriteNamedGotos(newBody, headerLabel, exitLabel)
-	newBody = forOfPruneDeadStores(d, newBody)
+	newBody = forOfPruneDeadStores(d, newBody, res.name)
 	newBody = forOfDropUnusedLabels(newBody)
 	newBody = forOfFoldForwardEntryBranch(newBody)
 	newBody = forOfDropUnusedLabels(newBody)
@@ -1169,9 +1232,13 @@ func forOfLabeledLoopAt(d *dctx, stmts []Stmt, i int, proto *forOfProtocol, avoi
 		}
 	}
 	for _, name := range []string{setupIter, setupNext, res.name} {
-		if name != "" && forOfMentionsStmts(newBody, name) {
-			return nil, 0, 0, false
+		if name == "" || !forOfMentionsStmts(newBody, name) {
+			continue
 		}
+		if name == setupNext && d.decls[name] && forOfOnlyWriteMentions(newBody, name) {
+			continue
+		}
+		return nil, 0, 0, false
 	}
 	for _, alias := range aliases {
 		if forOfMentionsStmts(newBody, alias) {
@@ -1279,25 +1346,69 @@ func forOfRenameGotosTo(stmts []Stmt, aliases map[string]bool, target string) []
 // positive selects `r.done` (including the !! truthiness wrapper used by the
 // emitter); otherwise the condition must be the negated `!r.done` form.
 func forOfDoneCondNames(cond Expr, names []string, positive bool) bool {
-	if !positive {
+	neg := false
+	for {
 		u, ok := cond.(*Un)
-		if !ok || u.Op != "!" {
-			return false
+		if !ok || (u.Op != "!" && u.Op != "!!") {
+			break
+		}
+		if u.Op == "!" {
+			neg = !neg
 		}
 		cond = u.X
 	}
-	if u, ok := cond.(*Un); ok && u.Op == "!!" {
-		cond = u.X
-	}
-	p, ok := cond.(*Prop)
-	if !ok || p.Name != "done" {
-		return false
-	}
-	v, ok := p.Obj.(*Var)
+	isDone, ok := forOfDoneTerm(cond, names)
 	if !ok {
 		return false
 	}
-	return slices.Contains(names, v.Name)
+	truthWhenDone := isDone
+	if neg {
+		truthWhenDone = !truthWhenDone
+	}
+	return truthWhenDone == positive
+}
+
+// forOfDoneTerm reports whether cond is a direct done test and whether it is
+// true when the iterator is done. Boolean comparisons are included so guards
+// like done !== true and done === false fold the same as !done.
+func forOfDoneTerm(cond Expr, names []string) (isDone bool, ok bool) {
+	if p, okp := cond.(*Prop); okp && p.Name == "done" {
+		v, okv := p.Obj.(*Var)
+		if okv && slices.Contains(names, v.Name) {
+			return true, true
+		}
+	}
+	b, okb := cond.(*Bin)
+	if !okb || (b.Op != "==" && b.Op != "===" && b.Op != "!=" && b.Op != "!==") {
+		return false, false
+	}
+	propDone := func(e Expr) bool {
+		p, ok := e.(*Prop)
+		if !ok || p.Name != "done" {
+			return false
+		}
+		v, ok := p.Obj.(*Var)
+		return ok && slices.Contains(names, v.Name)
+	}
+	var boolSide Expr
+	switch {
+	case propDone(b.L):
+		boolSide = b.R
+	case propDone(b.R):
+		boolSide = b.L
+	default:
+		return false, false
+	}
+	c, okc := boolSide.(*Const)
+	if !okc || (c.Text != "true" && c.Text != "false") {
+		return false, false
+	}
+	eq := b.Op == "==" || b.Op == "==="
+	doneWhenTrue := c.Text == "true"
+	if !eq {
+		doneWhenTrue = !doneWhenTrue
+	}
+	return doneWhenTrue, true
 }
 
 func forOfDoneExprStmt(st Stmt, resultName string, aliases []string) bool {
