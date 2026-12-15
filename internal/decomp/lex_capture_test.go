@@ -488,3 +488,233 @@ func TestUnrelatedScopeNamesDoNotNameOtherMethods(t *testing.T) {
 func lexNewEnvWithName(id int) []byte {
 	return []byte{0xb6, 0x00, byte(id), byte(id >> 8)}
 }
+
+// TestDefineFuncTargetNameCapturedByDeferredStore covers the Reflect-shaped
+// defining method: a named function closure is stored into a lexical slot after
+// the inner method was already defined, and the inner method reads the slot with
+// no hole guard of its own.
+func TestDefineFuncTargetNameCapturedByDeferredStore(t *testing.T) {
+	outer := lexConcat(
+		lexNewEnv(1),
+		lexDefineFunc(3), // inner method, defined before the slot is stored
+		lexDefineFunc(4), // target method 2: #***^1*#MakeDictionary
+		lexStLexVar(0, 0),
+		lexRet(),
+	)
+	inner := lexConcat(lexLdLexVar(0, 0), lexRet())
+	named := lexRet()
+	f, c := lexSlotFixtureFile(t,
+		lexSlotFixtureMethod{name: "#***^1*#", code: outer, numVRegs: 2},
+		lexSlotFixtureMethod{name: "#***^1*#^1", code: inner, numVRegs: 2},
+		lexSlotFixtureMethod{name: "#***^1*#MakeDictionary", code: named, numVRegs: 2},
+	)
+	graph := buildClosureGraph(f, c)
+	if got := lexCaptureSlot(t, graph, c.Methods[1], 0, 0); got != "MakeDictionary" {
+		t.Fatalf("defined function capture = %q, want MakeDictionary", got)
+	}
+	d, stmts := lexSlotRead(f, c.Methods[1], 0, 0)
+	if got, want := exprString(d.acc()), "MakeDictionary"; got != want {
+		t.Fatalf("captured function read = %s, want %s", got, want)
+	}
+	if strings.Contains(stmts, "$lex") {
+		t.Fatalf("named function capture stayed unresolved:\n%s", stmts)
+	}
+}
+
+// TestAnonymousDefineFuncUsesExplicitSlotAlias checks that an anonymous target
+// does not invent a source name and instead falls back to an explicit
+// slot-identified capture alias.
+func TestAnonymousDefineFuncUsesExplicitSlotAlias(t *testing.T) {
+	outer := lexConcat(
+		lexNewEnv(1),
+		lexDefineFunc(4), // target method 2 is anonymous
+		lexStLexVar(0, 0),
+		lexDefineFunc(3),
+		lexRet(),
+	)
+	inner := lexConcat(lexLdLexVar(0, 0), lexRet())
+	f, c := lexSlotFixtureFile(t,
+		lexSlotFixtureMethod{name: "#~@1>#outer", code: outer, numVRegs: 2},
+		lexSlotFixtureMethod{name: "#~@1>@2**#inner", code: inner, numVRegs: 2},
+		lexSlotFixtureMethod{name: "#~@1>@2**#", code: lexRet(), numVRegs: 2},
+	)
+	graph := buildClosureGraph(f, c)
+	if got := lexCaptureSlot(t, graph, c.Methods[1], 0, 0); got != "" {
+		t.Fatalf("anonymous function produced source name %q", got)
+	}
+	d, stmts := lexSlotRead(f, c.Methods[1], 0, 0)
+	const alias = "$capture_value_l0s0"
+	if got, want := exprString(d.acc()), alias; got != want {
+		t.Fatalf("anonymous function capture = %s, want %s", got, want)
+	}
+	if !strings.Contains(stmts, "let "+alias+": any;") {
+		t.Fatalf("fallback capture alias is not declared:\n%s", stmts)
+	}
+}
+
+// TestGenericConflictKeepsSafeAlias checks that different generic register
+// origins do not discard a captured slot; the resolver emits a safe alias.
+func TestGenericConflictKeepsSafeAlias(t *testing.T) {
+	outer := lexConcat(
+		lexNewEnv(1),
+		lexLda(0),
+		lexStLexVar(0, 0),
+		lexLda(1),
+		lexStLexVar(0, 0),
+		lexDefineFunc(3),
+		lexRet(),
+	)
+	inner := lexConcat(lexLdLexVar(0, 0), lexRet())
+	f, c := lexSlotFixtureFile(t,
+		lexSlotFixtureMethod{name: "#~@1>#outer", code: outer, numVRegs: 2},
+		lexSlotFixtureMethod{name: "#~@1>@2**#inner", code: inner, numVRegs: 1},
+	)
+	graph := buildClosureGraph(f, c)
+	if got := lexCaptureSlot(t, graph, c.Methods[1], 0, 0); got != "v0" {
+		t.Fatalf("generic conflict slot = %q, want first origin v0", got)
+	}
+	d, stmts := lexSlotRead(f, c.Methods[1], 0, 0)
+	const alias = "$capture_v0"
+	if got, want := exprString(d.acc()), alias; got != want {
+		t.Fatalf("generic conflict read = %s, want %s", got, want)
+	}
+	if !strings.Contains(stmts, "let "+alias+": any;") || strings.Contains(stmts, "$lex") {
+		t.Fatalf("generic conflict did not produce a safe alias:\n%s", stmts)
+	}
+}
+
+// TestNonGenericNameBeatsGenericOrigin checks that a meaningful function name
+// replaces an earlier generic register origin in the same slot.
+func TestNonGenericNameBeatsGenericOrigin(t *testing.T) {
+	outer := lexConcat(
+		lexNewEnv(1),
+		lexLda(0),
+		lexStLexVar(0, 0),
+		lexDefineFunc(4), // target method 2: MakeDictionary
+		lexStLexVar(0, 0),
+		lexDefineFunc(3),
+		lexRet(),
+	)
+	inner := lexConcat(lexLdLexVar(0, 0), lexRet())
+	f, c := lexSlotFixtureFile(t,
+		lexSlotFixtureMethod{name: "#~@1>#outer", code: outer, numVRegs: 2},
+		lexSlotFixtureMethod{name: "#~@1>@2**#inner", code: inner, numVRegs: 2},
+		lexSlotFixtureMethod{name: "#~@1>#MakeDictionary", code: lexRet(), numVRegs: 2},
+	)
+	graph := buildClosureGraph(f, c)
+	if got := lexCaptureSlot(t, graph, c.Methods[1], 0, 0); got != "MakeDictionary" {
+		t.Fatalf("slot = %q, want MakeDictionary over generic origin", got)
+	}
+	d, _ := lexSlotRead(f, c.Methods[1], 0, 0)
+	if got, want := exprString(d.acc()), "MakeDictionary"; got != want {
+		t.Fatalf("captured read = %s, want %s", got, want)
+	}
+}
+
+// TestGuardNamePreferredOverGenericCapture checks that a hole guard in the
+// target method supplies a meaningful binding name instead of a captured
+// fallback register origin.
+func TestGuardNamePreferredOverGenericCapture(t *testing.T) {
+	outer := lexConcat(
+		lexNewEnv(1),
+		lexLda(0),
+		lexStLexVar(0, 0),
+		lexDefineFunc(3),
+		lexRet(),
+	)
+	inner := lexConcat(
+		lexLdLexVar(0, 0),
+		lexSta(0),
+		lexHoleGuard(0), // "captured"
+		lexRet(),
+	)
+	f, c := lexSlotFixtureFile(t,
+		lexSlotFixtureMethod{name: "#~@1>#outer", code: outer, numVRegs: 2},
+		lexSlotFixtureMethod{name: "#~@1>@2**#inner", code: inner, numVRegs: 1},
+	)
+	res, err := Method(f, c.Methods[1])
+	if err != nil {
+		t.Fatalf("decompile guarded capture: %v", err)
+	}
+	out := StmtsToString(res.Stmts)
+	if !strings.Contains(out, "captured") {
+		t.Fatalf("guarded capture did not use guard name:\n%s", out)
+	}
+	if strings.Contains(out, "$lex") || strings.Contains(out, "this(") || strings.Contains(out, "$capture_") {
+		t.Fatalf("guarded capture collided or stayed unresolved:\n%s", out)
+	}
+}
+
+// TestCapturedModuleBindingUsesDeferredStore checks module import provenance is
+// captured even when the inner method is defined before the slot store.
+func TestCapturedModuleBindingUsesDeferredStore(t *testing.T) {
+	outer := lexConcat(
+		lexNewEnv(1),
+		lexDefineFunc(3),
+		[]byte{0x7e, 0x00}, // ldexternalmodulevar 0
+		lexStLexVar(0, 0),
+		lexRet(),
+	)
+	inner := lexConcat(lexLdLexVar(0, 0), lexRet())
+	f, c := lexSlotFixtureFile(t,
+		lexSlotFixtureMethod{name: "#~@1>#outer", code: outer, numVRegs: 2},
+		lexSlotFixtureMethod{name: "#~@1>@2**#inner", code: inner, numVRegs: 2},
+	)
+	lexAttachTestModule(t, f, c)
+	graph := buildClosureGraph(f, c)
+	if got := lexCaptureSlot(t, graph, c.Methods[1], 0, 0); got != "X" {
+		t.Fatalf("module capture = %q, want X", got)
+	}
+	d, stmts := lexSlotRead(f, c.Methods[1], 0, 0)
+	if got, want := exprString(d.acc()), "X"; got != want {
+		t.Fatalf("module read = %s, want %s", got, want)
+	}
+	if strings.Contains(stmts, "$lex") {
+		t.Fatalf("module capture stayed unresolved:\n%s", stmts)
+	}
+}
+
+// TestUnnamedCaptureAliasNeverBecomesReceiver checks that an explicit fallback
+// alias for an unnamed object capture stays distinct from the target receiver.
+func TestUnnamedCaptureAliasNeverBecomesReceiver(t *testing.T) {
+	outer := lexConcat(
+		lexNewEnv(1),
+		[]byte{0x04}, // createemptyobject
+		lexStLexVar(0, 0),
+		lexDefineFunc(3),
+		lexRet(),
+	)
+	inner := lexConcat(
+		lexLdLexVar(0, 0),
+		lexSta(0),
+		lexLda(8), // target a3 receiver (NumVRegs=5)
+		lexLdObjByName(1),
+		lexSta(1),
+		lexLda(0),
+		[]byte{0x2a, 0x00, 0x01}, // callarg1 0, v1
+		lexRet(),
+	)
+	f, c := lexSlotFixtureFile(t,
+		lexSlotFixtureMethod{name: "#~@1>#outer", code: outer, numVRegs: 2},
+		lexSlotFixtureMethod{name: "#~@1>@2**#inner", code: inner, numVRegs: 5, numArgs: 4},
+	)
+	res, err := Method(f, c.Methods[1])
+	if err != nil {
+		t.Fatalf("decompile unnamed capture: %v", err)
+	}
+	cache := newMethodCache()
+	cache.m[c.Methods[1]] = &methodEntry{res: res}
+	var b strings.Builder
+	renderMethodBody(&b, f, c.Methods[1], cache)
+	out := b.String()
+	const alias = "$capture_value_l0s0"
+	if !strings.Contains(out, "let "+alias+": any;") {
+		t.Fatalf("missing explicit slot alias declaration:\n%s", out)
+	}
+	if !strings.Contains(out, alias+"(this.other)") {
+		t.Fatalf("alias was not used distinctly from this:\n%s", out)
+	}
+	if strings.Contains(out, "this(") || strings.Contains(out, "$lex") {
+		t.Fatalf("unnamed capture leaked into receiver or placeholder:\n%s", out)
+	}
+}

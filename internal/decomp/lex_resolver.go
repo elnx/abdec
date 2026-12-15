@@ -36,14 +36,19 @@ type lexAliasKey struct {
 
 // captureBinding resolves the captured environment slot at stack index idx and
 // slot. idx <= 0 addresses the captured chain; positive indexes are the
-// method's own lexical environments. A non-colliding captured name is used
-// directly, then a non-colliding hole-guard name, then a safe alias for the
-// original recovered name.
+// method's own lexical environments. Strong source names are used directly,
+// followed by hole guards, property hints, and fallback register origins; a
+// colliding or generic name becomes a safe alias. A slot known to have been
+// assigned without any recoverable name gets an explicit slot-identified
+// capture alias.
 func (r *lexResolver) captureBinding(idx, slot int, in *isa.Inst) (lexBinding, bool) {
 	if r == nil || r.d == nil || r.d.m == nil || r.d.m.Code == nil {
 		return lexBinding{}, false
 	}
 	raw := ""
+	rawGeneric := false
+	rawWeak := false
+	touched := false
 	key := lexAliasKey{}
 	if idx <= 0 {
 		level := -idx
@@ -51,6 +56,9 @@ func (r *lexResolver) captureBinding(idx, slot int, in *isa.Inst) (lexBinding, b
 		if graph := r.d.closureGraph(); graph != nil {
 			if chain := graph.captures[r.d.m.ID]; chain != nil && level < len(chain.levels) {
 				raw = chain.levels[level][slot]
+				rawGeneric = chain.isGeneric(level, slot)
+				rawWeak = chain.isWeak(level, slot)
+				touched = chain.seenAt(level, slot)
 			}
 		}
 	} else {
@@ -62,17 +70,40 @@ func (r *lexResolver) captureBinding(idx, slot int, in *isa.Inst) (lexBinding, b
 			guard = name
 		}
 	}
+	rawUsable := raw != "" && lexSourceName(raw)
+	guardUsable := guard != "" && lexSourceName(guard)
+	// A non-generic source name can be emitted directly when it does not
+	// collide. Hole guards and property-derived hints sit between a strong
+	// source name and a bare fallback register origin.
+	if raw != "" && !rawGeneric && !rawWeak && !r.d.lexNameCollides(raw) {
+		return lexBinding{name: raw}, true
+	}
+	if guardUsable && !r.d.lexNameCollides(guard) {
+		return lexBinding{name: guard}, true
+	}
+	if raw != "" && !rawGeneric && rawWeak && !r.d.lexNameCollides(raw) {
+		return lexBinding{name: raw}, true
+	}
 	if raw != "" && !r.d.lexNameCollides(raw) {
 		return lexBinding{name: raw}, true
 	}
-	if guard != "" && !r.d.lexNameCollides(guard) {
-		return lexBinding{name: guard}, true
-	}
-	origin := raw
-	if !lexSourceName(raw) && guard != "" {
+	origin := ""
+	// Prefer meaningful provenance (source-level raw name or hole guard) over
+	// a property guess or generic register origin when choosing the alias.
+	switch {
+	case rawUsable && !rawGeneric && !rawWeak:
+		origin = raw
+	case guardUsable:
 		origin = guard
+	case rawUsable && !rawGeneric:
+		origin = raw
+	case raw != "":
+		origin = raw
 	}
 	if origin == "" {
+		if key.captured && touched {
+			return lexBinding{name: r.unknownAlias(key), alias: true}, true
+		}
 		return lexBinding{}, false
 	}
 	return lexBinding{name: r.alias(origin, key), alias: true}, true
@@ -84,6 +115,22 @@ func (r *lexResolver) captureBinding(idx, slot int, in *isa.Inst) (lexBinding, b
 // remaining collision with the target namespace adds a numeric suffix.
 func (r *lexResolver) alias(origin string, key lexAliasKey) string {
 	base := lexAliasBase(origin, key)
+	name := base
+	for n := 2; !r.aliasAvailable(name); n++ {
+		name = fmt.Sprintf("%s_%d", base, n)
+	}
+	return name
+}
+
+// unknownAlias allocates an explicit capture identifier for a slot whose value
+// was assigned but whose source binding name is not recoverable. The slot
+// identity is always part of the name so different unknown slots never merge
+// and the output does not pretend to know a source name.
+func (r *lexResolver) unknownAlias(key lexAliasKey) string {
+	base := fmt.Sprintf("$capture_value_l%ds%d", key.level, key.slot)
+	if !key.captured {
+		base = fmt.Sprintf("$capture_value_e%ds%d", key.env, key.slot)
+	}
 	name := base
 	for n := 2; !r.aliasAvailable(name); n++ {
 		name = fmt.Sprintf("%s_%d", base, n)
