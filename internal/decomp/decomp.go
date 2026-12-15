@@ -112,6 +112,12 @@ type dctx struct {
 	// ir reports that the value-IR backend produced this method rather than
 	// the legacy emitter. It surfaces migration coverage in BuildStats.
 	ir bool
+	// classNames caches the rendered method-name map per class while this
+	// method is being decompiled. Method references are frequent and a map
+	// depends on the whole class, so recomputing it per reference is wasteful;
+	// keeping the cache on the dctx avoids a process-global cache retaining
+	// every decompiled ABC.
+	classNames map[*abc.Class]methodNames
 }
 
 // emitRangeSpan records one active emitRange span [lo,hi).
@@ -1777,7 +1783,7 @@ func (d *dctx) methodRef(in *isa.Inst) Expr {
 		if v.Kind == isa.ID && v.IDKind == "method" {
 			if off, ok := d.f.ResolveOffsetByIndex(d.m.ID, uint32(v.U)); ok {
 				if fm := d.f.MethodAt(off); fm != nil {
-					return varExpr(methodRefName(d.f, fm))
+					return varExpr(d.methodRefName(fm))
 				}
 			}
 		}
@@ -1793,25 +1799,51 @@ func (d *dctx) methodRef(in *isa.Inst) Expr {
 func methodRefName(f *abc.File, m *abc.Method) string {
 	if f != nil {
 		if c := f.ClassAt(m.ClassID); c != nil {
-			// A constructor definition renders as "constructor", but a
-			// reference to it constructs the class: new ProbeRunner(), not
-			// new constructor(). The class name is also the source-level
-			// declaration a reader searches for.
-			if m.IsConstructor() && c.Name != "" {
-				return sanitizeMember(c.Name)
-			}
-			if n, ok := classMethodNames(c).lookup(m); ok {
-				if n != "constructor" {
-					return n
-				}
-				if c.Name != "" {
-					return sanitizeMember(c.Name)
-				}
-				return n
-			}
+			return methodRefNameIn(c, classMethodNames(c), m)
 		}
 	}
 	return sanitizeMember(m.Name)
+}
+
+// methodRefNameIn resolves m against one class's rendered method-name map.
+func methodRefNameIn(c *abc.Class, names methodNames, m *abc.Method) string {
+	// A constructor definition renders as "constructor", but a reference to
+	// it constructs the class: new ProbeRunner(), not new constructor(). The
+	// class name is also the source-level declaration a reader searches for.
+	if m.IsConstructor() && c.Name != "" {
+		return sanitizeMember(c.Name)
+	}
+	if n, ok := names.lookup(m); ok {
+		if n != "constructor" {
+			return n
+		}
+		if c.Name != "" {
+			return sanitizeMember(c.Name)
+		}
+		return n
+	}
+	return sanitizeMember(m.Name)
+}
+
+// methodRefName resolves a method reference for one decompilation context,
+// caching the class name map across the references of this method.
+func (d *dctx) methodRefName(m *abc.Method) string {
+	if d == nil || d.f == nil {
+		return sanitizeMember(m.Name)
+	}
+	c := d.f.ClassAt(m.ClassID)
+	if c == nil {
+		return sanitizeMember(m.Name)
+	}
+	names, ok := d.classNames[c]
+	if !ok {
+		names = classMethodNames(c)
+		if d.classNames == nil {
+			d.classNames = map[*abc.Class]methodNames{}
+		}
+		d.classNames[c] = names
+	}
+	return methodRefNameIn(c, names, m)
 }
 
 func (d *dctx) classNameFromLiteral(off uint32) string {

@@ -889,20 +889,12 @@ type methodNames struct {
 	byID  map[uint32]string
 }
 
-// classMethodNamesCache memoizes the class-level name map. Classes are fully
-// parsed before decompilation starts (abc.Open freezes the file), and the
-// returned maps are read-only, so concurrent method references may share it.
-var classMethodNamesCache sync.Map // map[*abc.Class]methodNames
-
 // classMethodNames assigns the name renderClass emits for every method
 // definition of c. Iteration, the skipped records and methodDisplayName's
 // per-class duplicate numbering are shared with renderClass, so method
 // references resolved through methodRef always match a definition of the same
 // class.
 func classMethodNames(c *abc.Class) methodNames {
-	if cached, ok := classMethodNamesCache.Load(c); ok {
-		return cached.(methodNames)
-	}
 	names := methodNames{
 		byPtr: make(map[*abc.Method]string, len(c.Methods)),
 		byID:  make(map[uint32]string, len(c.Methods)),
@@ -921,7 +913,6 @@ func classMethodNames(c *abc.Class) methodNames {
 			names.byID[m.ID] = n
 		}
 	}
-	classMethodNamesCache.Store(c, names)
 	return names
 }
 
