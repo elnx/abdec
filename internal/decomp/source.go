@@ -249,6 +249,9 @@ func buildGroup(f *abc.File, g *sourceGroup, abcName string, sem chan struct{}, 
 			if m.Name != "func_main_0" || m.Code == nil {
 				continue
 			}
+			if arkuiSuppressModuleMain(f, c, cache) {
+				continue
+			}
 			mainCount++
 			name := "$moduleMain"
 			if mainCount > 1 {
@@ -670,7 +673,11 @@ func renderClass(b *strings.Builder, f *abc.File, c *abc.Class, seen map[string]
 	fmt.Fprintf(b, "// record: %s (0x%x)\n", c.Descriptor, c.ID)
 	arkui := arkuiClassInfoFor(f, c)
 	writeArkUIDecorators(b, arkui)
-	b.WriteString("export ")
+	names := classMethodNames(c)
+	plan := buildArkUIPagePlan(f, c, arkui, names, cache)
+	if !(arkui.Struct && arkui.Entry) {
+		b.WriteString("export ")
+	}
 	if c.AccessFlags&accessAbstract != 0 {
 		b.WriteString("abstract ")
 	}
@@ -703,10 +710,16 @@ func renderClass(b *strings.Builder, f *abc.File, c *abc.Class, seen map[string]
 		b.WriteByte('\n')
 	}
 
-	names := classMethodNames(c)
 	for _, m := range c.Methods {
 		mn, ok := names.byPtr[m]
 		if !ok {
+			continue
+		}
+		if plan != nil && plan.skip[m] {
+			if m == plan.build.InitialRender && plan.build != nil {
+				stats.methods++
+				writeArkUIBuildMethod(b, plan.build.Roots)
+			}
 			continue
 		}
 		stats.methods++
@@ -716,7 +729,11 @@ func renderClass(b *strings.Builder, f *abc.File, c *abc.Class, seen map[string]
 		ctor := m.IsConstructor() || mn == "constructor"
 		if ctor {
 			fmt.Fprintf(b, "  %sconstructor(...args: any[]) {\n", accessModifier(m.AccessFlags))
-			renderMethodBody(b, f, m, cache)
+			if plan != nil && plan.ctorFilter[m] {
+				renderMethodBodyWithFilter(b, f, m, cache, filterArkUIConstructorStmts)
+			} else {
+				renderMethodBody(b, f, m, cache)
+			}
 			b.WriteString("  }\n\n")
 			continue
 		}
@@ -1049,6 +1066,13 @@ func dropReceiverAliasStmts(stmts []Stmt, aliases map[string]bool) []Stmt {
 }
 
 func renderMethodBody(b *strings.Builder, f *abc.File, m *abc.Method, cache *methodCache) {
+	renderMethodBodyWithFilter(b, f, m, cache, nil)
+}
+
+// renderMethodBodyWithFilter is renderMethodBody with an optional statement
+// filter applied after source rewrites and casts, used to strip compiler
+// constructor scaffolding while keeping user statements.
+func renderMethodBodyWithFilter(b *strings.Builder, f *abc.File, m *abc.Method, cache *methodCache, filter func([]Stmt) []Stmt) {
 	e := cache.get(f, m)
 	if e.err != nil {
 		fmt.Fprintf(b, "    // decompilation failed: %v\n", e.err)
@@ -1068,6 +1092,10 @@ func renderMethodBody(b *strings.Builder, f *abc.File, m *abc.Method, cache *met
 		baseStmts = dropReceiverAliasStmts(baseStmts, rewrite.aliases)
 	}
 	stmts := renameStmts(baseStmts, rewrite.renames)
+	stmts = applyRewrittenCasts(f, m, stmts, mt, rewrite.renames)
+	if filter != nil {
+		stmts = filter(stmts)
+	}
 	if comment := debugSourceComment(m.DebugInfo); comment != "" {
 		b.WriteString("    ")
 		b.WriteString(comment)
@@ -1131,7 +1159,6 @@ func renderMethodBody(b *strings.Builder, f *abc.File, m *abc.Method, cache *met
 		}
 		b.WriteString(";\n")
 	}
-	stmts = applyRewrittenCasts(f, m, stmts, mt, rewrite.renames)
 	for _, s := range stmts {
 		s.writeStmt(b, 2)
 	}
