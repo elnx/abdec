@@ -18,11 +18,13 @@
 
 ```text
 cmd/abdec/           CLI
+cmd/abbench/         反编译质量基准 CLI
 internal/abc/        ABC 解析
 internal/isa/        ISA 表与指令解码
 internal/disasm/     pandasm 风格文本输出（调试/注解用）
 internal/decomp/     基本块、控制流、表达式、源码渲染
 internal/hap/        HAP/HSP 解包
+internal/bench/      基准语料发现与质量评分
 internal/native/     ELF/NAPI 模块探测
 internal/project/    输出目录管理
 tools/genisa.py      ISA 生成器
@@ -34,3 +36,10 @@ tools/genisa.py      ISA 生成器
 - 功能分支提交前先 `git rebase master`，合并时只使用 `git merge --ff-only`；不要在主分支上产生 merge commit。
 - 需要合并多个并行分支时，逐个 rebase 到最新 `master` 后再 fast-forward；无法 fast-forward 时先解决冲突，不要用 `--no-ff` 掩盖。
 - 临时输出和验证目录放在 `tmp/` 或仓库外，不要提交。
+
+## 性能与缓存
+
+- 默认并发使用 `GOMAXPROCS`，不要依赖 `-jobs` 或引入全局信号量；分组调度按源码文件并行并优先调度大组，组内使用有界本地 worker 池，避免大组饥饿和尾延迟。
+- 保持输出顺序和结果确定性，不以并发换输出顺序。
+- 热点路径避免重复解码和重复扫描：方法指令解码、方法索引、闭包图、类布局、模块变量等结果共享缓存；直接或间接改写 AST 后必须同步失效或增量更新相关缓存。
+- 继续优化的方向主要是分配/GC 和 I/O：进一步压缩 `Value`/指令结构、流式写文件而不是把所有反编译结果留在内存，以及将 HAP 资源直接流式解包到目标目录；当前每个方法都会构造 AST，GC 仍是并行扩展的主要上限。
