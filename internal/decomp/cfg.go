@@ -1,6 +1,7 @@
 package decomp
 
 import (
+	"math/bits"
 	"sort"
 	"strings"
 
@@ -42,10 +43,7 @@ func (s bitset) or(other bitset) {
 func (s bitset) count() int {
 	n := 0
 	for _, w := range s {
-		for w != 0 {
-			w &= w - 1
-			n++
-		}
+		n += bits.OnesCount64(w)
 	}
 	return n
 }
@@ -142,13 +140,12 @@ type cfg struct {
 }
 
 func buildCFG(f *abc.File, code []byte, table []abc.TryBlock) *cfg {
-	insts := isa.Decode(code)
+	return buildCFGWithInsts(f, code, table, isa.Decode(code))
+}
+
+func buildCFGWithInsts(f *abc.File, code []byte, table []abc.TryBlock, insts []isa.Inst) *cfg {
 	if len(insts) == 0 {
 		return &cfg{byOffset: map[int]int{}}
-	}
-	instAt := make(map[int]int, len(insts))
-	for i := range insts {
-		instAt[insts[i].Offset] = i
 	}
 	leaders := map[int]bool{0: true}
 	addLeader := func(off int) {
@@ -176,7 +173,7 @@ func buildCFG(f *abc.File, code []byte, table []abc.TryBlock) *cfg {
 		for ci := range tb.Catches {
 			cb := &tb.Catches[ci]
 			addLeader(int(cb.HandlerPC))
-			end := catchEnd(insts, instAt, cb, tb)
+			end := catchEnd(insts, cb, tb)
 			addLeader(end)
 			spans = append(spans, handlerSpan{try: ti, catch: ci, end: end})
 		}
@@ -188,15 +185,15 @@ func buildCFG(f *abc.File, code []byte, table []abc.TryBlock) *cfg {
 	sort.Ints(offs)
 	c := &cfg{byOffset: map[int]int{}}
 	for i, off := range offs {
-		startIdx, ok := instAt[off]
-		if !ok {
+		startIdx := findInstIndex(insts, off)
+		if startIdx < 0 {
 			continue
 		}
 		end := len(code)
 		endIdx := len(insts)
 		if i+1 < len(offs) {
 			end = offs[i+1]
-			if j, ok := instAt[end]; ok {
+			if j := findInstIndex(insts, end); j >= 0 {
 				endIdx = j
 			}
 		}
@@ -266,12 +263,12 @@ func buildCFG(f *abc.File, code []byte, table []abc.TryBlock) *cfg {
 // catchEnd estimates where a handler's code ends. ArkTS writers store the
 // handler size when known; otherwise the handler runs to its terminating
 // throw/return, or to the next handler.
-func catchEnd(insts []isa.Inst, instAt map[int]int, cb *abc.CatchBlock, tb *abc.TryBlock) int {
+func catchEnd(insts []isa.Inst, cb *abc.CatchBlock, tb *abc.TryBlock) int {
 	start := int(cb.HandlerPC)
 	if cb.CodeSize > 0 {
 		return start + int(cb.CodeSize)
 	}
-	if idx, ok := instAt[start]; ok {
+	if idx := findInstIndex(insts, start); idx >= 0 {
 		for j := idx; j < len(insts); j++ {
 			in := insts[j]
 			if isTerminator(in) && in.Insn != nil {
@@ -604,6 +601,14 @@ func (c *cfg) computePostDominators() {
 		}
 	}
 	// Immediate postdominator: strict postdominator with the largest pdom set.
+	// Cache each set's size once; recomputing it inside the O(N^2) pair scan
+	// made post-dominator construction quadratic in the block count squared.
+	sizes := make([]int, n)
+	for i := range c.blocks {
+		if c.reachable[i] {
+			sizes[i] = c.pdom[i].count()
+		}
+	}
 	for i := range c.blocks {
 		if !c.reachable[i] {
 			continue
@@ -614,9 +619,8 @@ func (c *cfg) computePostDominators() {
 			if j == i || !c.pdom[i].has(j) {
 				continue
 			}
-			sz := c.pdom[j].count()
-			if sz > bestSize {
-				bestSize = sz
+			if sizes[j] > bestSize {
+				bestSize = sizes[j]
 				best = j
 			}
 		}

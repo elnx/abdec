@@ -185,7 +185,7 @@ func classSendableNames(f *abc.File, c *abc.Class) []string {
 		if m.Code == nil || len(m.Code.Bytes) == 0 {
 			continue
 		}
-		for _, in := range isa.Decode(m.Code.Bytes) {
+		for _, in := range decodedInsts(m) {
 			if in.Insn == nil || sendableOpName(in.Insn.Mnemonic) != "definesendableclass" {
 				continue
 			}
@@ -221,7 +221,7 @@ func sendableClassName(m *abc.Method) string {
 // methodOperand returns the method referenced by an instruction, if any.
 func methodOperand(f *abc.File, m *abc.Method, in *isa.Inst) *abc.Method {
 	for _, v := range in.Values {
-		if v.Kind != isa.ID || v.IDKind != "method" {
+		if v.Kind != isa.ID || v.IDKind != isa.IDKindMethod {
 			continue
 		}
 		off, ok := f.ResolveOffsetByIndex(m.ID, uint32(v.U))

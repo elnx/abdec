@@ -63,7 +63,8 @@ func inferDeclTypes(f *abc.File, m *abc.Method, stmts []Stmt, decls []string) ma
 	converged := false
 	for range passes {
 		ti.types = cur
-		ti.acc = make(map[string]*typeAccum, len(order))
+		ti.acc = nil
+		ti.accBase = nil
 		ti.collect(stmts)
 		changed := false
 		next := make(map[string]string, len(order))
@@ -361,8 +362,9 @@ type typeInfer struct {
 	types map[string]string
 	// uses holds the expected type of each use position that carries a
 	// static type (field stores, typed returns).
-	uses map[string][]string
-	acc  map[string]*typeAccum
+	uses    map[string][]string
+	acc     map[string]*typeAccum
+	accBase *typeAccFrame
 
 	thisDone bool
 	thisCls  *abc.Class
@@ -481,7 +483,7 @@ func (c *typeInfer) collectStmt(s Stmt) {
 	case *If:
 		thenAcc := c.collectIsolated(x.Then, x.Cond, true)
 		elseAcc := c.collectIsolated(x.Else, x.Cond, false)
-		c.acc = joinAccMaps(thenAcc, elseAcc)
+		c.joinArms([]map[string]*typeAccum{thenAcc, elseAcc})
 	case *While:
 		c.collectNarrowed(x.Body, x.Cond, true)
 	case *DoWhile:
@@ -507,12 +509,19 @@ func (c *typeInfer) observe(name string, value Expr) {
 		// A self assignment does not change the type.
 		return
 	}
-	a := c.acc[name]
-	if a == nil {
-		a = &typeAccum{}
-		c.acc[name] = a
+	base := c.baseEffective(name)
+	cur := mergeAcc(base, c.acc[name])
+	next := observeAcc(cur, c.exprType(value, 0))
+	if d := deltaFor(base, next); d == nil {
+		if c.acc != nil {
+			delete(c.acc, name)
+		}
+	} else {
+		if c.acc == nil {
+			c.acc = map[string]*typeAccum{}
+		}
+		c.acc[name] = d
 	}
-	a.observe(c.exprType(value, 0))
 }
 
 // exprType returns the source type of e, or "" when it cannot be proven.

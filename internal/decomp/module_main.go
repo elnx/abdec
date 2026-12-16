@@ -58,7 +58,7 @@ func newModuleMainContext(f *abc.File, c *abc.Class, m *abc.Method, cache *metho
 	if c == nil {
 		return ctx
 	}
-	ctx.layout = buildModuleLayout(c, nil)
+	ctx.layout = classLayoutBase(f, c)
 	if !ctx.layout.failSafe {
 		names := moduleClassMethodNames(c, ctx.layout)
 		for _, t := range ctx.layout.tops {
@@ -799,7 +799,7 @@ func moduleMainStaticInitCall(f *abc.File, c *abc.Class, e Expr, cache *methodCa
 	if sim == nil {
 		return false
 	}
-	names := classMethodNames(c)
+	names := classMethodNamesCached(f, c)
 	res := analyzeStaticInitializer(f, c, sim, cache, names, className, moduleEnumMembersForClass(f, c))
 	return res.pure
 }

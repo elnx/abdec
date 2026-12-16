@@ -343,7 +343,17 @@ type Stmt interface {
 	writeStmt(b *strings.Builder, indent int)
 }
 
-func writeIndent(b *strings.Builder, n int) { b.WriteString(strings.Repeat("  ", n)) }
+func writeIndent(b *strings.Builder, n int) {
+	for range n {
+		b.WriteString("  ")
+	}
+}
+
+func writeStmts(b *strings.Builder, stmts []Stmt, indent int) {
+	for _, s := range stmts {
+		s.writeStmt(b, indent)
+	}
+}
 
 func stmtsString(stmts []Stmt, indent int) string {
 	var b strings.Builder
@@ -426,14 +436,14 @@ func (s *If) writeStmt(b *strings.Builder, indent int) {
 	b.WriteString("if (")
 	writeChild(b, s.Cond, 0)
 	b.WriteString(") {\n")
-	b.WriteString(stmtsString(s.Then, indent+1))
+	writeStmts(b, s.Then, indent+1)
 	writeIndent(b, indent)
 	if len(s.Else) == 0 {
 		b.WriteString("}\n")
 		return
 	}
 	b.WriteString("} else {\n")
-	b.WriteString(stmtsString(s.Else, indent+1))
+	writeStmts(b, s.Else, indent+1)
 	writeIndent(b, indent)
 	b.WriteString("}\n")
 }
@@ -453,7 +463,7 @@ func (s *While) writeStmt(b *strings.Builder, indent int) {
 		writeChild(b, s.Cond, 0)
 	}
 	b.WriteString(") {\n")
-	b.WriteString(stmtsString(s.Body, indent+1))
+	writeStmts(b, s.Body, indent+1)
 	writeIndent(b, indent)
 	b.WriteString("}\n")
 }
@@ -468,7 +478,7 @@ type DoWhile struct {
 func (s *DoWhile) writeStmt(b *strings.Builder, indent int) {
 	writeIndent(b, indent)
 	b.WriteString("do {\n")
-	b.WriteString(stmtsString(s.Body, indent+1))
+	writeStmts(b, s.Body, indent+1)
 	writeIndent(b, indent)
 	b.WriteString("} while (")
 	if s.Cond == nil {
@@ -524,7 +534,7 @@ type Try struct {
 func (t *Try) writeStmt(b *strings.Builder, indent int) {
 	writeIndent(b, indent)
 	b.WriteString("try {\n")
-	b.WriteString(stmtsString(t.Body, indent+1))
+	writeStmts(b, t.Body, indent+1)
 	if len(t.Catches) == 0 && len(t.Finally) == 0 {
 		// A try statement always needs at least one catch or finally clause.
 		writeIndent(b, indent)
@@ -550,12 +560,12 @@ func (t *Try) writeStmt(b *strings.Builder, indent int) {
 		b.WriteString(": ")
 		b.WriteString(typ)
 		b.WriteString(") {\n")
-		b.WriteString(stmtsString(c.Body, indent+1))
+		writeStmts(b, c.Body, indent+1)
 	}
 	if len(t.Finally) > 0 {
 		writeIndent(b, indent)
 		b.WriteString("} finally {\n")
-		b.WriteString(stmtsString(t.Finally, indent+1))
+		writeStmts(b, t.Finally, indent+1)
 	}
 	writeIndent(b, indent)
 	b.WriteString("}\n")

@@ -24,7 +24,7 @@ func tryLoopTargetInst(key uint16, targetBlock int, values ...isa.Value) isa.Ins
 }
 
 func tryLoopImm(v int64) isa.Value {
-	return isa.Value{Kind: isa.Imm, Type: "i32", I: v}
+	return isa.Value{Kind: isa.Imm, Type: isa.ImmI32, I: v}
 }
 
 // attachTryTestMetadata installs exception-table metadata on a handcrafted CFG

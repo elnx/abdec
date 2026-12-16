@@ -244,7 +244,7 @@ func (d *dctx) resultDecls() (decls []string, declTypes map[string]string) {
 // newDctx prepares a decompilation context for one emission pass. Each pass
 // gets its own maps, so a second pass with pre-seeded labels starts clean.
 func newDctx(f *abc.File, m *abc.Method) *dctx {
-	c := buildCFG(f, m.Code.Bytes, m.Code.TryBlocks)
+	c := buildCFGWithInsts(f, m.Code.Bytes, m.Code.TryBlocks, decodedInsts(m))
 	regions := buildRegionTree(c)
 	moduleName := collectModuleNames(f, m)
 	localNames := collectLocalModuleNames(f, m)
@@ -331,13 +331,14 @@ func appendUnique(list []string, s string) []string {
 }
 
 func collectModuleNames(f *abc.File, m *abc.Method) map[uint8]string {
-	out := map[uint8]string{}
+	var out map[uint8]string
 	if c := f.ClassAt(m.ClassID); c != nil {
 		if md := f.ModuleDataForClass(c); md != nil {
-			maps.Copy(out, md.ExternalModuleNames())
+			out = md.ExternalModuleNames()
 		}
 	}
-	insts := isa.Decode(m.Code.Bytes)
+	var extra map[uint8]string
+	insts := decodedInsts(m)
 	for i := range insts {
 		if insts[i].Insn == nil {
 			continue
@@ -360,7 +361,13 @@ func collectModuleNames(f *abc.File, m *abc.Method) map[uint8]string {
 			n := insts[j].Insn.Mnemonic
 			if n == "throw.undefinedifholewithname" || n == "throw.undefinedifhole" {
 				if s := stringOperand(f, m, &insts[j]); s != "" {
-					out[idx] = s
+					if out != nil && out[idx] == s {
+						break
+					}
+					if extra == nil {
+						extra = map[uint8]string{}
+					}
+					extra[idx] = s
 				}
 				break
 			}
@@ -369,7 +376,13 @@ func collectModuleNames(f *abc.File, m *abc.Method) map[uint8]string {
 			}
 		}
 	}
-	return out
+	if extra == nil {
+		return out
+	}
+	merged := make(map[uint8]string, len(out)+len(extra))
+	maps.Copy(merged, out)
+	maps.Copy(merged, extra)
+	return merged
 }
 
 func (d *dctx) emit(s Stmt) { d.stmts = append(d.stmts, s) }
@@ -1891,7 +1904,7 @@ func (d *dctx) rangeArgs(regs []uint32, imms []*isa.Value) []Expr {
 
 func (d *dctx) stringID(in *isa.Inst) string {
 	for _, v := range in.Values {
-		if v.Kind == isa.ID && v.IDKind == "string" {
+		if v.Kind == isa.ID && v.IDKind == isa.IDKindString {
 			if off, ok := d.f.ResolveOffsetByIndex(d.m.ID, uint32(v.U)); ok {
 				return d.f.String(off)
 			}
@@ -1902,7 +1915,7 @@ func (d *dctx) stringID(in *isa.Inst) string {
 
 func stringOperand(f *abc.File, m *abc.Method, in *isa.Inst) string {
 	for _, v := range in.Values {
-		if v.Kind == isa.ID && v.IDKind == "string" {
+		if v.Kind == isa.ID && v.IDKind == isa.IDKindString {
 			if off, ok := f.ResolveOffsetByIndex(m.ID, uint32(v.U)); ok {
 				return f.String(off)
 			}
@@ -1913,7 +1926,7 @@ func stringOperand(f *abc.File, m *abc.Method, in *isa.Inst) string {
 
 func (d *dctx) methodRef(in *isa.Inst) Expr {
 	for _, v := range in.Values {
-		if v.Kind == isa.ID && v.IDKind == "method" {
+		if v.Kind == isa.ID && v.IDKind == isa.IDKindMethod {
 			if off, ok := d.f.ResolveOffsetByIndex(d.m.ID, uint32(v.U)); ok {
 				if fm := d.f.MethodAt(off); fm != nil {
 					return varExpr(d.methodRefName(fm))
@@ -1932,21 +1945,21 @@ func (d *dctx) methodRef(in *isa.Inst) Expr {
 func methodRefName(f *abc.File, m *abc.Method) string {
 	if f != nil {
 		if c := f.ClassAt(m.ClassID); c != nil {
-			return methodRefNameIn(c, classMethodNames(c), m)
+			return methodRefNameIn(f, c, classMethodNamesCached(f, c), m)
 		}
 	}
 	return sanitizeMember(m.Name)
 }
 
 // methodRefNameIn resolves m against one class's rendered method-name map.
-func methodRefNameIn(c *abc.Class, names methodNames, m *abc.Method) string {
+func methodRefNameIn(f *abc.File, c *abc.Class, names methodNames, m *abc.Method) string {
 	// A constructor definition renders as "constructor", but a reference to
 	// it constructs the class: new ProbeRunner(), not new constructor(). The
 	// class name is also the source-level declaration a reader searches for.
 	// For a module record, the declaration name comes from the constructor's
 	// class group rather than the record name.
 	if m.IsConstructor() {
-		if name := moduleConstructorRefName(c, m); name != "" {
+		if name := moduleConstructorRefName(f, c, m); name != "" {
 			return sanitizeMember(name)
 		}
 		return sanitizeMember(m.Name)
@@ -1955,7 +1968,7 @@ func methodRefNameIn(c *abc.Class, names methodNames, m *abc.Method) string {
 		if n != "constructor" {
 			return n
 		}
-		if name := moduleConstructorRefName(c, m); name != "" {
+		if name := moduleConstructorRefName(f, c, m); name != "" {
 			return sanitizeMember(name)
 		}
 		if c != nil && c.Name != "" {
@@ -1978,13 +1991,13 @@ func (d *dctx) methodRefName(m *abc.Method) string {
 	}
 	names, ok := d.classNames[c]
 	if !ok {
-		names = classMethodNames(c)
+		names = classMethodNamesCached(d.f, c)
 		if d.classNames == nil {
 			d.classNames = map[*abc.Class]methodNames{}
 		}
 		d.classNames[c] = names
 	}
-	return methodRefNameIn(c, names, m)
+	return methodRefNameIn(d.f, c, names, m)
 }
 
 func (d *dctx) classNameFromLiteral(off uint32) string {
@@ -2115,9 +2128,9 @@ func firstID(d *dctx, in *isa.Inst) uint32 {
 
 func numericImm(v *isa.Value) Expr {
 	switch v.Type {
-	case "f32", "f64":
+	case isa.ImmF32, isa.ImmF64:
 		return floatExpr(v.F)
-	case "i8", "i16", "i32", "i64":
+	case isa.ImmI8, isa.ImmI16, isa.ImmI32, isa.ImmI64:
 		return intExpr(v.I)
 	default:
 		return uintExpr(v.U)

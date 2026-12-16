@@ -69,7 +69,7 @@ func TestRecoverSwitchLeavesOrdinaryIfAlone(t *testing.T) {
 
 func syntheticCaseBlock(start, join int, value int64, slot uint32) *block {
 	return &block{start: start, insts: []isa.Inst{
-		{Offset: start, Insn: isa.Table[0x62], Values: []isa.Value{{Kind: isa.Imm, Type: "i32", I: value}}},
+		{Offset: start, Insn: isa.Table[0x62], Values: []isa.Value{{Kind: isa.Imm, Type: isa.ImmI32, I: value}}},
 		{Offset: start + 5, Insn: isa.Table[0x61], Values: []isa.Value{{Kind: isa.Reg, Reg: slot}}},
 		{Offset: start + 7, Insn: isa.Table[0x4d], Target: join},
 	}}
@@ -79,7 +79,7 @@ func TestRecoverSwitchCommonJoinKeepsAssignmentsAndBreak(t *testing.T) {
 	// switch (x) { case 1: v2 = 1; break; case 2: v2 = 2; break;
 	//             default: v2 = 3; break; } return v2;
 	ldai := func(off int, v int64) isa.Inst {
-		return isa.Inst{Offset: off, Insn: isa.Table[0x62], Values: []isa.Value{{Kind: isa.Imm, Type: "i32", I: v}}}
+		return isa.Inst{Offset: off, Insn: isa.Table[0x62], Values: []isa.Value{{Kind: isa.Imm, Type: isa.ImmI32, I: v}}}
 	}
 	test := func(start, target int, value int64) *block {
 		return &block{start: start, insts: []isa.Inst{
@@ -144,7 +144,7 @@ func TestRecoverSwitchCommonJoinKeepsAssignmentsAndBreak(t *testing.T) {
 
 func syntheticSwitchTestBlock(start, target int, value int64) *block {
 	return &block{start: start, insts: []isa.Inst{
-		{Offset: start, Insn: isa.Table[0x62], Values: []isa.Value{{Kind: isa.Imm, Type: "i32", I: value}}},
+		{Offset: start, Insn: isa.Table[0x62], Values: []isa.Value{{Kind: isa.Imm, Type: isa.ImmI32, I: value}}},
 		{Offset: start + 5, Insn: isa.Table[0x27], Values: []isa.Value{{Kind: isa.Reg, Reg: 1}}},
 		{Offset: start + 8, Insn: isa.Table[0x4f], Target: target},
 	}}
@@ -183,17 +183,17 @@ func TestRecoverSwitchMultiBlockCaseInLoop(t *testing.T) {
 	// case 1 single block B4, case 2 multi-block B5..B7, default B8. Every
 	// clause jumps back to loop header B0, so cases must emit continue.
 	blocks := []*block{
-		{start: 0, insts: []isa.Inst{{Offset: 0, Insn: isa.Table[0x62], Values: []isa.Value{{Kind: isa.Imm, Type: "i32", I: 0}}}}},
+		{start: 0, insts: []isa.Inst{{Offset: 0, Insn: isa.Table[0x62], Values: []isa.Value{{Kind: isa.Imm, Type: isa.ImmI32, I: 0}}}}},
 		syntheticSwitchTestBlock(10, 40, 1),
 		syntheticSwitchTestBlock(20, 50, 2),
 		syntheticSwitchJumpBlock(30, 80),
 		syntheticCaseBlock(40, 0, 1, 2),
 		{start: 50, insts: []isa.Inst{
-			{Offset: 50, Insn: isa.Table[0x62], Values: []isa.Value{{Kind: isa.Imm, Type: "i32", I: 11}}},
+			{Offset: 50, Insn: isa.Table[0x62], Values: []isa.Value{{Kind: isa.Imm, Type: isa.ImmI32, I: 11}}},
 			{Offset: 52, Insn: isa.Table[0x61], Values: []isa.Value{{Kind: isa.Reg, Reg: 2}}},
 		}},
 		{start: 60, insts: []isa.Inst{
-			{Offset: 60, Insn: isa.Table[0x62], Values: []isa.Value{{Kind: isa.Imm, Type: "i32", I: 12}}},
+			{Offset: 60, Insn: isa.Table[0x62], Values: []isa.Value{{Kind: isa.Imm, Type: isa.ImmI32, I: 12}}},
 			{Offset: 62, Insn: isa.Table[0x61], Values: []isa.Value{{Kind: isa.Reg, Reg: 3}}},
 		}},
 		syntheticSwitchJumpBlock(70, 0),
@@ -236,7 +236,7 @@ func TestRecoverSwitchLoopContinueAndBreak(t *testing.T) {
 	// Switch inside a loop where case 1 continues to the loop header and the
 	// other clauses break out of the switch to join B7.
 	blocks := []*block{
-		{start: 0, insts: []isa.Inst{{Offset: 0, Insn: isa.Table[0x62], Values: []isa.Value{{Kind: isa.Imm, Type: "i32", I: 0}}}}},
+		{start: 0, insts: []isa.Inst{{Offset: 0, Insn: isa.Table[0x62], Values: []isa.Value{{Kind: isa.Imm, Type: isa.ImmI32, I: 0}}}}},
 		syntheticSwitchTestBlock(10, 40, 1),
 		syntheticSwitchTestBlock(20, 50, 2),
 		syntheticSwitchJumpBlock(30, 60),
@@ -280,9 +280,9 @@ func TestRecoverSwitchInvertedSingleCaseInLoop(t *testing.T) {
 	// Single-case decode loop: the bytecode branches to the skip/default block
 	// on mismatch and falls through into the case body.
 	blocks := []*block{
-		{start: 0, insts: []isa.Inst{{Offset: 0, Insn: isa.Table[0x62], Values: []isa.Value{{Kind: isa.Imm, Type: "i32", I: 0}}}}},
+		{start: 0, insts: []isa.Inst{{Offset: 0, Insn: isa.Table[0x62], Values: []isa.Value{{Kind: isa.Imm, Type: isa.ImmI32, I: 0}}}}},
 		{start: 10, insts: []isa.Inst{
-			{Offset: 10, Insn: isa.Table[0x62], Values: []isa.Value{{Kind: isa.Imm, Type: "i32", I: 1}}},
+			{Offset: 10, Insn: isa.Table[0x62], Values: []isa.Value{{Kind: isa.Imm, Type: isa.ImmI32, I: 1}}},
 			{Offset: 15, Insn: isa.Table[0x27], Values: []isa.Value{{Kind: isa.Reg, Reg: 1}}},
 			{Offset: 18, Insn: isa.Table[0x51], Target: 30},
 		}},
@@ -358,7 +358,7 @@ func syntheticResumeGuardLoopCFG(mode int64, terminal uint16) *cfg {
 		{start: 10, insts: []isa.Inst{
 			{Offset: 10, Insn: isa.Table[0x00c0]},
 			{Offset: 11, Insn: isa.Table[0x0061], Values: []isa.Value{regOperand(1)}},
-			{Offset: 13, Insn: isa.Table[0x0062], Values: []isa.Value{{Kind: isa.Imm, Type: "i32", I: mode}}},
+			{Offset: 13, Insn: isa.Table[0x0062], Values: []isa.Value{{Kind: isa.Imm, Type: isa.ImmI32, I: mode}}},
 			{Offset: 18, Insn: isa.Table[0x000f], Values: []isa.Value{immOperand(0), regOperand(1)}},
 			{Offset: 21, Insn: isa.Table[0x004f], Target: 40},
 		}},
@@ -367,7 +367,7 @@ func syntheticResumeGuardLoopCFG(mode int64, terminal uint16) *cfg {
 			{Offset: 22, Insn: isa.Table[terminal]},
 		}},
 		{start: 40, insts: []isa.Inst{
-			{Offset: 40, Insn: isa.Table[0x0062], Values: []isa.Value{{Kind: isa.Imm, Type: "i32", I: 2}}},
+			{Offset: 40, Insn: isa.Table[0x0062], Values: []isa.Value{{Kind: isa.Imm, Type: isa.ImmI32, I: 2}}},
 			{Offset: 45, Insn: isa.Table[0x0061], Values: []isa.Value{regOperand(3)}},
 			{Offset: 47, Insn: isa.Table[0x004d], Target: 0},
 		}},
@@ -440,11 +440,11 @@ func TestRecoverSwitchMultiBlockCasesOutsideLoop(t *testing.T) {
 		syntheticSwitchTestBlock(10, 50, 2),
 		syntheticSwitchJumpBlock(20, 60),
 		{start: 30, insts: []isa.Inst{
-			{Offset: 30, Insn: isa.Table[0x62], Values: []isa.Value{{Kind: isa.Imm, Type: "i32", I: 11}}},
+			{Offset: 30, Insn: isa.Table[0x62], Values: []isa.Value{{Kind: isa.Imm, Type: isa.ImmI32, I: 11}}},
 			{Offset: 32, Insn: isa.Table[0x61], Values: []isa.Value{{Kind: isa.Reg, Reg: 2}}},
 		}},
 		{start: 40, insts: []isa.Inst{
-			{Offset: 40, Insn: isa.Table[0x62], Values: []isa.Value{{Kind: isa.Imm, Type: "i32", I: 12}}},
+			{Offset: 40, Insn: isa.Table[0x62], Values: []isa.Value{{Kind: isa.Imm, Type: isa.ImmI32, I: 12}}},
 			{Offset: 42, Insn: isa.Table[0x61], Values: []isa.Value{{Kind: isa.Reg, Reg: 2}}},
 			{Offset: 44, Insn: isa.Table[0x4d], Target: 100},
 		}},
@@ -546,7 +546,7 @@ func TestRecoverSwitchDeclinesAmbiguousCaseFallthrough(t *testing.T) {
 		syntheticSwitchTestBlock(10, 40, 2),
 		syntheticSwitchJumpBlock(20, 50),
 		{start: 30, insts: []isa.Inst{
-			{Offset: 30, Insn: isa.Table[0x62], Values: []isa.Value{{Kind: isa.Imm, Type: "i32", I: 11}}},
+			{Offset: 30, Insn: isa.Table[0x62], Values: []isa.Value{{Kind: isa.Imm, Type: isa.ImmI32, I: 11}}},
 			{Offset: 32, Insn: isa.Table[0x61], Values: []isa.Value{{Kind: isa.Reg, Reg: 2}}},
 		}},
 		syntheticCaseBlock(40, 60, 21, 2),

@@ -251,48 +251,153 @@ func arrayMethodType(name, elem, recv string) string {
 // proven by typeof, strict/loose literal equality and instanceof narrow the
 // guarded operand while its branch is collected.
 
-func cloneAccMap(in map[string]*typeAccum) map[string]*typeAccum {
-	out := make(map[string]*typeAccum, len(in))
-	for name, a := range in {
-		if a == nil {
-			continue
-		}
-		cp := *a
-		out[name] = &cp
+// typeAccFrame is one outer scope's observation delta. Branch collection builds
+// a sparse delta over the effective outer observations instead of cloning the
+// whole accumulated map per arm; effective values fold the frame chain.
+type typeAccFrame struct {
+	parent *typeAccFrame
+	delta  map[string]*typeAccum
+}
+
+var unknownTypeAccum = &typeAccum{unknown: true}
+
+func mergeAcc(base, obs *typeAccum) *typeAccum {
+	if obs == nil {
+		return base
 	}
-	return out
+	if base == nil {
+		return obs
+	}
+	if base.unknown || obs.unknown || base.typ == "" || obs.typ == "" || base.typ != obs.typ {
+		return unknownTypeAccum
+	}
+	return base
+}
+
+func sameAcc(a, b *typeAccum) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.typ == b.typ && a.unknown == b.unknown
+}
+
+// observeAcc applies one type observation to an immutable accumulator chain.
+func observeAcc(cur *typeAccum, typ string) *typeAccum {
+	if typ == "" {
+		return unknownTypeAccum
+	}
+	if cur == nil {
+		return &typeAccum{typ: typ}
+	}
+	if cur.unknown {
+		return cur
+	}
+	if cur.typ == "" {
+		return &typeAccum{typ: typ}
+	}
+	if cur.typ != typ {
+		return unknownTypeAccum
+	}
+	return cur
+}
+
+// deltaFor returns the delta that makes mergeAcc(base, delta) equal want.
+// Accumulators are immutable, so shared pointers are safe.
+func deltaFor(base, want *typeAccum) *typeAccum {
+	if want == nil {
+		return nil
+	}
+	if base == nil {
+		return want
+	}
+	if sameAcc(base, want) {
+		return nil
+	}
+	if want.unknown {
+		return unknownTypeAccum
+	}
+	return unknownTypeAccum
 }
 
 func joinAcc(a, b *typeAccum) *typeAccum {
 	if a == nil || b == nil {
-		return &typeAccum{unknown: true}
+		return unknownTypeAccum
 	}
 	if a.unknown || b.unknown || a.typ == "" || b.typ == "" || a.typ != b.typ {
-		return &typeAccum{unknown: true}
+		return unknownTypeAccum
 	}
-	return &typeAccum{typ: a.typ}
+	return a
 }
 
-func joinAccMaps(a, b map[string]*typeAccum) map[string]*typeAccum {
-	out := make(map[string]*typeAccum, len(a)+len(b))
-	for name, av := range a {
-		out[name] = joinAcc(av, b[name])
+func (c *typeInfer) baseEffective(name string) *typeAccum {
+	var v *typeAccum
+	for f := c.accBase; f != nil; f = f.parent {
+		v = mergeAcc(v, f.delta[name])
 	}
-	for name, bv := range b {
-		if _, ok := a[name]; !ok {
-			out[name] = joinAcc(nil, bv)
-		}
-	}
-	return out
+	return v
 }
 
 func (c *typeInfer) collectIsolated(stmts []Stmt, cond Expr, truth bool) map[string]*typeAccum {
-	saved := c.acc
-	c.acc = cloneAccMap(saved)
+	savedBase := c.accBase
+	savedAcc := c.acc
+	c.accBase = &typeAccFrame{parent: savedBase, delta: savedAcc}
+	c.acc = nil
 	c.collectNarrowed(stmts, cond, truth)
 	out := c.acc
-	c.acc = saved
+	c.accBase = savedBase
+	c.acc = savedAcc
 	return out
+}
+
+// joinArms merges isolated branch deltas into the current scope's accumulator.
+func (c *typeInfer) joinArms(arms []map[string]*typeAccum) {
+	var results map[string]*typeAccum
+	for _, arm := range arms {
+		for name := range arm {
+			if results != nil {
+				if _, done := results[name]; done {
+					continue
+				}
+			}
+			baseVal := c.baseEffective(name)
+			saved := mergeAcc(baseVal, c.acc[name])
+			var joined *typeAccum
+			first := true
+			for _, a := range arms {
+				v := saved
+				if d, ok := a[name]; ok {
+					v = mergeAcc(saved, d)
+				}
+				if first {
+					joined = v
+					first = false
+				} else {
+					joined = joinAcc(joined, v)
+				}
+			}
+			if results == nil {
+				results = map[string]*typeAccum{}
+			}
+			results[name] = joined
+		}
+	}
+	if results == nil {
+		return
+	}
+	for name, want := range results {
+		baseVal := c.baseEffective(name)
+		d := deltaFor(baseVal, want)
+		if d == nil {
+			if c.acc != nil {
+				delete(c.acc, name)
+			}
+			continue
+		}
+		if c.acc == nil {
+			c.acc = map[string]*typeAccum{}
+		}
+		c.acc[name] = d
+	}
 }
 
 func (c *typeInfer) collectNarrowed(stmts []Stmt, cond Expr, truth bool) {
@@ -360,37 +465,28 @@ func (c *typeInfer) collectSwitch(x *Switch) {
 	if len(x.Cases) == 0 {
 		return
 	}
-	var joined map[string]*typeAccum
+	arms := make([]map[string]*typeAccum, 0, len(x.Cases)+1)
 	hasDefault := false
 	for _, cs := range x.Cases {
 		if cs.Value == nil {
 			hasDefault = true
 		}
-		acc := c.collectIsolated(cs.Body, nil, true)
-		if joined == nil {
-			joined = acc
-		} else {
-			joined = joinAccMaps(joined, acc)
-		}
+		arms = append(arms, c.collectIsolated(cs.Body, nil, true))
 	}
 	if !hasDefault {
 		// The no-match path keeps the entry state.
-		entry := c.collectIsolated(nil, nil, true)
-		joined = joinAccMaps(joined, entry)
+		arms = append(arms, nil)
 	}
-	if joined != nil {
-		c.acc = joined
-	}
+	c.joinArms(arms)
 }
 
 func (c *typeInfer) collectTry(x *Try) {
-	joined := c.collectIsolated(x.Body, nil, true)
+	arms := make([]map[string]*typeAccum, 0, len(x.Catches)+1)
+	arms = append(arms, c.collectIsolated(x.Body, nil, true))
 	for _, cs := range x.Catches {
-		joined = joinAccMaps(joined, c.collectIsolated(cs.Body, nil, true))
+		arms = append(arms, c.collectIsolated(cs.Body, nil, true))
 	}
-	if joined != nil {
-		c.acc = joined
-	}
+	c.joinArms(arms)
 	if len(x.Finally) > 0 {
 		c.collect(x.Finally)
 	}

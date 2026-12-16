@@ -150,7 +150,7 @@ func newAuditScope(f *abc.File, classes []*abc.Class, imports []abc.ModuleImport
 		if c.Name != "" && validIdent(c.Name) {
 			s.names[c.Name] = true
 		}
-		layout := buildModuleLayout(c, nil)
+		layout := classLayoutBase(f, c)
 		if !layout.failSafe {
 			for _, g := range layout.groups {
 				if g.name != "" {

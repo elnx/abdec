@@ -21,7 +21,7 @@ func (s *For) writeStmt(b *strings.Builder, indent int) {
 	b.WriteString("; ")
 	writeInlineStmts(b, s.Post)
 	b.WriteString(") {\n")
-	b.WriteString(stmtsString(s.Body, indent+1))
+	writeStmts(b, s.Body, indent+1)
 	writeIndent(b, indent)
 	b.WriteString("}\n")
 }
@@ -49,7 +49,7 @@ func (s *ForOf) writeStmt(b *strings.Builder, indent int) {
 	}
 	writeChild(b, s.Iterable, 0)
 	b.WriteString(") {\n")
-	b.WriteString(stmtsString(s.Body, indent+1))
+	writeStmts(b, s.Body, indent+1)
 	writeIndent(b, indent)
 	b.WriteString("}\n")
 }
@@ -81,7 +81,7 @@ func (s *Switch) writeStmt(b *strings.Builder, indent int) {
 			writeChild(b, c.Value, 0)
 			b.WriteString(":\n")
 		}
-		b.WriteString(stmtsString(c.Body, indent+2))
+		writeStmts(b, c.Body, indent+2)
 	}
 	writeIndent(b, indent)
 	b.WriteString("}\n")

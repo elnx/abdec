@@ -188,6 +188,10 @@ type File struct {
 	// referenced only from bytecode, guarded by parseMu.
 	Frozen  bool
 	parseMu sync.RWMutex
+	// frozenMethods is an immutable lookup table of all methods parsed by
+	// Open. MethodAt reads it without locking; lazily parsed methods that were
+	// absent at Open fall back to MethodByID under parseMu.
+	frozenMethods map[uint32]*Method
 
 	strings     sync.Map // map[uint32]string
 	literals    sync.Map // map[uint32][]LiteralValue
@@ -226,8 +230,34 @@ func Open(data []byte) (f *File, err error) {
 	}
 	f.parseIndexHeaders()
 	f.parseClasses()
+	f.indexParsedMethods()
 	f.Frozen = true
 	return f, nil
+}
+
+// indexParsedMethods registers eagerly parsed class methods for ID lookup and
+// builds the immutable frozen snapshot. Classes and their methods are shared,
+// so code referencing a method by entity ID receives the same definition
+// without reparsing it under parseMu.
+func (f *File) indexParsedMethods() {
+	frozen := make(map[uint32]*Method, len(f.MethodByID))
+	for _, c := range f.Classes {
+		if c == nil {
+			continue
+		}
+		for _, m := range c.Methods {
+			if m == nil || m.ID == 0 {
+				continue
+			}
+			if _, exists := frozen[m.ID]; !exists {
+				frozen[m.ID] = m
+			}
+			if _, exists := f.MethodByID[m.ID]; !exists {
+				f.MethodByID[m.ID] = m
+			}
+		}
+	}
+	f.frozenMethods = frozen
 }
 
 func (f *File) parseHeader() {
@@ -537,6 +567,9 @@ func (f *File) MethodAt(id uint32) *Method {
 			return m
 		}
 	} else {
+		if m := f.frozenMethods[id]; m != nil {
+			return m
+		}
 		f.parseMu.RLock()
 		m, ok := f.MethodByID[id]
 		f.parseMu.RUnlock()

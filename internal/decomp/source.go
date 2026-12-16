@@ -10,7 +10,6 @@ import (
 	"sync"
 
 	"github.com/elnx/abdec/internal/abc"
-	"github.com/elnx/abdec/internal/isa"
 )
 
 // SourceFile is one generated source file.
@@ -60,12 +59,217 @@ type methodEntry struct {
 	types   *methodTypes
 	rewrite *bodyRewrite
 	closure *closureGraph
+
+	normMu       sync.Mutex
+	normReady    bool
+	normStmts    []Stmt
+	boundSet     map[string]bool
+	boundRewrite *bodyRewrite
+	refSet       map[string]bool
+	refReady     bool
+	rawSet       map[string]bool
+	rawReady     bool
+	declSet      map[string]bool
+	declReady    bool
+
+	capturedReady bool
+	capturedOwn   map[string]bool
+	capturedGraph map[string]bool
+}
+
+// normalizedStmts returns the source-level statement view of the cached result,
+// caching it until a post pass replaces the entry's statements, rewrite or
+// inferred types. The tree is treated as read-only by callers and reused across
+// field recovery, constructor analysis and rendering.
+func (e *methodEntry) normalizedStmts(f *abc.File, m *abc.Method, cache *methodCache) []Stmt {
+	if e == nil || e.res == nil {
+		return nil
+	}
+	w := cachedBodyRewrite(m, e)
+	e.normMu.Lock()
+	defer e.normMu.Unlock()
+	if !e.normReady {
+		e.normStmts = normalizeMethodStmts(f, m, cache, e, w)
+		e.normReady = true
+	}
+	return e.normStmts
+}
+
+func (e *methodEntry) invalidateNormalized() {
+	if e == nil {
+		return
+	}
+	e.normMu.Lock()
+	e.normReady = false
+	e.normStmts = nil
+	e.boundSet = nil
+	e.boundRewrite = nil
+	e.refSet = nil
+	e.refReady = false
+	e.rawSet = nil
+	e.rawReady = false
+	e.declSet = nil
+	e.declReady = false
+	e.normMu.Unlock()
+}
+
+// invalidateDerived drops normalized and bound-name caches while preserving
+// the incrementally updated reference/raw/declaration sets. It is used after
+// a lambda argument replacement, where those sets already reflect the new tree.
+func (e *methodEntry) invalidateDerived() {
+	if e == nil {
+		return
+	}
+	e.normMu.Lock()
+	e.normReady = false
+	e.normStmts = nil
+	e.boundSet = nil
+	e.boundRewrite = nil
+	e.normMu.Unlock()
+}
+
+// boundNames returns the cached set of names bound in the entry's current
+// statement tree. Callers must treat the returned map as read-only.
+func (e *methodEntry) boundNames(f *abc.File, m *abc.Method) map[string]bool {
+	if e == nil || e.res == nil {
+		return map[string]bool{}
+	}
+	cachedBodyRewrite(m, e)
+	e.normMu.Lock()
+	defer e.normMu.Unlock()
+	if e.boundSet == nil || e.boundRewrite != e.rewrite {
+		e.boundSet = methodBoundNames(f, m, e, e.res.Stmts)
+		e.boundRewrite = e.rewrite
+	}
+	return e.boundSet
+}
+
+// refNames returns the cached referenced-name set for the current tree.
+// The set is updated incrementally when a lambda argument is replaced.
+func (e *methodEntry) refNames() map[string]bool {
+	if e == nil || e.res == nil {
+		return map[string]bool{}
+	}
+	e.normMu.Lock()
+	defer e.normMu.Unlock()
+	if !e.refReady {
+		e.refSet = referencedNames(e.res.Stmts)
+		e.refReady = true
+	}
+	return e.refSet
+}
+
+// rawNames returns the cached raw-text identifier set for the current tree.
+func (e *methodEntry) rawNames() map[string]bool {
+	if e == nil || e.res == nil {
+		return map[string]bool{}
+	}
+	e.normMu.Lock()
+	defer e.normMu.Unlock()
+	if !e.rawReady {
+		e.rawSet = rawIdentRefs(e.res.Stmts)
+		e.rawReady = true
+	}
+	return e.rawSet
+}
+
+// bodyIdentSet returns the identifier read/declaration set used by parameter
+// recovery. The declaration portion is stable across expression rewrites.
+func (e *methodEntry) bodyIdentSet() map[string]bool {
+	if e == nil || e.res == nil {
+		return map[string]bool{}
+	}
+	e.normMu.Lock()
+	defer e.normMu.Unlock()
+	if !e.refReady {
+		e.refSet = referencedNames(e.res.Stmts)
+		e.refReady = true
+	}
+	if !e.declReady {
+		e.declSet = map[string]bool{}
+		forEachStmt(e.res.Stmts, func(s Stmt) {
+			switch x := s.(type) {
+			case *Let:
+				if x.Name != "" {
+					e.declSet[x.Name] = true
+				}
+			case *ForOf:
+				if x.Decl != "" {
+					e.declSet[x.Decl] = true
+				}
+			case *Try:
+				for _, c := range x.Catches {
+					if c.Param != "" {
+						e.declSet[c.Param] = true
+					}
+				}
+			}
+		})
+		e.declReady = true
+	}
+	out := make(map[string]bool, len(e.refSet)+len(e.declSet))
+	maps.Copy(out, e.refSet)
+	for n := range e.declSet {
+		out[n] = true
+	}
+	return out
+}
+
+// applyInlineUpdates updates the incremental name sets after replacing one
+// lambda argument variable with arrow. It must be called before e.res.Stmts is
+// swapped so the cached sets only reflect changes that occurred in the tree.
+func (e *methodEntry) applyInlineUpdates(removed string, arrow Expr) {
+	if e == nil || e.res == nil {
+		return
+	}
+	e.normMu.Lock()
+	defer e.normMu.Unlock()
+	if e.refReady {
+		delete(e.refSet, removed)
+		for n := range referencedNames([]Stmt{&ExprStmt{Value: arrow}}) {
+			e.refSet[n] = true
+		}
+	}
+	if e.rawReady {
+		for n := range rawIdentRefs([]Stmt{&ExprStmt{Value: arrow}}) {
+			e.rawSet[n] = true
+		}
+	}
+}
+
+func (e *methodEntry) capturedSets(f *abc.File, m *abc.Method) (map[string]bool, map[string]bool) {
+	if e == nil || m == nil {
+		return nil, nil
+	}
+	e.normMu.Lock()
+	defer e.normMu.Unlock()
+	if !e.capturedReady {
+		if e.closure != nil {
+			e.capturedOwn = e.closure.capturedNames(m.ID)
+		}
+		if g := methodClosureGraph(f, m); g != nil {
+			e.capturedGraph = g.capturedNames(m.ID)
+		}
+		e.capturedReady = true
+	}
+	return e.capturedOwn, e.capturedGraph
 }
 
 type methodCache struct {
 	mu      sync.Mutex
 	m       map[*abc.Method]*methodEntry
 	inlined map[*abc.Method]bool
+	// Module-layout caches are only touched by a group's single prep/render
+	// goroutine after prewarming, so they need no lock.
+	layoutRefs   map[*abc.Class]map[uint32]map[uint32]bool
+	layouts      map[layoutCacheKey]moduleLayout
+	groupGlobals map[*abc.Class]map[string]bool
+	// Line tracking for the group's output builder: rendering appends to one
+	// builder, so counting only the new suffix keeps line-number lookup linear
+	// instead of rescanning the whole accumulated file for every method.
+	trackBuilder *strings.Builder
+	trackLen     int
+	trackLines   int
 	// nestedPlan holds closure-conversion plans for nested class groups,
 	// keyed by every method of the class group. nestedDone marks module
 	// records already scanned by the nested-class pass.
@@ -80,6 +284,29 @@ func newMethodCache() *methodCache {
 	return &methodCache{m: map[*abc.Method]*methodEntry{}}
 }
 
+func (c *methodCache) startLineTracking(b *strings.Builder) {
+	if c == nil {
+		return
+	}
+	c.trackBuilder = b
+	c.trackLen = 0
+	c.trackLines = 0
+}
+
+// lineNumber returns the 1-based line at the end of b. When b is the tracked
+// append-only group builder only the newly appended suffix is scanned.
+func (c *methodCache) lineNumber(b *strings.Builder) int {
+	if c != nil && c.trackBuilder == b {
+		s := b.String()
+		if len(s) >= c.trackLen {
+			c.trackLines += strings.Count(s[c.trackLen:], "\n")
+			c.trackLen = len(s)
+			return c.trackLines + 1
+		}
+	}
+	return strings.Count(b.String(), "\n") + 1
+}
+
 func (c *methodCache) get(f *abc.File, m *abc.Method) *methodEntry {
 	c.mu.Lock()
 	if e, ok := c.m[m]; ok {
@@ -92,7 +319,7 @@ func (c *methodCache) get(f *abc.File, m *abc.Method) *methodEntry {
 	if r != nil {
 		mt := inferMethodTypes(f, m, r.Stmts, r.Decls)
 		e.types = &mt
-		w := planBodyRewriteWithGraph(m, r, e.closure)
+		w := planBodyRewriteEntry(m, r, e.closure, e)
 		e.rewrite = &w
 	}
 	c.mu.Lock()
@@ -120,18 +347,23 @@ func methodTypesForEntry(f *abc.File, m *abc.Method, e *methodEntry) methodTypes
 // cachedBodyRewrite returns the source-level rewrite for m, computing it on
 // demand for tests that insert a manual Result into the cache.
 func cachedBodyRewrite(m *abc.Method, e *methodEntry) bodyRewrite {
-	if e != nil && e.rewrite != nil {
-		return *e.rewrite
-	}
 	if e == nil || e.res == nil {
 		return bodyRewrite{skipArg: -1}
 	}
-	return planBodyRewriteWithGraph(m, e.res, e.closure)
+	if e.rewrite != nil {
+		return *e.rewrite
+	}
+	w := planBodyRewriteEntry(m, e.res, e.closure, e)
+	e.rewrite = &w
+	return w
 }
 
-// prewarmMethods decompiles a group's methods with a global concurrency
-// budget. Rendering then reads the cache, so each method is decompiled once.
-func prewarmMethods(f *abc.File, classes []*abc.Class, cache *methodCache, sem chan struct{}, workers int) {
+// prewarmMethods decompiles a group's methods with a bounded per-group worker
+// pool. Rendering then reads the cache, so each method is decompiled once.
+// Each group gets its own workers instead of a process-wide semaphore: a large
+// group can then use every core without blocking or starving other groups, and
+// waiting on a class-wide single-flight graph never occupies a shared slot.
+func prewarmMethods(f *abc.File, classes []*abc.Class, cache *methodCache, workers int) {
 	var methods []*abc.Method
 	for _, c := range classes {
 		for _, m := range c.Methods {
@@ -146,16 +378,22 @@ func prewarmMethods(f *abc.File, classes []*abc.Class, cache *methodCache, sem c
 		}
 		return
 	}
-	var wg sync.WaitGroup
-	for _, m := range methods {
-		wg.Add(1)
-		go func(m *abc.Method) {
-			defer wg.Done()
-			sem <- struct{}{}
-			cache.get(f, m)
-			<-sem
-		}(m)
+	if workers > len(methods) {
+		workers = len(methods)
 	}
+	jobs := make(chan *abc.Method)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for m := range jobs {
+				cache.get(f, m)
+			}
+		})
+	}
+	for _, m := range methods {
+		jobs <- m
+	}
+	close(jobs)
 	wg.Wait()
 }
 
@@ -183,6 +421,9 @@ func BuildProject(f *abc.File, abcName, defaultModule string) ([]SourceFile, Bui
 
 // BuildProjectWithWorkers is BuildProject with an explicit worker count.
 func BuildProjectWithWorkers(f *abc.File, abcName, defaultModule string, workers int) ([]SourceFile, BuildStats, []string) {
+	if f != nil {
+		defer cleanupDecompCaches(f)
+	}
 	groups := map[string]*sourceGroup{}
 	for _, c := range f.Classes {
 		if strings.HasPrefix(c.Descriptor, "L@") || strings.HasPrefix(c.Descriptor, "[") ||
@@ -213,17 +454,40 @@ func BuildProjectWithWorkers(f *abc.File, abcName, defaultModule string, workers
 		workers = len(paths)
 	}
 	if workers > 0 {
+		// Dispatch the largest source groups first so giant module records
+		// overlap with the many small files instead of becoming a tail. Results
+		// stay indexed by sorted path, so output order is unchanged.
+		work := make([]int64, len(paths))
+		for i, p := range paths {
+			for _, c := range groups[p].classes {
+				for _, m := range c.Methods {
+					if m != nil && m.Code != nil {
+						work[i] += int64(len(m.Code.Bytes)) + 64
+					}
+				}
+			}
+		}
+		order := make([]int, len(paths))
+		for i := range order {
+			order[i] = i
+		}
+		sort.SliceStable(order, func(i, j int) bool {
+			a, b := order[i], order[j]
+			if work[a] != work[b] {
+				return work[a] > work[b]
+			}
+			return a < b
+		})
 		jobs := make(chan int)
-		sem := make(chan struct{}, workers)
 		var wg sync.WaitGroup
 		for range workers {
 			wg.Go(func() {
 				for i := range jobs {
-					results[i] = safeBuildGroup(f, groups[paths[i]], abcName, sem, workers)
+					results[i] = safeBuildGroup(f, groups[paths[i]], abcName, workers)
 				}
 			})
 		}
-		for i := range paths {
+		for _, i := range order {
 			jobs <- i
 		}
 		close(jobs)
@@ -256,31 +520,33 @@ func BuildProjectWithWorkers(f *abc.File, abcName, defaultModule string, workers
 	return out, stats, warnings
 }
 
-func safeBuildGroup(f *abc.File, g *sourceGroup, abcName string, sem chan struct{}, workers int) (out groupBuild) {
+func safeBuildGroup(f *abc.File, g *sourceGroup, abcName string, workers int) (out groupBuild) {
 	defer func() {
 		if r := recover(); r != nil {
 			out.warnings = append(out.warnings, fmt.Sprintf("%s: build panic: %v", g.path, r))
 			out.file = SourceFile{Path: g.path}
 		}
 	}()
-	return buildGroup(f, g, abcName, sem, workers)
+	return buildGroup(f, g, abcName, workers)
 }
 
-func buildGroup(f *abc.File, g *sourceGroup, abcName string, sem chan struct{}, workers int) groupBuild {
+func buildGroup(f *abc.File, g *sourceGroup, abcName string, workers int) groupBuild {
 	sort.Slice(g.classes, func(i, j int) bool { return g.classes[i].ID < g.classes[j].ID })
 	cache := newMethodCache()
-	prewarmMethods(f, g.classes, cache, sem, workers)
+	defer cleanupGroupCaches(g.classes)
+	prewarmMethods(f, g.classes, cache, workers)
 	prepareGroupRendering(f, g.classes, cache)
 	prepareNestedClassCaptures(f, g.classes, cache)
 	nativeImports := collectNativeImports(f, g.classes)
 	imports, exports := collectModuleData(f, g.classes)
 	cache.audit = newAuditSession(g.path, newAuditScope(f, g.classes, imports, nativeImports))
 	for _, c := range g.classes {
-		for m, name := range classMethodNames(c).byPtr {
+		for m, name := range classMethodNamesCached(f, c).byPtr {
 			cache.audit.setMethodName(m, name)
 		}
 	}
 	var body strings.Builder
+	cache.startLineTracking(&body)
 	seen := map[string]int{}
 	exportedLocals := moduleLocalExportNames(exports)
 	inlineExports := map[string]bool{}
@@ -557,15 +823,13 @@ func localExportLine(local, exported string) string {
 }
 
 func nativeUsedNames(f *abc.File, c *abc.Class, md *abc.ModuleData, nativeLocals map[string]bool) map[string][]string {
-	slots := map[uint8]string{}
-	names := md.ExternalModuleNames()
-	maps.Copy(slots, names)
+	slots := md.ExternalModuleNames()
 	out := map[string][]string{}
 	for _, m := range c.Methods {
 		if m.Code == nil {
 			continue
 		}
-		insts := isa.Decode(m.Code.Bytes)
+		insts := decodedInsts(m)
 		for i := range insts {
 			if insts[i].Insn == nil || insts[i].Insn.Mnemonic != "ldexternalmodulevar" {
 				continue
@@ -733,7 +997,7 @@ func renderClass(b *strings.Builder, f *abc.File, c *abc.Class, seen map[string]
 	fmt.Fprintf(b, "// record: %s (0x%x)\n", c.Descriptor, c.ID)
 	arkui := arkuiClassInfoFor(f, c)
 	writeArkUIDecorators(b, arkui)
-	names := classMethodNames(c)
+	names := classMethodNamesCached(f, c)
 	plan := buildArkUIPagePlan(f, c, arkui, names, cache)
 	if !(arkui.Struct && arkui.Entry) {
 		b.WriteString("export ")
@@ -762,7 +1026,8 @@ func renderClass(b *strings.Builder, f *abc.File, c *abc.Class, seen map[string]
 	}
 	b.WriteString(" {\n")
 
-	renderClassFields(b, f, c, cache, names)
+	fieldPlan := buildClassFieldPlan(f, c, cache, names)
+	renderClassFieldsWithPlan(b, fieldPlan)
 
 	for _, m := range c.Methods {
 		mn, ok := names.byPtr[m]
@@ -774,7 +1039,7 @@ func renderClass(b *strings.Builder, f *abc.File, c *abc.Class, seen map[string]
 				stats.methods++
 				var buildBody strings.Builder
 				writeArkUIBuildMethod(&buildBody, plan.build.Roots)
-				baseLine := strings.Count(b.String(), "\n") + 1
+				baseLine := cache.lineNumber(b)
 				b.WriteString(buildBody.String())
 				if cache.audit != nil {
 					cache.audit.auditRenderedTextAt("build", buildBody.String(), baseLine)
@@ -782,7 +1047,7 @@ func renderClass(b *strings.Builder, f *abc.File, c *abc.Class, seen map[string]
 			}
 			continue
 		}
-		if skipScaffoldMethod(f, c, m, cache) || skipInlinedMethod(m, cache) {
+		if skipScaffoldMethodWithPlan(f, c, m, cache, fieldPlan) || skipInlinedMethod(m, cache) {
 			continue
 		}
 		stats.methods++
@@ -1000,6 +1265,28 @@ func classMethodNames(c *abc.Class) methodNames {
 	return moduleClassMethodNames(c, buildModuleLayout(c, nil))
 }
 
+// classMethodNamesCache holds rendered method-name maps for canonical class
+// records. Decompilation and rendering resolve the same class's method names
+// many times (every method reference, every constructor check, every render),
+// and rebuilding the map is O(methods); caching keeps it O(1) per class.
+// Synthetic class views are never cached because their pointers can be reused.
+var classMethodNamesCache sync.Map // map[*abc.Class]methodNames
+
+func classMethodNamesCached(f *abc.File, c *abc.Class) methodNames {
+	if c == nil {
+		return classMethodNames(c)
+	}
+	if f == nil || f.ClassByID[c.ID] != c {
+		return classMethodNames(c)
+	}
+	if v, ok := classMethodNamesCache.Load(c); ok {
+		return v.(methodNames)
+	}
+	names := moduleClassMethodNames(c, classLayoutBase(f, c))
+	v, _ := classMethodNamesCache.LoadOrStore(c, names)
+	return v.(methodNames)
+}
+
 // lookup returns the rendered name of m, whether m is the parsed definition or
 // a separate parse of the same method entity.
 func (n methodNames) lookup(m *abc.Method) (string, bool) {
@@ -1163,17 +1450,12 @@ func renderMethodBodyWithRewrite(b *strings.Builder, f *abc.File, m *abc.Method,
 	if r == nil {
 		return
 	}
-	methodLine := strings.Count(b.String(), "\n") + 1
+	methodLine := cache.lineNumber(b)
 	mt := methodTypesForEntry(f, m, e)
 	// Source-level adjustments (hidden receiver, debug parameter names) are
-	// applied to a copy-on-write tree so the cached Result stays pristine and
-	// repeated rendering produces identical output.
-	baseStmts := r.Stmts
-	if len(rewrite.aliases) > 0 {
-		baseStmts = dropReceiverAliasStmts(baseStmts, rewrite.aliases)
-	}
-	stmts := renameStmts(baseStmts, rewrite.renames)
-	stmts = applyRewrittenCasts(f, m, stmts, mt, rewrite.renames)
+	// cached per method as a copy-on-write tree so the cached Result stays
+	// pristine and repeated rendering produces identical output.
+	stmts := e.normalizedStmts(f, m, cache)
 	if filter != nil {
 		stmts = filter(stmts)
 	}
@@ -1320,4 +1602,56 @@ func applyRewrittenCasts(f *abc.File, m *abc.Method, stmts []Stmt, mt methodType
 		}
 	}
 	return applyMethodCasts(f, m, stmts, types, mt.Decls)
+}
+
+// cleanupDecompCaches drops process-global entries owned by one ABC after its
+// project build finishes. Without this, pointer-keyed caches retain decoded
+// bytecode and analysis graphs for the lifetime of the process, inflating
+// memory and GC cost across large archives.
+func cleanupDecompCaches(f *abc.File) {
+	if f == nil {
+		return
+	}
+	for _, c := range f.Classes {
+		if c == nil {
+			continue
+		}
+		classMethodNamesCache.Delete(c)
+		classLayoutCache.Delete(c)
+		classGraphCache.Delete(c)
+		sendableClassNames.Delete(c)
+		for _, m := range c.Methods {
+			if m == nil {
+				continue
+			}
+			decodedMethodCache.Delete(m)
+			moduleVarsCache.Delete(m)
+			lexOwnSlotCache.Delete(m)
+			lexDepthCache.Delete(m)
+		}
+	}
+	declClassIndex.Delete(f)
+}
+
+// cleanupGroupCaches drops the per-method and per-class derived caches owned
+// by a finished source group. Classes belong to exactly one group, so keeping
+// their decoded bytecode and closure graphs until the whole ABC completes only
+// inflates the live heap and GC mark cost.
+func cleanupGroupCaches(classes []*abc.Class) {
+	for _, c := range classes {
+		if c == nil {
+			continue
+		}
+		classGraphCache.Delete(c)
+		sendableClassNames.Delete(c)
+		for _, m := range c.Methods {
+			if m == nil {
+				continue
+			}
+			decodedMethodCache.Delete(m)
+			moduleVarsCache.Delete(m)
+			lexOwnSlotCache.Delete(m)
+			lexDepthCache.Delete(m)
+		}
+	}
 }

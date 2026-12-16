@@ -229,12 +229,12 @@ func markArkUIComponentBuilders(f *abc.File, c *abc.Class, cache *methodCache, o
 			out[m] = true
 		}
 	}
-	layout := buildModuleLayout(c, nil)
+	layout := classLayoutBase(f, c)
 	if layout.failSafe || layout.record == nil {
 		if !arkuiClassInfoFor(f, c).Struct {
 			return
 		}
-		mark(reconstructArkUIBuild(f, c, classMethodNames(c), cache))
+		mark(reconstructArkUIBuild(f, c, classMethodNamesCached(f, c), cache))
 		return
 	}
 	for i := range layout.groups {
@@ -248,7 +248,7 @@ func markArkUIComponentBuilders(f *abc.File, c *abc.Class, cache *methodCache, o
 		if !arkuiClassInfoFor(f, &view).Struct {
 			continue
 		}
-		mark(reconstructArkUIBuild(f, &view, classMethodNames(&view), cache))
+		mark(reconstructArkUIBuild(f, &view, classMethodNamesCached(f, &view), cache))
 	}
 }
 

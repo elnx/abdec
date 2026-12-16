@@ -25,10 +25,19 @@ type classField struct {
 type classFieldPlan struct {
 	fields []*classField
 	byName map[string]*classField
+	// hoisted records the constructor-hoist decision already computed while
+	// planning fields, so the render loop does not repeat the analysis.
+	hoisted map[*abc.Method]bool
+	// consumed lists field lambdas already emitted as field initializers.
+	consumed map[*abc.Method]bool
 }
 
 func newClassFieldPlan() *classFieldPlan {
-	return &classFieldPlan{byName: map[string]*classField{}}
+	return &classFieldPlan{
+		byName:   map[string]*classField{},
+		hoisted:  map[*abc.Method]bool{},
+		consumed: map[*abc.Method]bool{},
+	}
 }
 
 func (p *classFieldPlan) add(name, typ string, flags uint32) *classField {
@@ -184,7 +193,7 @@ func normalizedMethodStmts(f *abc.File, m *abc.Method, cache *methodCache) ([]St
 		return nil, bodyRewrite{skipArg: -1}, false
 	}
 	w := cachedBodyRewrite(m, e)
-	return normalizeMethodStmts(f, m, cache, e, w), w, true
+	return e.normalizedStmts(f, m, cache), w, true
 }
 
 // buildClassFieldPlan recovers declarations for c. names maps methods to the
@@ -196,7 +205,7 @@ func buildClassFieldPlan(f *abc.File, c *abc.Class, cache *methodCache, names me
 		return plan
 	}
 	if len(names.byPtr) == 0 {
-		names = classMethodNames(c)
+		names = classMethodNamesCached(f, c)
 	}
 	// Field metadata first: it carries source types and access modifiers.
 	for _, fl := range c.Fields {
@@ -222,6 +231,11 @@ func buildClassFieldPlan(f *abc.File, c *abc.Class, cache *methodCache, names me
 			field := plan.add(a.name, a.typ, accessStatic)
 			if res.pure {
 				plan.setInit(field, a.init, a.typ)
+				if a.lambda != nil && isFieldLambdaMethod(a.lambda) && sameMethodGroup(m, a.lambda) {
+					if _, ok := names.byPtr[a.lambda]; ok {
+						plan.consumed[a.lambda] = true
+					}
+				}
 			}
 		}
 		for _, name := range res.fields {
@@ -238,10 +252,16 @@ func buildClassFieldPlan(f *abc.File, c *abc.Class, cache *methodCache, names me
 			continue
 		}
 		hoist, inits := constructorHoistInitsInClass(f, c, m, cache, names)
+		plan.hoisted[m] = hoist
 		if hoist {
 			for _, hi := range inits {
 				field := plan.add(hi.name, hi.typ, 0)
 				plan.setInit(field, hi.initText, hi.typ)
+				if hi.lambda != nil && isFieldLambdaMethod(hi.lambda) && sameMethodGroup(m, hi.lambda) {
+					if _, ok := names.byPtr[hi.lambda]; ok {
+						plan.consumed[hi.lambda] = true
+					}
+				}
 			}
 			continue
 		}
@@ -356,8 +376,7 @@ func analyzeStaticInitializer(f *abc.File, c *abc.Class, m *abc.Method, cache *m
 	if e == nil || e.err != nil || e.res == nil {
 		return res
 	}
-	w := cachedBodyRewrite(m, e)
-	stmts := normalizeMethodStmts(f, m, cache, e, w)
+	stmts := e.normalizedStmts(f, m, cache)
 	recv := staticInitializerReceiverNames(m, e.res.Stmts)
 	// Include simple aliases of the class object/receiver defined at top level.
 	for _, s := range stmts {
@@ -506,7 +525,7 @@ func renderSimpleLambdaArrow(f *abc.File, m *abc.Method, cache *methodCache) (st
 		return "", false
 	}
 	w := cachedBodyRewrite(m, e)
-	stmts := normalizeMethodStmts(f, m, cache, e, w)
+	stmts := e.normalizedStmts(f, m, cache)
 	params := w.paramList()
 	var ret Expr
 	retCount := 0
@@ -804,7 +823,7 @@ func constructorHoistInits(f *abc.File, m *abc.Method, cache *methodCache) (bool
 	}
 	var names methodNames
 	if c != nil {
-		names = classMethodNames(c)
+		names = classMethodNamesCached(f, c)
 	}
 	return constructorHoistInitsInClass(f, c, m, cache, names)
 }
@@ -829,7 +848,7 @@ func syntheticConstructor(f *abc.File, m *abc.Method, cache *methodCache) bool {
 	if hidden := hiddenArgCount(m, n); hidden > 0 && n > hidden {
 		return false
 	}
-	stmts := normalizeMethodStmts(f, m, cache, e, w)
+	stmts := e.normalizedStmts(f, m, cache)
 	for _, s := range stmts {
 		if !trivialConstructorStmt(s, n) {
 			return false
@@ -906,7 +925,7 @@ func isConsumedFieldLambda(f *abc.File, c *abc.Class, m *abc.Method, cache *meth
 	if c == nil || m == nil || cache == nil || !isFieldLambdaMethod(m) {
 		return false
 	}
-	names := classMethodNames(c)
+	names := classMethodNamesCached(f, c)
 	if _, ok := names.byPtr[m]; !ok {
 		return false
 	}

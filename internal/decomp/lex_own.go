@@ -73,7 +73,7 @@ func mergeLexOwnSlot(dst lexOwnSlotResult, ok bool, next lexOwnSlotResult, nextO
 }
 
 func simulateLexOwnSlots(f *abc.File, m *abc.Method) map[int]lexOwnSlotResult {
-	insts := isa.Decode(m.Code.Bytes)
+	insts := decodedInsts(m)
 	if len(insts) == 0 {
 		return nil
 	}
@@ -92,12 +92,13 @@ func simulateLexOwnSlots(f *abc.File, m *abc.Method) map[int]lexOwnSlotResult {
 		}
 	}
 	stacksAt := func(i int) ([][]*lexFrame, bool) {
-		states := flow.byIndex[i]
-		if len(states) == 0 {
+		n := flow.stateCount(i)
+		if n == 0 {
 			return nil, false
 		}
-		out := make([][]*lexFrame, 0, len(states))
-		for _, state := range states {
+		out := make([][]*lexFrame, 0, n)
+		for si := range n {
+			state := flow.stateAt(i, si)
 			stack := make([]*lexFrame, 0, len(state))
 			ok := true
 			for _, off := range state {

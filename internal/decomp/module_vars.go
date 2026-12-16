@@ -6,6 +6,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/elnx/abdec/internal/abc"
 	"github.com/elnx/abdec/internal/isa"
@@ -104,9 +105,38 @@ func collectModuleVars(f *abc.File, classes []*abc.Class) []*modVarDecl {
 	return out
 }
 
+// moduleVarsCache memoizes moduleVarsForFuncMain per func_main_0 method. The
+// analysis scans every method of the class to recover lexical slot names and
+// mutability, and it is requested by audit, group-globals, rendering and the
+// module-main pass, so recomputing it repeats the whole-class bytecode scan.
+var moduleVarsCache sync.Map // map[*abc.Method][]modVarDecl
+
 // moduleVarsForFuncMain extracts slot names and concrete initializer values
 // from one func_main_0, then marks bindings written by class methods as let.
 func moduleVarsForFuncMain(f *abc.File, c *abc.Class, m *abc.Method) []*modVarDecl {
+	if m != nil {
+		if v, ok := moduleVarsCache.Load(m); ok {
+			vals := v.([]modVarDecl)
+			out := make([]*modVarDecl, len(vals))
+			for i := range vals {
+				d := vals[i]
+				out[i] = &d
+			}
+			return out
+		}
+	}
+	res := moduleVarsForFuncMainCompute(f, c, m)
+	if m != nil {
+		vals := make([]modVarDecl, len(res))
+		for i, d := range res {
+			vals[i] = *d
+		}
+		moduleVarsCache.Store(m, vals)
+	}
+	return res
+}
+
+func moduleVarsForFuncMainCompute(f *abc.File, c *abc.Class, m *abc.Method) []*modVarDecl {
 	decls, names := moduleInitialDecls(f, c, m)
 	if len(decls) == 0 {
 		return nil
@@ -138,7 +168,7 @@ func moduleInitialDecls(f *abc.File, c *abc.Class, m *abc.Method) ([]*modVarDecl
 	if f == nil || c == nil || m == nil || m.Code == nil || len(m.Code.Bytes) == 0 {
 		return nil, nil
 	}
-	insts := isa.Decode(m.Code.Bytes)
+	insts := decodedInsts(m)
 	for i := range insts {
 		if insts[i].Unknown || insts[i].Insn == nil {
 			return nil, nil
@@ -1301,7 +1331,7 @@ func moduleInstructionMethod(f *abc.File, m *abc.Method, in *isa.Inst) *abc.Meth
 		return nil
 	}
 	for _, v := range in.Values {
-		if v.Kind != isa.ID || v.IDKind != "method" {
+		if v.Kind != isa.ID || v.IDKind != isa.IDKindMethod {
 			continue
 		}
 		off, ok := f.ResolveOffsetByIndex(m.ID, uint32(v.U))
@@ -1556,7 +1586,7 @@ func moduleLexSlotNames(f *abc.File, c *abc.Class, main *abc.Method) map[int]str
 		if moduleLevel < 0 {
 			continue
 		}
-		insts := isa.Decode(m.Code.Bytes)
+		insts := decodedInsts(m)
 		for i := range insts {
 			in := &insts[i]
 			if in.Insn == nil || in.Unknown {
@@ -1623,7 +1653,7 @@ func moduleMutableModuleSlots(f *abc.File, c *abc.Class, names map[int]string, s
 		if m == nil || m == skip || m.Code == nil || len(m.Code.Bytes) == 0 {
 			continue
 		}
-		for _, in := range isa.Decode(m.Code.Bytes) {
+		for _, in := range decodedInsts(m) {
 			if in.Insn == nil || in.Unknown {
 				continue
 			}
@@ -1672,7 +1702,7 @@ func moduleMutableSlots(f *abc.File, c *abc.Class, names map[int]string, skip *a
 		if moduleLevel < 0 {
 			continue
 		}
-		insts := isa.Decode(m.Code.Bytes)
+		insts := decodedInsts(m)
 		var flow *lexEnvStates
 		if needsLexEnvFlow(insts, m.Code.TryBlocks) {
 			flow = buildLexEnvStates(insts, m.Code.TryBlocks)
@@ -1694,25 +1724,26 @@ func moduleMutableSlots(f *abc.File, c *abc.Class, names map[int]string, skip *a
 			if name == "" {
 				continue
 			}
-			depths := []int{0}
-			if flow != nil {
-				depths = depths[:0]
-				for _, state := range flow.byIndex[i] {
-					depths = append(depths, len(state))
-				}
-				if len(depths) == 0 {
-					continue
-				}
-			}
-			for _, depth := range depths {
+			matchDepth := func(depth int) bool {
 				if level < depth || level-depth != moduleLevel {
-					continue
+					return false
 				}
-				if chain.levels[moduleLevel][slot] != name {
-					continue
+				return chain.levels[moduleLevel][slot] == name
+			}
+			matched := false
+			if flow != nil {
+				n := flow.stateCount(i)
+				for k := range n {
+					if matchDepth(len(flow.stateAt(i, k))) {
+						matched = true
+						break
+					}
 				}
+			} else {
+				matched = matchDepth(0)
+			}
+			if matched {
 				out[slot] = true
-				break
 			}
 		}
 	}
@@ -1735,7 +1766,7 @@ func moduleClosureGraph(f *abc.File, c *abc.Class) *closureGraph {
 
 func moduleStringOperand(f *abc.File, m *abc.Method, in *isa.Inst) (string, bool) {
 	for _, v := range in.Values {
-		if v.Kind == isa.ID && v.IDKind == "string" {
+		if v.Kind == isa.ID && v.IDKind == isa.IDKindString {
 			off, ok := f.ResolveOffsetByIndex(m.ID, uint32(v.U))
 			if !ok {
 				return "", false
@@ -1748,7 +1779,7 @@ func moduleStringOperand(f *abc.File, m *abc.Method, in *isa.Inst) (string, bool
 
 func moduleLiteralOffset(f *abc.File, m *abc.Method, in *isa.Inst) (uint32, bool) {
 	for _, v := range in.Values {
-		if v.Kind == isa.ID && v.IDKind == "literalarray" {
+		if v.Kind == isa.ID && v.IDKind == isa.IDKindLiteralArray {
 			return f.ResolveOffsetByIndex(m.ID, uint32(v.U))
 		}
 	}

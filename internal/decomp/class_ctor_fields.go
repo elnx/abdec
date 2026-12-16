@@ -297,7 +297,7 @@ func constructorHoistInitsInClass(f *abc.File, c *abc.Class, m *abc.Method, cach
 	if len(w.params) > 0 {
 		return false, nil
 	}
-	stmts := normalizeMethodStmts(f, m, cache, e, w)
+	stmts := e.normalizedStmts(f, m, cache)
 	stmts, _ = normalizeConstructorReceiverCells(stmts)
 	compilerCtor := constructorHasCompilerScaffold(stmts)
 	if !compilerCtor {
@@ -406,7 +406,7 @@ func renderLambdaArrow(f *abc.File, m *abc.Method, cache *methodCache) (string, 
 		return "", false
 	}
 	w := cachedBodyRewrite(m, e)
-	stmts := normalizeMethodStmts(f, m, cache, e, w)
+	stmts := e.normalizedStmts(f, m, cache)
 	if len(stmts) == 0 {
 		return "", false
 	}

@@ -60,6 +60,9 @@ func methodHasCapturedOwnLocals(f *abc.File, m *abc.Method) bool {
 	if graph == nil {
 		return false
 	}
+	if graph.hasCapturedLocal != nil {
+		return graph.hasCapturedLocal[m.ID]
+	}
 	n := int(m.Code.NumArgs)
 	hidden := hiddenArgCount(m, n)
 	for key := range graph.capturedSlots {

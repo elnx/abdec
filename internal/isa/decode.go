@@ -41,21 +41,21 @@ func Decode(code []byte) []Inst {
 		start := vi
 		for _, op := range in.Insn.Operands {
 			bits := readBits(raw, op.Offset, op.Width)
-			v := Value{Kind: op.Kind, Type: op.Type, Name: op.Name, IDKind: op.IDKind}
+			v := Value{Kind: op.Kind, Type: ParseImmType(op.Type), IDKind: ParseIDKind(op.IDKind)}
 			switch op.Kind {
 			case Reg:
 				v.Reg = uint32(bits)
 			case ID:
 				v.U = bits
 			case Imm:
-				switch op.Type {
-				case "f32":
+				switch v.Type {
+				case ImmF32:
 					v.F = float64(float32FromBits(bits))
-				case "f64":
+				case ImmF64:
 					v.F = float64FromBits(bits)
 				default:
 					v.U = bits
-					if isSignedType(op.Type) {
+					if v.Type.IsSigned() {
 						v.I = signExtend(bits, op.Width)
 					} else {
 						v.I = int64(bits)
@@ -68,7 +68,7 @@ func Decode(code []byte) []Inst {
 		in.Values = arena[start:vi:vi]
 		if in.Insn.Jump {
 			for _, v := range in.Values {
-				if v.Kind == Imm && isSignedType(v.Type) {
+				if v.Kind == Imm && v.Type.IsSigned() {
 					in.Target = in.Offset + int(v.I)
 					break
 				}
@@ -119,7 +119,7 @@ func (v Value) NameString() string {
 	case Reg:
 		return fmt.Sprintf("v%d", v.Reg)
 	case Imm:
-		if v.Type == "f32" || v.Type == "f64" {
+		if v.Type.IsFloat() {
 			return fmt.Sprintf("%g", v.F)
 		}
 		return fmt.Sprintf("%d", v.I)

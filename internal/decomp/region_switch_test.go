@@ -12,7 +12,7 @@ import (
 // the case body and a taken backward branch is the loop's default path.
 func syntheticInvertedSwitchTestBlock(start, target int, value int64, slot uint32) *block {
 	return &block{start: start, insts: []isa.Inst{
-		{Offset: start, Insn: isa.Table[0x62], Values: []isa.Value{{Kind: isa.Imm, Type: "i32", I: value}}},
+		{Offset: start, Insn: isa.Table[0x62], Values: []isa.Value{{Kind: isa.Imm, Type: isa.ImmI32, I: value}}},
 		{Offset: start + 5, Insn: isa.Table[0x27], Values: []isa.Value{{Kind: isa.Reg, Reg: slot}}},
 		{Offset: start + 8, Insn: isa.Table[0x51], Target: target},
 	}}
@@ -24,7 +24,7 @@ func syntheticInvertedSwitchTestBlock(start, target int, value int64, slot uint3
 func protobufSwitchLoopCFG() *cfg {
 	blocks := []*block{
 		{start: 0, insts: []isa.Inst{
-			{Offset: 0, Insn: isa.Table[0x62], Values: []isa.Value{{Kind: isa.Imm, Type: "i32", I: 0}}},
+			{Offset: 0, Insn: isa.Table[0x62], Values: []isa.Value{{Kind: isa.Imm, Type: isa.ImmI32, I: 0}}},
 			{Offset: 5, Insn: isa.Table[0x4f], Target: 70},
 		}},
 		syntheticSwitchTestBlock(10, 50, 1),

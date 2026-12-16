@@ -56,6 +56,17 @@ func planBodyRewrite(m *abc.Method, r *Result) bodyRewrite {
 // planBodyRewriteWithGraph is planBodyRewrite with the class closure graph
 // available for parameter names recovered from captured-slot guards.
 func planBodyRewriteWithGraph(m *abc.Method, r *Result, graph *closureGraph) bodyRewrite {
+	return planBodyRewriteImpl(m, r, graph, nil)
+}
+
+// planBodyRewriteEntry reuses the entry's incrementally maintained identifier
+// sets so repeated rewrite planning after lambda inlining does not rescan the
+// caller's full statement tree each time.
+func planBodyRewriteEntry(m *abc.Method, r *Result, graph *closureGraph, e *methodEntry) bodyRewrite {
+	return planBodyRewriteImpl(m, r, graph, e)
+}
+
+func planBodyRewriteImpl(m *abc.Method, r *Result, graph *closureGraph, e *methodEntry) bodyRewrite {
 	w := bodyRewrite{skipArg: -1}
 	if m == nil || m.Code == nil || r == nil {
 		return w
@@ -64,7 +75,24 @@ func planBodyRewriteWithGraph(m *abc.Method, r *Result, graph *closureGraph) bod
 	if n <= 0 {
 		return w
 	}
-	raw := rawIdentRefs(r.Stmts)
+	namesOf := func(stmts []Stmt) map[string]bool {
+		if e != nil {
+			return e.refNames()
+		}
+		return referencedNames(stmts)
+	}
+	bodyIdentsOf := func(stmts []Stmt) map[string]bool {
+		if e != nil {
+			return e.bodyIdentSet()
+		}
+		return bodyIdentNames(stmts)
+	}
+	var raw map[string]bool
+	if e != nil {
+		raw = e.rawNames()
+	} else {
+		raw = rawIdentRefs(r.Stmts)
+	}
 	recv := -1
 	if idx, ok := inferReceiver(m, r.Stmts, n, raw); ok {
 		recv = idx
@@ -87,7 +115,7 @@ func planBodyRewriteWithGraph(m *abc.Method, r *Result, graph *closureGraph) bod
 	var realParams []argLocalParam
 	useReal := false
 	if !hasParams && n >= 3 && hidden == 3 {
-		reserved := paramReservedNames(m, r)
+		reserved := paramReservedNamesWith(m, r, bodyIdentsOf(r.Stmts))
 		if bindings, ok := readArgLocals(m, hidden, reserved); ok {
 			safe := true
 			for i := hidden; i < n; i++ {
@@ -100,7 +128,7 @@ func planBodyRewriteWithGraph(m *abc.Method, r *Result, graph *closureGraph) bod
 			}
 			var refs map[string]bool
 			if safe {
-				refs = referencedNames(r.Stmts)
+				refs = namesOf(r.Stmts)
 				if refs["args"] {
 					// The body itself refers to the variadic args binding.
 					safe = false
@@ -134,7 +162,7 @@ func planBodyRewriteWithGraph(m *abc.Method, r *Result, graph *closureGraph) bod
 			}
 			var refs map[string]bool
 			if safe {
-				refs = referencedNames(r.Stmts)
+				refs = namesOf(r.Stmts)
 				if refs["args"] {
 					safe = false
 				}
@@ -196,6 +224,14 @@ func planBodyRewriteWithGraph(m *abc.Method, r *Result, graph *closureGraph) bod
 // collide with: hoisted locals, names already referenced or declared by the
 // rendered body (including module bindings), and explicit debug parameters.
 func paramReservedNames(m *abc.Method, r *Result) map[string]bool {
+	var idents map[string]bool
+	if r != nil {
+		idents = bodyIdentNames(r.Stmts)
+	}
+	return paramReservedNamesWith(m, r, idents)
+}
+
+func paramReservedNamesWith(m *abc.Method, r *Result, idents map[string]bool) map[string]bool {
 	reserved := map[string]bool{}
 	if r != nil {
 		for _, d := range r.Decls {
@@ -203,7 +239,7 @@ func paramReservedNames(m *abc.Method, r *Result) map[string]bool {
 				reserved[d] = true
 			}
 		}
-		for name := range bodyIdentNames(r.Stmts) {
+		for name := range idents {
 			reserved[name] = true
 		}
 	}

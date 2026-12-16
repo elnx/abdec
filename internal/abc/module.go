@@ -28,6 +28,8 @@ type ModuleData struct {
 	Requests []string
 	Imports  []ModuleImport
 	Exports  []ModuleExport
+
+	externalNames map[uint8]string
 }
 
 // ModuleDataForClass returns the module record of a class, or nil.
@@ -123,6 +125,7 @@ func (f *File) ParseModuleData(off uint32) (md *ModuleData, err error) {
 		ex.Request = md.request(ex.RequestIdx)
 		md.Exports = append(md.Exports, ex)
 	}
+	md.externalNames = md.buildExternalModuleNames()
 	f.moduleCache.Store(off, md)
 	return md, nil
 }
@@ -150,6 +153,16 @@ func NormalizeModuleRequest(s string) string {
 // environment prepared by the runtime; this holds for both legacy and current
 // ABC versions.
 func (md *ModuleData) ExternalModuleNames() map[uint8]string {
+	if md == nil {
+		return map[uint8]string{}
+	}
+	if md.externalNames != nil {
+		return md.externalNames
+	}
+	return md.buildExternalModuleNames()
+}
+
+func (md *ModuleData) buildExternalModuleNames() map[uint8]string {
 	out := map[uint8]string{}
 	if md == nil {
 		return out

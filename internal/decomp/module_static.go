@@ -45,6 +45,7 @@ func prepareModuleStaticInitializers(f *abc.File, c *abc.Class, m *abc.Method, c
 	}
 	if changed {
 		e.res.Stmts = out
+		e.invalidateNormalized()
 	}
 }
 
@@ -56,7 +57,7 @@ func moduleStaticInitReplacement(f *abc.File, c *abc.Class, className string, ca
 	if sim == nil {
 		return nil, false
 	}
-	names := classMethodNames(c)
+	names := classMethodNamesCached(f, c)
 	res := analyzeStaticInitializer(f, c, sim, cache, names, className, moduleEnumMembersForClass(f, c))
 	if res.pure {
 		// Every assignment is already rendered as a class field initializer.
@@ -77,8 +78,7 @@ func moduleStaticInitExplicitAssignments(f *abc.File, c *abc.Class, sim *abc.Met
 	if e == nil || e.err != nil || e.res == nil {
 		return nil, false
 	}
-	w := cachedBodyRewrite(sim, e)
-	stmts := normalizeMethodStmts(f, sim, cache, e, w)
+	stmts := e.normalizedStmts(f, sim, cache)
 	recv := staticInitializerReceiverNames(sim, e.res.Stmts)
 	for _, s := range stmts {
 		l, ok := s.(*Let)

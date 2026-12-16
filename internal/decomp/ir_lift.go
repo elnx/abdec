@@ -153,7 +153,7 @@ func irPrecheck(m *abc.Method) (string, bool) {
 	if m == nil || m.Code == nil || len(m.Code.Bytes) == 0 {
 		return "no code", false
 	}
-	insts := isa.Decode(m.Code.Bytes)
+	insts := decodedInsts(m)
 	if len(insts) == 0 {
 		return "no code", false
 	}
@@ -301,7 +301,7 @@ func irSupportReason(f *abc.File, m *abc.Method) (string, bool) {
 	if reason, ok := irPrecheck(m); !ok {
 		return reason, false
 	}
-	c := buildCFG(f, m.Code.Bytes, m.Code.TryBlocks)
+	c := buildCFGWithInsts(f, m.Code.Bytes, m.Code.TryBlocks, decodedInsts(m))
 	return irCheckCFG(c, nil)
 }
 

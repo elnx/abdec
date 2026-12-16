@@ -27,7 +27,7 @@ func probeInst(t *testing.T, mnemonic string, args ...uint32) isa.Inst {
 	vals := make([]isa.Value, len(args))
 	for i, a := range args {
 		op := insn.Operands[i]
-		vals[i] = isa.Value{Kind: op.Kind, Type: op.Type, Name: op.Name, IDKind: op.IDKind}
+		vals[i] = isa.Value{Kind: op.Kind, Type: isa.ParseImmType(op.Type), IDKind: isa.ParseIDKind(op.IDKind)}
 		if op.Kind == isa.Reg {
 			vals[i].Reg = a
 		} else {
@@ -239,7 +239,7 @@ func TestInstructionDefUseWithoutDirection(t *testing.T) {
 	// A register operand the ISA table does not annotate must count as read and
 	// written, never as dead.
 	insn := &isa.Insn{Mnemonic: "probe", Operands: []isa.Operand{{Kind: isa.Reg, Name: "v", Dir: isa.DirNone}}}
-	in := isa.Inst{Insn: insn, Values: []isa.Value{{Kind: isa.Reg, Name: "v", Reg: 7}}}
+	in := isa.Inst{Insn: insn, Values: []isa.Value{{Kind: isa.Reg, Reg: 7}}}
 	eff := instructionDefUse(&in, 8)
 	if !eff.reads.has(7) || !eff.writes.has(7) {
 		t.Fatalf("DirNone effect = %+v", eff)

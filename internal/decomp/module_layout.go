@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/elnx/abdec/internal/abc"
 	"github.com/elnx/abdec/internal/isa"
@@ -362,9 +363,9 @@ func moduleMethodRefs(f *abc.File, c *abc.Class) map[uint32]map[uint32]bool {
 		if m == nil || m.ID == 0 || m.Code == nil || len(m.Code.Bytes) == 0 {
 			continue
 		}
-		for _, in := range isa.Decode(m.Code.Bytes) {
+		for _, in := range decodedInsts(m) {
 			for _, v := range in.Values {
-				if v.Kind != isa.ID || v.IDKind != "method" {
+				if v.Kind != isa.ID || v.IDKind != isa.IDKindMethod {
 					continue
 				}
 				off, ok := f.ResolveOffsetByIndex(m.ID, uint32(v.U))
@@ -385,15 +386,56 @@ func moduleMethodRefs(f *abc.File, c *abc.Class) map[uint32]map[uint32]bool {
 }
 
 func moduleLayoutForFile(f *abc.File, c *abc.Class, suppressMain bool) moduleLayout {
-	layout := buildModuleLayout(c, moduleMethodRefs(f, c))
+	refs := moduleMethodRefs(f, c)
+	layout := buildModuleLayout(c, refs)
 	if suppressMain {
 		for i := range layout.tops {
 			if !layout.tops[i].named {
 				layout.tops[i].reachable = false
 			}
 		}
-		markReachableTopLambdas(c, layout.tops, layout.groups, moduleMethodRefs(f, c), true)
+		markReachableTopLambdas(c, layout.tops, layout.groups, refs, true)
 	}
+	return layout
+}
+
+type layoutCacheKey struct {
+	class        *abc.Class
+	suppressMain bool
+}
+
+// moduleLayoutCached is moduleLayoutForFile with per-group memoization for
+// canonical class records. The layout scans and decodes every method of the
+// class, and group preparation, field planning and rendering all request it.
+func moduleLayoutCached(f *abc.File, cache *methodCache, c *abc.Class, suppressMain bool) moduleLayout {
+	if cache == nil || c == nil || f == nil || f.ClassByID[c.ID] != c {
+		return moduleLayoutForFile(f, c, suppressMain)
+	}
+	key := layoutCacheKey{class: c, suppressMain: suppressMain}
+	if layout, ok := cache.layouts[key]; ok {
+		return layout
+	}
+	refs, ok := cache.layoutRefs[c]
+	if !ok {
+		refs = moduleMethodRefs(f, c)
+		if cache.layoutRefs == nil {
+			cache.layoutRefs = map[*abc.Class]map[uint32]map[uint32]bool{}
+		}
+		cache.layoutRefs[c] = refs
+	}
+	layout := buildModuleLayout(c, refs)
+	if suppressMain {
+		for i := range layout.tops {
+			if !layout.tops[i].named {
+				layout.tops[i].reachable = false
+			}
+		}
+		markReachableTopLambdas(c, layout.tops, layout.groups, refs, true)
+	}
+	if cache.layouts == nil {
+		cache.layouts = map[layoutCacheKey]moduleLayout{}
+	}
+	cache.layouts[key] = layout
 	return layout
 }
 
@@ -442,12 +484,32 @@ func moduleClassMethodNames(c *abc.Class, layout moduleLayout) methodNames {
 	return names
 }
 
+// classLayoutCache holds the reference-free module layout of canonical class
+// records. It is used by method-name resolution and constructor references,
+// which would otherwise rebuild the layout (O(methods)) for every reference.
+var classLayoutCache sync.Map // map[*abc.Class]moduleLayout
+
+func classLayoutBase(f *abc.File, c *abc.Class) moduleLayout {
+	if c == nil {
+		return moduleLayout{failSafe: true}
+	}
+	if f == nil || f.ClassByID[c.ID] != c {
+		return buildModuleLayout(c, nil)
+	}
+	if v, ok := classLayoutCache.Load(c); ok {
+		return v.(moduleLayout)
+	}
+	layout := buildModuleLayout(c, nil)
+	v, _ := classLayoutCache.LoadOrStore(c, layout)
+	return v.(moduleLayout)
+}
+
 // moduleConstructorRefName resolves the class name a constructor reference
 // must use. A named class group uses the name from its constructor suffix; a
 // fail-safe record keeps the historical record class name.
-func moduleConstructorRefName(c *abc.Class, m *abc.Method) string {
+func moduleConstructorRefName(f *abc.File, c *abc.Class, m *abc.Method) string {
 	if c != nil {
-		layout := buildModuleLayout(c, nil)
+		layout := classLayoutBase(f, c)
 		if !layout.failSafe && m != nil {
 			if name := moduleConstructorClassName(m.Name); name != "" {
 				for i := range layout.groups {
@@ -551,7 +613,7 @@ func extractModuleEnum(f *abc.File, m *abc.Method) (moduleEnumDecl, bool) {
 	if info.kind != moduleMethodEnum || info.ctorName == "" {
 		return out, false
 	}
-	insts := isa.Decode(m.Code.Bytes)
+	insts := decodedInsts(m)
 	if len(insts) == 0 {
 		return out, false
 	}
@@ -823,7 +885,7 @@ func moduleEnumMemberType(enums map[string]map[string]bool, e Expr) (string, boo
 // renderModuleRecord renders one ABC record using its module layout.
 func renderModuleRecord(b *strings.Builder, f *abc.File, c *abc.Class, seen map[string]int, cache *methodCache, stats *groupBuild, exportedLocals map[string]bool, inlineExports map[string]bool) {
 	suppressMain := arkuiSuppressModuleMain(f, c, cache) || suppressModuleMainExtra(f, c, cache)
-	layout := moduleLayoutForFile(f, c, suppressMain)
+	layout := moduleLayoutCached(f, cache, c, suppressMain)
 	renderModuleLayout(b, f, c, layout, seen, cache, stats, exportedLocals, inlineExports)
 }
 

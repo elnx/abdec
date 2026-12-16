@@ -642,6 +642,7 @@ func processLocalArrowGroup(f *abc.File, parent *abc.Method, list []*localArrowC
 	}
 	pe.rewrite = nil
 	pe.types = nil
+	pe.invalidateNormalized()
 }
 
 func localArrowNameCollides(name string, analysis *parentScopeAnalysis, env *localNameEnv, pe *methodEntry) bool {

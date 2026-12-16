@@ -51,6 +51,17 @@ type lambdaScanState struct {
 	occ    []lambdaScanOcc
 }
 
+// inlineBatch shares one caller scan across sibling lambda candidates that all
+// have the same caller and nesting depth. The caller rewrite and root bindings
+// are snapshotted at batch start; if either changes or an inlined arrow mentions
+// a pending target, that target falls back to an individual scan.
+type inlineBatch struct {
+	w      bodyRewrite
+	env    map[string]string
+	states map[string]*lambdaScanState
+	active bool
+}
+
 func inlineLambdasInGroup(f *abc.File, classes []*abc.Class, cache *methodCache) {
 	if f == nil || cache == nil || len(classes) == 0 {
 		return
@@ -65,7 +76,7 @@ func inlineLambdasInGroup(f *abc.File, classes []*abc.Class, cache *methodCache)
 			continue
 		}
 		records = append(records, c)
-		names := classMethodNames(c)
+		names := classMethodNamesCached(f, c)
 		namesByRec[c] = names
 		arkuiRec[c] = arkuiClassInfoFor(f, c).Struct
 		for _, m := range c.Methods {
@@ -153,12 +164,82 @@ func inlineLambdasInGroup(f *abc.File, classes []*abc.Class, cache *methodCache)
 	// defined inside another lambda has a greater nesting depth; once the
 	// outer lambda is copied into its caller, later changes to the inner
 	// standalone body would no longer be visible.
-	for _, cand := range cands {
-		if cache.inlined[cand.m] {
+	refsCache := map[*abc.Method]map[string]bool{}
+	depths := make([]int, len(cands))
+	for i := range cands {
+		depths[i] = depthOf(cands[i].m)
+	}
+	processed := make([]bool, len(cands))
+	preCaller := make([]*abc.Method, len(cands))
+	preDone := make([]bool, len(cands))
+	quickCaller := func(i int) *abc.Method {
+		if preDone[i] {
+			return preCaller[i]
+		}
+		preDone[i] = true
+		preCaller[i] = inlineCallerQuick(cands[i], methodInfo, cache, graph)
+		return preCaller[i]
+	}
+	for i := 0; i < len(cands); i++ {
+		if processed[i] {
 			continue
 		}
-		tryInlineLambda(f, cand, records, methodInfo, allMethods, cache, globals, graph, nameCount, arkuiRec)
+		if cache.inlined[cands[i].m] {
+			processed[i] = true
+			continue
+		}
+		caller := quickCaller(i)
+		var groupIdx []int
+		if caller != nil && graph.hasCode && identTokenName(cands[i].name) {
+			groupIdx = append(groupIdx, i)
+			names := map[string]bool{cands[i].name: true}
+			for j := i + 1; j < len(cands); j++ {
+				if depths[j] != depths[i] {
+					break
+				}
+				if processed[j] || cache.inlined[cands[j].m] {
+					continue
+				}
+				if !identTokenName(cands[j].name) || names[cands[j].name] {
+					continue
+				}
+				if quickCaller(j) != caller {
+					continue
+				}
+				groupIdx = append(groupIdx, j)
+				names[cands[j].name] = true
+			}
+		}
+		var batch *inlineBatch
+		if len(groupIdx) >= 2 {
+			if ce := cache.get(f, caller); ce != nil && ce.res != nil {
+				w := cachedBodyRewrite(caller, ce)
+				rootEnv, rootOK := callerRootBindings(f, caller, ce, w)
+				if rootOK {
+					states := make(map[string]*lambdaScanState, len(groupIdx))
+					for _, idx := range groupIdx {
+						states[cands[idx].name] = &lambdaScanState{target: cands[idx].name, w: w}
+					}
+					batchEnv := cloneEnv(rootEnv)
+					scanCallerStmtsTargets(ce.res.Stmts, rootEnv, w, states)
+					batch = &inlineBatch{w: w, env: batchEnv, states: states, active: true}
+				}
+			}
+		}
+		if batch == nil {
+			processed[i] = true
+			tryInlineLambda(f, cands[i], records, methodInfo, allMethods, cache, globals, graph, nameCount, arkuiRec, refsCache, nil)
+			continue
+		}
+		for _, idx := range groupIdx {
+			processed[idx] = true
+			if cache.inlined[cands[idx].m] {
+				continue
+			}
+			tryInlineLambda(f, cands[idx], records, methodInfo, allMethods, cache, globals, graph, nameCount, arkuiRec, refsCache, batch)
+		}
 	}
+
 }
 
 // anonymousLambdaMethod recognizes compiler-emitted anonymous arrow methods by
@@ -283,7 +364,7 @@ func buildLambdaCodeGraph(f *abc.File, methods []*abc.Method) *lambdaCodeGraph {
 			continue
 		}
 		g.hasCode = true
-		insts := isa.Decode(m.Code.Bytes)
+		insts := decodedInsts(m)
 		for i := range insts {
 			in := &insts[i]
 			if in.Insn == nil {
@@ -292,7 +373,7 @@ func buildLambdaCodeGraph(f *abc.File, methods []*abc.Method) *lambdaCodeGraph {
 			mn := baseMnemonic(in.Insn.Mnemonic)
 			isDef := mn == "definefunc" || mn == "definemethod"
 			for _, v := range in.Values {
-				if v.Kind != isa.ID || v.IDKind != "method" {
+				if v.Kind != isa.ID || v.IDKind != isa.IDKindMethod {
 					continue
 				}
 				off, ok := f.ResolveOffsetByIndex(m.ID, uint32(v.U))
@@ -323,6 +404,11 @@ func buildLambdaCodeGraph(f *abc.File, methods []*abc.Method) *lambdaCodeGraph {
 }
 
 func collectGroupGlobals(f *abc.File, records []*abc.Class, cache *methodCache) map[string]bool {
+	if cache != nil && len(records) == 1 && records[0] != nil {
+		if g, ok := cache.groupGlobals[records[0]]; ok {
+			return g
+		}
+	}
 	globals := map[string]bool{}
 	for name := range builtinGlobalNames {
 		globals[name] = true
@@ -346,7 +432,7 @@ func collectGroupGlobals(f *abc.File, records []*abc.Class, cache *methodCache) 
 				}
 			}
 		}
-		layout := moduleLayoutForFile(f, c, false)
+		layout := moduleLayoutCached(f, cache, c, false)
 		names := moduleClassMethodNames(c, layout)
 		for _, t := range layout.tops {
 			if t.named && t.method != nil {
@@ -374,6 +460,12 @@ func collectGroupGlobals(f *abc.File, records []*abc.Class, cache *methodCache) 
 			globals[v.name] = true
 		}
 	}
+	if cache != nil && len(records) == 1 && records[0] != nil {
+		if cache.groupGlobals == nil {
+			cache.groupGlobals = map[*abc.Class]map[string]bool{}
+		}
+		cache.groupGlobals[records[0]] = globals
+	}
 	return globals
 }
 
@@ -397,10 +489,68 @@ var builtinGlobalNames = map[string]bool{
 	"structuredClone": true, "undefined": true,
 }
 
+func identTokenName(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if !identByte(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// inlineCallerQuick performs the cheap graph-only checks needed to group
+// sibling candidates by caller without scanning the caller AST.
+func inlineCallerQuick(cand lambdaCandidate, methodInfo map[*abc.Method]lambdaMethodInfo,
+	cache *methodCache, graph *lambdaCodeGraph) *abc.Method {
+	lm := cand.m
+	if lm == nil || cache == nil || cache.inlined[lm] || graph == nil || !graph.hasCode {
+		return nil
+	}
+	if lm.ID == 0 || graph.defCount[lm.ID] != 1 || graph.refCount[lm.ID] != 1 {
+		return nil
+	}
+	defs := graph.definers[lm.ID]
+	if len(defs) != 1 || defs[0] == nil {
+		return nil
+	}
+	caller := defs[0]
+	if graph.refs[caller] == nil || graph.refs[caller][lm.ID] != 1 {
+		return nil
+	}
+	if graph.refs[lm] != nil && graph.refs[lm][lm.ID] > 0 {
+		return nil
+	}
+	if caller == lm {
+		return nil
+	}
+	if info, ok := methodInfo[caller]; ok {
+		if info.name == "initialRender" || info.name == "build" {
+			return nil
+		}
+	}
+	return caller
+}
+
+func bodyRewriteEqual(a, b bodyRewrite) bool {
+	if a.skipArg != b.skipArg || a.realParams != b.realParams || !maps.Equal(a.renames, b.renames) || !maps.Equal(a.aliases, b.aliases) || len(a.params) != len(b.params) {
+		return false
+	}
+	for i := range a.params {
+		if a.params[i] != b.params[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func tryInlineLambda(f *abc.File, cand lambdaCandidate, records []*abc.Class,
 	methodInfo map[*abc.Method]lambdaMethodInfo,
 	allMethods []*abc.Method, cache *methodCache, globals map[string]bool,
-	graph *lambdaCodeGraph, nameCount map[string]int, arkuiRec map[*abc.Class]bool) {
+	graph *lambdaCodeGraph, nameCount map[string]int, arkuiRec map[*abc.Class]bool,
+	refsCache map[*abc.Method]map[string]bool, batch *inlineBatch) {
 	lm := cand.m
 	if cache.inlined[lm] {
 		return
@@ -475,19 +625,27 @@ func tryInlineLambda(f *abc.File, cand lambdaCandidate, records []*abc.Class,
 	if !rootOK {
 		return
 	}
-	state := &lambdaScanState{target: cand.name, w: w}
-	scanCallerStmts(caller, ce.res.Stmts, rootEnv, state)
-	if len(state.occ) != 1 {
-		if cand.name == "e" || cand.name == "f" {
-			println("REJ occ", cand.name, len(state.occ), "caller", caller.Name)
+	var state *lambdaScanState
+	scanSingle := true
+	if batch != nil && batch.active {
+		if !bodyRewriteEqual(w, batch.w) || !maps.Equal(rootEnv, batch.env) {
+			batch.active = false
+			batch.states = nil
+		} else if st := batch.states[cand.name]; st != nil {
+			state = st
+			delete(batch.states, cand.name)
+			scanSingle = false
 		}
+	}
+	if scanSingle {
+		state = &lambdaScanState{target: cand.name, w: w}
+		scanCallerStmts(caller, ce.res.Stmts, rootEnv, state)
+	}
+	if len(state.occ) != 1 {
 		return
 	}
 	occ := state.occ[0]
 	if occ.unsafe || !occ.directArg {
-		if cand.name == "e" || cand.name == "f" {
-			println("REJ unsafe", cand.name, occ.unsafe, occ.directArg)
-		}
 		return
 	}
 	// In bytecode mode, ensure no other method mentions a unique synthetic
@@ -497,30 +655,41 @@ func tryInlineLambda(f *abc.File, cand lambdaCandidate, records []*abc.Class,
 			if m == caller || m == lm {
 				continue
 			}
-			e := cache.get(f, m)
-			if e == nil || e.err != nil || e.res == nil {
-				continue
+			refs, ok := refsCache[m]
+			if !ok {
+				e := cache.get(f, m)
+				if e != nil && e.err == nil && e.res != nil {
+					refs = referencedNames(e.res.Stmts)
+				}
+				refsCache[m] = refs
 			}
-			if countNamedVarRefs(e.res.Stmts, cand.name) > 0 || rawMentionsTarget(e.res.Stmts, cand.name) {
+			if refs != nil && refs[cand.name] {
 				return
 			}
 		}
 	}
 	arrow, ok := buildInlinedArrow(f, caller, ce, w, callerHasThis, occ.env, lm, le, globals)
 	if !ok {
-		if cand.name == "e" || cand.name == "f" {
-			println("REJ build", cand.name)
-		}
 		return
 	}
 	newStmts, replaced := replaceLambdaArg(ce.res.Stmts, cand.name, arrow)
 	if !replaced {
 		return
 	}
+	if batch != nil && batch.active && len(batch.states) > 0 {
+		for n := range referencedNames([]Stmt{&ExprStmt{Value: arrow}}) {
+			if _, ok := batch.states[n]; ok {
+				delete(batch.states, n)
+			}
+		}
+	}
+	ce.applyInlineUpdates(cand.name, arrow)
 	ce.res.Stmts = newStmts
 	// The caller's cached rewrite/types were derived from the old tree.
 	ce.rewrite = nil
 	ce.types = nil
+	ce.invalidateDerived()
+	delete(refsCache, caller)
 	if cache.inlined == nil {
 		cache.inlined = map[*abc.Method]bool{}
 	}
@@ -649,10 +818,45 @@ func cloneEnv(in map[string]string) map[string]string {
 // lexical environment. Only a bare Var in direct Call/New argument position can
 // be inlined; raw/opaque mentions and other positions fail closed.
 func scanCallerStmts(m *abc.Method, stmts []Stmt, rootEnv map[string]string, st *lambdaScanState) {
+	scanCallerStmtsTargets(stmts, rootEnv, st.w, map[string]*lambdaScanState{st.target: st})
+}
+
+// scanCallerStmtsTargets scans once for multiple target names. A single-target
+// call keeps the original mentionsIdent boundary semantics; multi-target scans
+// tokenize raw text once and are only used for pure identifier target names.
+func scanCallerStmtsTargets(stmts []Stmt, rootEnv map[string]string, w bodyRewrite, states map[string]*lambdaScanState) {
+	if len(states) == 0 {
+		return
+	}
+	var single *lambdaScanState
+	if len(states) == 1 {
+		for _, st := range states {
+			single = st
+		}
+	}
+	unsafeMention := func(text string) {
+		if single != nil {
+			if mentionsIdent(text, single.target) {
+				single.occ = append(single.occ, lambdaScanOcc{unsafe: true})
+			}
+			return
+		}
+		var seen map[string]bool
+		for _, tok := range identTokens(text) {
+			if states[tok] == nil || seen[tok] {
+				continue
+			}
+			if seen == nil {
+				seen = map[string]bool{}
+			}
+			seen[tok] = true
+			states[tok].occ = append(states[tok].occ, lambdaScanOcc{unsafe: true})
+		}
+	}
 	var scanExpr func(e Expr, direct bool, env map[string]string)
 	var scanStmts func(list []Stmt, env map[string]string)
 	use := func(name string, direct bool, env map[string]string) {
-		if name == st.target {
+		if st := states[name]; st != nil {
 			st.occ = append(st.occ, lambdaScanOcc{directArg: direct, env: cloneEnv(env)})
 		}
 	}
@@ -664,13 +868,9 @@ func scanCallerStmts(m *abc.Method, stmts []Stmt, rootEnv map[string]string, st 
 		case *Var:
 			use(x.Name, direct, env)
 		case *Raw:
-			if mentionsIdent(x.Text, st.target) {
-				st.occ = append(st.occ, lambdaScanOcc{unsafe: true})
-			}
+			unsafeMention(x.Text)
 		case *ProtocolExpr:
-			if mentionsIdent(exprString(x), st.target) {
-				st.occ = append(st.occ, lambdaScanOcc{unsafe: true})
-			}
+			unsafeMention(exprString(x))
 			scanExpr(x.Target, false, env)
 		case *Prop:
 			scanExpr(x.Obj, false, env)
@@ -727,8 +927,8 @@ func scanCallerStmts(m *abc.Method, stmts []Stmt, rootEnv map[string]string, st 
 			case *Let:
 				scanExpr(x.Value, true, env)
 				if x.Decl && x.Name != "" {
-					if !st.w.aliases[x.Name] {
-						rendered := renameBinding(x.Name, st.w.renames)
+					if !w.aliases[x.Name] {
+						rendered := renameBinding(x.Name, w.renames)
 						if rendered != "" && rendered != "this" {
 							env[rendered] = x.Name
 						}
@@ -790,9 +990,7 @@ func scanCallerStmts(m *abc.Method, stmts []Stmt, rootEnv map[string]string, st 
 				}
 				scanStmts(x.Finally, cloneEnv(env))
 			case *RawStmt:
-				if mentionsIdent(x.Text, st.target) {
-					st.occ = append(st.occ, lambdaScanOcc{unsafe: true})
-				}
+				unsafeMention(x.Text)
 			}
 		}
 	}
@@ -1655,7 +1853,6 @@ func buildInlinedArrow(f *abc.File, caller *abc.Method, ce *methodEntry, w bodyR
 	// names into the caller's raw argument namespace.
 	mt := methodTypesForEntry(f, lm, le)
 	stmts = applyRewrittenCasts(f, lm, stmts, mt, combinedRenames)
-
 	free, boundFlat, ok := analyzeLambdaFreeNames(stmts, params, declNames)
 	if !ok {
 		return nil, false
@@ -1749,9 +1946,6 @@ func buildInlinedArrow(f *abc.File, caller *abc.Method, ce *methodEntry, w bodyR
 		if callerAllowsUnresolvedFree(f, caller, lm, le, ce, name) {
 			continue
 		}
-		if lm.Name == "#*@1*#^e" || lm.Name == "#*@1*#^f" {
-			println("FREE_FAIL", lm.Name, name)
-		}
 		return nil, false
 	}
 	if len(sub) > 0 {
@@ -1790,16 +1984,14 @@ func callerAllowsCapturePassThrough(f *abc.File, caller *abc.Method, ce *methodE
 	if caller == nil || ce == nil || ce.res == nil || name == "" || strings.HasPrefix(name, "$") {
 		return false
 	}
-	if methodBoundNames(f, caller, ce, ce.res.Stmts)[name] {
+	if ce.boundNames(f, caller)[name] {
 		return false
 	}
-	if referencedNames(ce.res.Stmts)[name] {
+	if ce.refNames()[name] {
 		return true
 	}
-	if ce.closure != nil && ce.closure.capturedNames(caller.ID)[name] {
-		return true
-	}
-	if graph := methodClosureGraph(f, caller); graph != nil && graph.capturedNames(caller.ID)[name] {
+	own, graph := ce.capturedSets(f, caller)
+	if own[name] || graph[name] {
 		return true
 	}
 	return false
@@ -1818,24 +2010,22 @@ func callerAllowsUnresolvedFree(f *abc.File, caller, lm *abc.Method, le *methodE
 	if !isTopLevelModuleMethod(caller) || !isTopLevelModuleMethod(lm) {
 		return false
 	}
-	if methodBoundNames(f, caller, ce, ce.res.Stmts)[name] {
+	if ce.boundNames(f, caller)[name] {
 		return false
 	}
-	if ce.closure != nil && ce.closure.capturedNames(caller.ID)[name] {
+	own, graph := ce.capturedSets(f, caller)
+	if own[name] || graph[name] {
 		return false
 	}
-	if graph := methodClosureGraph(f, caller); graph != nil && graph.capturedNames(caller.ID)[name] {
-		return false
-	}
-	cg := (*closureGraph)(nil)
 	if le != nil {
-		cg = le.closure
-	}
-	if cg == nil {
-		cg = methodClosureGraph(f, lm)
-	}
-	if cg != nil && cg.capturedNames(lm.ID)[name] {
-		return false
+		lown, lgraph := le.capturedSets(f, lm)
+		if le.closure != nil {
+			if lown[name] {
+				return false
+			}
+		} else if lgraph[name] {
+			return false
+		}
 	}
 	return true
 }
@@ -1899,7 +2089,7 @@ func lexLegacyFrameOffsets(m *abc.Method) []int {
 		return nil
 	}
 	var out []int
-	insts := isa.Decode(m.Code.Bytes)
+	insts := decodedInsts(m)
 	for i := range insts {
 		in := &insts[i]
 		if in.Insn == nil {
@@ -2065,6 +2255,7 @@ func resolveOwnClosureCellAliases(m *abc.Method, e *methodEntry, graph *closureG
 	}
 	e.rewrite = nil
 	e.types = nil
+	e.invalidateNormalized()
 }
 
 // resolveGroupCaptures rewrites closure receiver and capture-cell aliases that
@@ -2103,7 +2294,7 @@ func resolveGroupCaptures(f *abc.File, classes []*abc.Class, cache *methodCache)
 		return graph
 	}
 	for _, c := range records {
-		layout := moduleLayoutForFile(f, c, false)
+		layout := moduleLayoutCached(f, cache, c, false)
 		var closure *closureGraph
 		getClosure := func() *closureGraph {
 			if closure == nil {
@@ -2320,6 +2511,7 @@ func rewriteMethodCaptureAliases(f *abc.File, c *abc.Class, m *abc.Method, e *me
 		e.res.Stmts = stmts
 		e.rewrite = nil
 		e.types = nil
+		e.invalidateNormalized()
 		if e.res.DeclTypes != nil {
 			for name := range drop {
 				delete(e.res.DeclTypes, name)

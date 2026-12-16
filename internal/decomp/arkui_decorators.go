@@ -136,9 +136,9 @@ func arkuiAnyMethodCalls(f *abc.File, methods []*abc.Method, want string) bool {
 		if m == nil || m.Code == nil || len(m.Code.Bytes) == 0 {
 			continue
 		}
-		for _, in := range isa.Decode(m.Code.Bytes) {
+		for _, in := range decodedInsts(m) {
 			for _, v := range in.Values {
-				if v.Kind != isa.ID || v.IDKind != "string" {
+				if v.Kind != isa.ID || v.IDKind != isa.IDKindString {
 					continue
 				}
 				if off, ok := f.ResolveOffsetByIndex(m.ID, uint32(v.U)); ok && f.String(off) == want {

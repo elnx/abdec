@@ -35,6 +35,26 @@ type escapedLet struct {
 }
 
 // scopeCheck is the state of one hoisting pass.
+// readSet tracks only declaration names that appear as reads. It allocates its
+// map lazily so empty branch contexts share one zero value without a map.
+type readSet struct {
+	m map[string]bool
+}
+
+func (r *readSet) add(name string) {
+	if name == "" {
+		return
+	}
+	if r.m == nil {
+		r.m = map[string]bool{}
+	}
+	r.m[name] = true
+}
+
+func (r readSet) has(name string) bool {
+	return r.m != nil && r.m[name]
+}
+
 type scopeCheck struct {
 	// decls holds every `let` declaration name in the method. Raw text is
 	// matched against it, so only names a hoist could be about are tracked.
@@ -88,7 +108,7 @@ func hoistEscapingLets(stmts []Stmt, predeclared map[string]bool) []Stmt {
 		esc:         make(map[string]*escapedLet),
 		nodes:       make(map[*Let]bool),
 	}
-	c.scanList(stmts, nil)
+	c.scanList(stmts, readSet{})
 	if len(c.esc) == 0 {
 		return stmts
 	}
@@ -168,7 +188,7 @@ func (c *scopeCheck) splitEscapingForInit(stmts []Stmt) {
 // scanList marks declarations in list whose name is read after list. outside
 // holds the names read after the list in the enclosing context; later is the
 // same set extended with reads of the following siblings in list.
-func (c *scopeCheck) scanList(list []Stmt, outside map[string]bool) {
+func (c *scopeCheck) scanList(list []Stmt, outside readSet) {
 	if len(list) == 0 {
 		return
 	}
@@ -177,13 +197,13 @@ func (c *scopeCheck) scanList(list []Stmt, outside map[string]bool) {
 		if l, ok := s.(*Let); ok {
 			// A read later in the same list is in scope: the declaration only
 			// escapes to the enclosing context.
-			if l.Decl && l.Name != "" && outside[l.Name] {
+			if l.Decl && l.Name != "" && outside.has(l.Name) {
 				c.markEscaping(l)
 			}
 		} else {
 			c.scanNested(s, later)
 		}
-		c.addStmtReads(s, later)
+		c.addStmtReads(s, &later)
 	}
 }
 
@@ -218,7 +238,7 @@ func (c *scopeCheck) noteHoist(l *Let) {
 // scanNested scans the child statement lists of s. later holds the names read
 // after s in its own list; a child block does not see those, so they are part
 // of its outside context.
-func (c *scopeCheck) scanNested(s Stmt, later map[string]bool) {
+func (c *scopeCheck) scanNested(s Stmt, later readSet) {
 	switch x := s.(type) {
 	case *If:
 		thenOut := later
@@ -250,25 +270,25 @@ func (c *scopeCheck) scanNested(s Stmt, later map[string]bool) {
 		for i := range x.Cases {
 			out := c.cloneReads(later)
 			for j := i + 1; j < len(x.Cases); j++ {
-				c.addExprReads(x.Cases[j].Value, out)
-				c.addStmtsReads(x.Cases[j].Body, out)
+				c.addExprReads(x.Cases[j].Value, &out)
+				c.addStmtsReads(x.Cases[j].Body, &out)
 			}
 			c.scanList(x.Cases[i].Body, out)
 		}
 	case *Try:
 		// Handlers and the finally block run after the try body.
 		finally := c.readsOfStmts(x.Finally)
-		catches := make(map[string]bool)
+		catches := readSet{}
 		for i := range x.Catches {
-			c.addStmtsReads(x.Catches[i].Body, catches)
+			c.addStmtsReads(x.Catches[i].Body, &catches)
 		}
 		c.scanList(x.Body, c.mergeReads(later, catches, finally))
 		for i := range x.Catches {
 			out := c.cloneReads(later)
 			for j := i + 1; j < len(x.Catches); j++ {
-				c.addStmtsReads(x.Catches[j].Body, out)
+				c.addStmtsReads(x.Catches[j].Body, &out)
 			}
-			c.addReads(out, finally)
+			c.addReads(&out, finally)
 			c.scanList(x.Catches[i].Body, out)
 		}
 		c.scanList(x.Finally, later)
@@ -276,7 +296,7 @@ func (c *scopeCheck) scanNested(s Stmt, later map[string]bool) {
 }
 
 // addStmtsReads adds every name read in list to out.
-func (c *scopeCheck) addStmtsReads(list []Stmt, out map[string]bool) {
+func (c *scopeCheck) addStmtsReads(list []Stmt, out *readSet) {
 	for _, s := range list {
 		c.addStmtReads(s, out)
 	}
@@ -285,7 +305,7 @@ func (c *scopeCheck) addStmtsReads(list []Stmt, out map[string]bool) {
 // addStmtReads adds every name read in s to out. Declaration names are not
 // reads; raw statements and raw expressions are matched against the method's
 // declaration names, because their text may mention any of them.
-func (c *scopeCheck) addStmtReads(s Stmt, out map[string]bool) {
+func (c *scopeCheck) addStmtReads(s Stmt, out *readSet) {
 	switch x := s.(type) {
 	case *Let:
 		c.addExprReads(x.Value, out)
@@ -333,82 +353,95 @@ func (c *scopeCheck) addStmtReads(s Stmt, out map[string]bool) {
 	}
 }
 
-// addExprReads adds every variable read in e to out.
-func (c *scopeCheck) addExprReads(e Expr, out map[string]bool) {
+func (c *scopeCheck) addExprVar(x Expr, out *readSet) {
+	switch v := x.(type) {
+	case *Var:
+		if c.decls[v.Name] {
+			out.add(v.Name)
+		}
+	case *Raw:
+		c.addRawReads(v.Text, out)
+	}
+}
+
+// addExprReads adds every declared name read in e to out.
+func (c *scopeCheck) addExprReads(e Expr, out *readSet) {
 	if e == nil {
 		return
 	}
 	forOfWalkExpr(e, func(x Expr) {
-		switch v := x.(type) {
-		case *Var:
-			out[v.Name] = true
-		case *Raw:
-			c.addRawReads(v.Text, out)
-		}
+		c.addExprVar(x, out)
 	})
 	// walkBody also reaches arrow bodies (forOfWalkExpr treats them as opaque).
 	walkBody([]Stmt{&ExprStmt{Value: e}}, func(x Expr) {
-		switch v := x.(type) {
-		case *Var:
-			out[v.Name] = true
-		case *Raw:
-			c.addRawReads(v.Text, out)
-		}
+		c.addExprVar(x, out)
 	}, nil)
 }
 
 // addRawReads treats raw text as a mention of every declared name it contains
 // as a whole identifier. Raw statements and expressions are emitted verbatim,
 // so a name in one cannot be assumed unused.
-func (c *scopeCheck) addRawReads(text string, out map[string]bool) {
+func (c *scopeCheck) addRawReads(text string, out *readSet) {
 	for name := range c.decls {
 		if mentionsIdent(text, name) {
-			out[name] = true
+			out.add(name)
 		}
 	}
 }
 
-func (c *scopeCheck) readsOfStmts(list []Stmt) map[string]bool {
+func (c *scopeCheck) readsOfStmts(list []Stmt) readSet {
 	if len(list) == 0 {
-		return nil
+		return readSet{}
 	}
-	out := make(map[string]bool)
-	c.addStmtsReads(list, out)
+	var out readSet
+	c.addStmtsReads(list, &out)
 	return out
 }
 
-func (c *scopeCheck) readsOfExpr(e Expr) map[string]bool {
+func (c *scopeCheck) readsOfExpr(e Expr) readSet {
 	if e == nil {
-		return nil
+		return readSet{}
 	}
-	out := make(map[string]bool)
-	c.addExprReads(e, out)
+	var out readSet
+	c.addExprReads(e, &out)
 	return out
 }
 
-// cloneReads copies src into a non-nil set that the scan can extend.
-func (c *scopeCheck) cloneReads(src map[string]bool) map[string]bool {
-	out := make(map[string]bool, len(src)+4)
-	for name := range src {
+// cloneReads copies src into a set that the scan can extend.
+func (c *scopeCheck) cloneReads(src readSet) readSet {
+	if len(src.m) == 0 {
+		return readSet{}
+	}
+	out := make(map[string]bool, len(src.m)+4)
+	for name := range src.m {
 		out[name] = true
 	}
-	return out
+	return readSet{m: out}
 }
 
-// mergeReads returns a new set with every name from base and extra.
-func (c *scopeCheck) mergeReads(base map[string]bool, extra ...map[string]bool) map[string]bool {
-	out := make(map[string]bool, len(base)+8)
-	for name := range base {
+// mergeReads returns a set with every name from base and extra.
+func (c *scopeCheck) mergeReads(base readSet, extra ...readSet) readSet {
+	total := len(base.m)
+	for _, m := range extra {
+		total += len(m.m)
+	}
+	if total == 0 {
+		return readSet{}
+	}
+	out := make(map[string]bool, total+4)
+	for name := range base.m {
 		out[name] = true
 	}
 	for _, m := range extra {
-		c.addReads(out, m)
+		for name := range m.m {
+			out[name] = true
+		}
 	}
-	return out
+	return readSet{m: out}
 }
 
-func (c *scopeCheck) addReads(dst, src map[string]bool) {
-	for name := range src {
-		dst[name] = true
+func (c *scopeCheck) addReads(dst *readSet, src readSet) {
+	for name := range src.m {
+		dst.add(name)
 	}
 }

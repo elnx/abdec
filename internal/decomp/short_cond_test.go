@@ -218,7 +218,7 @@ func shortCondJmp(target int) isa.Inst {
 }
 
 func shortCondLdai(v int64) isa.Inst {
-	return isa.Inst{Insn: shortCondTable["ldai"], Values: []isa.Value{{Kind: isa.Imm, Type: "i32", I: v}}}
+	return isa.Inst{Insn: shortCondTable["ldai"], Values: []isa.Value{{Kind: isa.Imm, Type: isa.ImmI32, I: v}}}
 }
 
 func shortCondReturn() isa.Inst {

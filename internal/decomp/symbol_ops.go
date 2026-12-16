@@ -127,7 +127,7 @@ func lexEnvNamesFor(f *abc.File, m *abc.Method, in *isa.Inst) map[int]string {
 	var off uint32
 	found := false
 	for _, v := range in.Values {
-		if v.Kind != isa.ID || v.IDKind != "literalarray" {
+		if v.Kind != isa.ID || v.IDKind != isa.IDKindLiteralArray {
 			continue
 		}
 		if o, ok := f.ResolveOffsetByIndex(m.ID, uint32(v.U)); ok {

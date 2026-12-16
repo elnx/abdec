@@ -104,7 +104,7 @@ func (d *dctx) irMethodOperand(in *isa.Inst) *abc.Method {
 		return nil
 	}
 	for _, v := range in.Values {
-		if v.Kind != isa.ID || v.IDKind != "method" {
+		if v.Kind != isa.ID || v.IDKind != isa.IDKindMethod {
 			continue
 		}
 		off, ok := d.f.ResolveOffsetByIndex(d.m.ID, uint32(v.U))

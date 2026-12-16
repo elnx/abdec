@@ -51,7 +51,7 @@ func (a *Arrow) write(b *strings.Builder, parent int) {
 		}
 	} else {
 		b.WriteString("{\n")
-		b.WriteString(stmtsString(a.Body, 1))
+		writeStmts(b, a.Body, 1)
 		b.WriteByte('}')
 	}
 	if wrap {

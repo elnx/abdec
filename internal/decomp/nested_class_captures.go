@@ -6,7 +6,6 @@ import (
 	"strings"
 
 	"github.com/elnx/abdec/internal/abc"
-	"github.com/elnx/abdec/internal/isa"
 )
 
 // Nested classes in an ArkTS function compile to a class group in the module
@@ -99,7 +98,7 @@ func prepareNestedClassCapturesRecord(f *abc.File, c *abc.Class, allRecords []*a
 	if f == nil || c == nil || cache == nil {
 		return
 	}
-	layout := moduleLayoutForFile(f, c, false)
+	layout := moduleLayoutCached(f, cache, c, false)
 	if layout.failSafe || len(layout.groups) == 0 {
 		return
 	}
@@ -110,7 +109,7 @@ func prepareNestedClassCapturesRecord(f *abc.File, c *abc.Class, allRecords []*a
 		if rec == nil {
 			continue
 		}
-		l := moduleLayoutForFile(f, rec, false)
+		l := moduleLayoutCached(f, cache, rec, false)
 		if l.failSafe {
 			continue
 		}
@@ -163,7 +162,7 @@ func nestedClassDefiners(f *abc.File, c *abc.Class, layout moduleLayout) map[str
 		if m == nil || m.Code == nil || len(m.Code.Bytes) == 0 {
 			continue
 		}
-		for _, in := range isa.Decode(m.Code.Bytes) {
+		for _, in := range decodedInsts(m) {
 			if in.Insn == nil || baseMnemonic(in.Insn.Mnemonic) != "defineclasswithbuffer" {
 				continue
 			}
@@ -221,7 +220,7 @@ func nestedInlinedParents(f *abc.File, classes []*abc.Class, cache *methodCache)
 			if m == nil || m.Code == nil || len(m.Code.Bytes) == 0 {
 				continue
 			}
-			for _, in := range isa.Decode(m.Code.Bytes) {
+			for _, in := range decodedInsts(m) {
 				if in.Insn == nil {
 					continue
 				}
@@ -745,6 +744,7 @@ func nestedApplyClassCapturePlan(f *abc.File, c *abc.Class, g *moduleClassGroup,
 		}
 		e.rewrite = nil
 		e.types = nil
+		e.invalidateNormalized()
 	}
 	// Constructor: add assignments after super and extend its parameter list.
 	assigns := make([]Stmt, 0, len(newFields))
@@ -762,6 +762,7 @@ func nestedApplyClassCapturePlan(f *abc.File, c *abc.Class, g *moduleClassGroup,
 	updated = append(updated, ctorStmts[insertAt:]...)
 	ctorEntry.res.Stmts = updated
 	ctorEntry.types = nil
+	ctorEntry.invalidateNormalized()
 	newRewrite := baseRewrite
 	newRewrite.realParams = true
 	if len(baseRewrite.params) > 0 || baseRewrite.realParams {
@@ -789,6 +790,7 @@ func nestedApplyClassCapturePlan(f *abc.File, c *abc.Class, g *moduleClassGroup,
 	for _, site := range siteMethods {
 		site.entry.res.Stmts = nestedAppendNewArgs(site.entry.res.Stmts, g.name, argSources)
 		site.entry.types = nil
+		site.entry.invalidateNormalized()
 		if site.method == g.ctor {
 			continue
 		}

@@ -34,7 +34,7 @@ func testInst(key uint16, vals ...isa.Value) *isa.Inst {
 func regOperand(r uint32) isa.Value { return isa.Value{Kind: isa.Reg, Reg: r} }
 func immOperand(v uint64) isa.Value { return isa.Value{Kind: isa.Imm, U: v} }
 func idOperand() isa.Value {
-	return isa.Value{Kind: isa.ID, IDKind: "string"}
+	return isa.Value{Kind: isa.ID, IDKind: isa.IDKindString}
 }
 
 func TestLdObjByValueUsesRegisterAsObject(t *testing.T) {

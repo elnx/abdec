@@ -37,9 +37,9 @@ func operand(f *abc.File, m *abc.Method, v *isa.Value) string {
 		return RegName(m, v.Reg)
 	case isa.Imm:
 		switch v.Type {
-		case "f32", "f64":
+		case isa.ImmF32, isa.ImmF64:
 			return fmt.Sprintf("%g", v.F)
-		case "i8", "i16", "i32", "i64":
+		case isa.ImmI8, isa.ImmI16, isa.ImmI32, isa.ImmI64:
 			return fmt.Sprintf("%d", v.I)
 		default:
 			return fmt.Sprintf("%d", v.U)
@@ -50,11 +50,11 @@ func operand(f *abc.File, m *abc.Method, v *isa.Value) string {
 			return fmt.Sprintf("id[%d]", v.U)
 		}
 		switch v.IDKind {
-		case "string":
+		case isa.IDKindString:
 			return strconvQuote(f.String(off))
-		case "method":
+		case isa.IDKindMethod:
 			return MethodRef(f, off)
-		case "literalarray":
+		case isa.IDKindLiteralArray:
 			return LiteralArray(f, off, 1)
 		default:
 			return fmt.Sprintf("0x%x", off)
