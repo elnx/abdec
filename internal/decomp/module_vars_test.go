@@ -680,3 +680,24 @@ func TestRenderModuleVarsOpaqueNewFailsClosed(t *testing.T) {
 		t.Fatalf("opaque constructor callee was emitted:\n%q", out)
 	}
 }
+
+func TestRenderModuleVarsLazyImportConstructor(t *testing.T) {
+	b, f, c := newModVarFixture(t, lexSlotFixtureMethod{name: "func_main_0", numVRegs: 4})
+	scope := b.literalID(scopeNamesLit(map[int]string{0: "SIGNAL"}))
+	attachPerfModuleRecord(t, b, []string{"SignalX"}, nil)
+	code := modConcat(
+		modNewLexWithName(1, scope),
+		[]byte{0xfb, 0x15, 0x00}, // callruntime.ldlazymodulevar 0
+		modSta(0), modMov(1, 0),
+		modNewObjRange(1, 1),
+		modSta(2), modLda(2), modStLex(0, 0),
+		modRet(),
+	)
+	c.Methods[0].Code.Bytes = code
+	c.Methods[0].Code.CodeSize = uint32(len(code))
+
+	out := renderModuleVars(f, []*abc.Class{c}, nil)
+	if want := "const SIGNAL: SignalX = new SignalX();\n\n"; out != want {
+		t.Fatalf("lazy import constructor initializer:\n%q\nwant:\n%q", out, want)
+	}
+}

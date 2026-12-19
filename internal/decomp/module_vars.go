@@ -463,14 +463,18 @@ func moduleInitialDecls(f *abc.File, c *abc.Class, m *abc.Method) ([]*modVarDecl
 			if name, ok := moduleStringOperand(f, m, in); ok && name != "" {
 				st.acc = anyVal(globalName(name))
 			}
-		case "ldexternalmodulevar":
+		case "ldexternalmodulevar",
+			"callruntime.ldlazymodulevar", "callruntime.wideldlazymodulevar",
+			"callruntime.ldlazysendablemodulevar", "callruntime.wideldlazysendablemodulevar",
+			"callruntime.ldsendableexternalmodulevar", "callruntime.wideldsendableexternalmodulevar":
 			st.acc = modVarValue{}
 			if len(imms) > 0 {
 				if name := imports[int(imms[0].U)]; name != "" {
 					st.acc = anyVal(varExpr(name))
 				}
 			}
-		case "ldlocalmodulevar":
+		case "ldlocalmodulevar",
+			"callruntime.ldsendablelocalmodulevar", "callruntime.wideldsendablelocalmodulevar":
 			st.acc = modVarValue{}
 			if len(imms) > 0 {
 				st.acc = loadSlotBinding(st, true, int(imms[0].U))
@@ -1304,10 +1308,12 @@ func modulePerfGuardBody(insts []isa.Inst, start, end int, tracerReg uint32) boo
 				return false
 			}
 			// The trailing immediate is the argument count (3 or 4 for the
-			// tracer call with/without $perfTraceStates). Older compilers
-			// encode the leading count as one more than the argument count.
+			// tracer call with/without $perfTraceStates). The leading immediate
+			// is compiler-defined call metadata (older compilers put the total
+			// register count there, newer ones a call-site index), so it is not
+			// constrained here.
 			count := imms[len(imms)-1].U
-			if count < 3 || count > 4 || (imms[0].U != count && imms[0].U != count+1) {
+			if count < 3 || count > 4 {
 				return false
 			}
 			sawCall = true

@@ -301,6 +301,52 @@ func TestPerfGuardLegacyCallRangeCountRecognized(t *testing.T) {
 	}
 }
 
+// TestPerfGuardCallSiteMetadataRecognized covers current compiler output where
+// the leading callrange immediate is a call-site index unrelated to the
+// argument count. The perf guard must still be stripped so module bindings
+// stored after it stay unconditional.
+func TestPerfGuardCallSiteMetadataRecognized(t *testing.T) {
+	b, f, c := newPerfModuleFixture(t, false)
+	main := c.Methods[2]
+	scope := b.literalID(scopeNamesLit(map[int]string{0: "TAG"}))
+	msg := b.stringID("HelloManagerCaller")
+	guard := func() []byte {
+		code, jumpOff := modPerfTracerGuardPrefix(0, 5154)
+		code = modConcat(code,
+			modMov(3, 8), modMov(4, 9), modMov(5, 10), modMov(6, 0),
+			modLda(2),
+			[]byte{0x73, 1, 4, 3}, // callrange callsite 1, arg count 4, start v3
+			modLdUndefined(),
+			modRet(),
+		)
+		target := len(code)
+		code[jumpOff+1] = byte(target - jumpOff)
+		return code
+	}()
+	code := modConcat(
+		modNewLexWithName(1, scope),
+		guard,
+		modAssign(modLdaStr(msg), 0),
+		modRetUndefined(),
+	)
+	main.Code.Bytes = code
+	main.Code.CodeSize = uint32(len(code))
+
+	decls, _ := moduleInitialDecls(f, c, main)
+	found := false
+	for _, d := range decls {
+		if d.name == "TAG" {
+			found = true
+			if got := exprString(d.value); got != `"HelloManagerCaller"` {
+				t.Fatalf("TAG value = %s", got)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("module variable after callsite-indexed perf guard was not hoisted: %+v", decls)
+	}
+}
+
 func TestCollectModuleNamesSeparatesImportAndLocalSlots(t *testing.T) {
 	b, f, c := newPerfModuleFixture(t, false)
 	main := c.Methods[2]
