@@ -3,6 +3,7 @@ package decomp
 import (
 	"maps"
 	"slices"
+	"strings"
 )
 
 // emitTry emits a structured try/catch when the exception-table block ranges
@@ -998,6 +999,143 @@ func catchTypeLabel(h tryCatch) string {
 	return h.typeName
 }
 
+func exprAliasesException(e Expr, aliases map[string]bool) bool {
+	v, ok := e.(*Var)
+	return ok && aliases[v.Name]
+}
+
+func cloneBoolMap(in map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(in))
+	maps.Copy(out, in)
+	return out
+}
+
+// pureThrowCond reports whether a guard condition reads only variables and
+// literals, so dropping the test cannot drop an observable side effect.
+func pureThrowCond(e Expr) bool {
+	switch x := e.(type) {
+	case *Var, *Const:
+		return true
+	case *Un:
+		return pureThrowCond(x.X)
+	case *Bin:
+		switch x.Op {
+		case "&&", "||", "==", "!=", "===", "!==", "!", "!!":
+			return pureThrowCond(x.L) && pureThrowCond(x.R)
+		}
+	}
+	return false
+}
+
+// dropPureRethrowCatches removes an unstructured catch diagnostic together
+// with a following pure rethrow. The handler was only reachable through the
+// exception table; its emitted body always rethrows the caught exception, so
+// omitting the linear fallback code preserves exception propagation exactly and
+// removes the stale marker. Bodies with a call, store, or non-exception exit
+// fail closed and keep their marker.
+func dropPureRethrowCatches(stmts []Stmt) []Stmt {
+	if len(stmts) == 0 {
+		return stmts
+	}
+	out := make([]Stmt, 0, len(stmts))
+	for i := 0; i < len(stmts); i++ {
+		s := dropPureRethrowCatchesChildren(stmts[i])
+		if c, ok := s.(*Comment); ok && c.Text == "unstructured catch" {
+			j := i + 1
+			for j < len(stmts) {
+				c2, ok := stmts[j].(*Comment)
+				if !ok || !strings.HasPrefix(c2.Text, "catch type ") {
+					break
+				}
+				j++
+			}
+			if n, ok := pureRethrowPrefix(stmts[j:], map[string]bool{"$exception": true}); ok {
+				i = j + n - 1
+				continue
+			}
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+func dropPureRethrowCatchesChildren(s Stmt) Stmt {
+	switch x := s.(type) {
+	case *If:
+		x.Then = dropPureRethrowCatches(x.Then)
+		x.Else = dropPureRethrowCatches(x.Else)
+	case *While:
+		x.Body = dropPureRethrowCatches(x.Body)
+	case *DoWhile:
+		x.Body = dropPureRethrowCatches(x.Body)
+	case *For:
+		x.Init = dropPureRethrowCatches(x.Init)
+		x.Post = dropPureRethrowCatches(x.Post)
+		x.Body = dropPureRethrowCatches(x.Body)
+	case *ForOf:
+		x.Body = dropPureRethrowCatches(x.Body)
+	case *Switch:
+		for i := range x.Cases {
+			x.Cases[i].Body = dropPureRethrowCatches(x.Cases[i].Body)
+		}
+	case *Try:
+		x.Body = dropPureRethrowCatches(x.Body)
+		for i := range x.Catches {
+			x.Catches[i].Body = dropPureRethrowCatches(x.Catches[i].Body)
+		}
+		x.Finally = dropPureRethrowCatches(x.Finally)
+	}
+	return s
+}
+
+// pureRethrowPrefix reports how many leading statements always rethrow the
+// exception binding. Alias assignments and side-effect-free guard conditions
+// count toward the prefix; the returned count ends after the terminal throw.
+func pureRethrowPrefix(stmts []Stmt, aliases map[string]bool) (int, bool) {
+	for i := range stmts {
+		switch x := stmts[i].(type) {
+		case *Comment:
+			continue
+		case *Let:
+			if !exprAliasesException(x.Value, aliases) {
+				return 0, false
+			}
+			aliases[x.Name] = true
+		case *Assign:
+			v, ok := x.Target.(*Var)
+			if !ok || !exprAliasesException(x.Value, aliases) {
+				return 0, false
+			}
+			aliases[v.Name] = true
+		case *Throw:
+			if exprAliasesException(x.Value, aliases) {
+				return i + 1, true
+			}
+			return 0, false
+		case *If:
+			if !pureThrowCond(x.Cond) || len(x.Then) == 0 {
+				return 0, false
+			}
+			if _, ok := pureRethrowPrefix(x.Then, cloneBoolMap(aliases)); !ok {
+				return 0, false
+			}
+			if len(x.Else) > 0 {
+				if _, ok := pureRethrowPrefix(x.Else, cloneBoolMap(aliases)); ok {
+					return i + 1, true
+				}
+			}
+			n, ok := pureRethrowPrefix(stmts[i+1:], aliases)
+			if !ok {
+				return 0, false
+			}
+			return i + 1 + n, true
+		default:
+			return 0, false
+		}
+	}
+	return 0, false
+}
+
 // emitUnstructuredCatch preserves a handler that could not be attached to a
 // lexical try statement. The handler code is still emitted, with an explicit
 // marker and a bound $exception variable.
@@ -1026,11 +1164,6 @@ func (d *dctx) emitUnstructuredCatch(h tryCatch) {
 		return
 	}
 	d.handled[h.start] = true
-	d.need["$exception"] = true
-	d.emit(&Comment{Text: "unstructured catch"})
-	if h.typeName != "" && h.typeName != "any" {
-		d.emit(&Comment{Text: "catch type " + h.typeName})
-	}
 	saved := d.env
 	base := d.env.clone()
 	base.acc = varExpr("$exception")
@@ -1039,7 +1172,13 @@ func (d *dctx) emitUnstructuredCatch(h tryCatch) {
 		d.emitRange(h.start, d.cfg.handlerBodyEnd(h), nil)
 	})
 	d.env = saved
-	for _, st := range d.simplifyCatchStmts(body) {
+	body = d.simplifyCatchStmts(body)
+	d.need["$exception"] = true
+	d.emit(&Comment{Text: "unstructured catch"})
+	if h.typeName != "" && h.typeName != "any" {
+		d.emit(&Comment{Text: "catch type " + h.typeName})
+	}
+	for _, st := range body {
 		d.emit(st)
 	}
 }

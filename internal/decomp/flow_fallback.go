@@ -1005,10 +1005,17 @@ func (d *dctx) forwardExitStmts(from, target int) []Stmt {
 // guard never swallows conditionals or nested constructs the region emitters
 // own. Any uncertainty keeps the diagnostic fallback.
 func (d *dctx) emitForwardConditional(cond Expr, i, t, hi int, lp *loop) (int, bool) {
+	// Iterator-close guards are compiler protocol noise; for-of recovery needs
+	// their diagnostic shape to elide the close handler, so keep them on the
+	// fallback path instead of structuring them into ordinary conditionals.
+	if isIteratorCloseGuard(cond) || deadCloseFlag(cond) {
+		return 0, false
+	}
 	f := i + 1
 	if t <= f || t >= len(d.cfg.blocks) {
 		return 0, false
 	}
+	bodyEnd, ret := t, t
 	if t > hi {
 		// A range split at a pending try start leaves the guard's body or
 		// target across the current range end. The body is structureable when
@@ -1017,15 +1024,20 @@ func (d *dctx) emitForwardConditional(cond Expr, i, t, hi int, lp *loop) (int, b
 		if !d.enclosingRangeCovers(f, t) || !d.forwardCrossTryContext(f, t) {
 			return 0, false
 		}
+		if d.forwardTryCompletionToTarget(hi, t) {
+			if _, ok := d.ownedForwardRange(f, hi, i, lp); ok {
+				bodyEnd, ret = hi, hi
+			}
+		}
 	}
-	outers, ok := d.ownedForwardRange(f, t, i, lp)
+	outers, ok := d.ownedForwardRange(f, bodyEnd, i, lp)
 	if !ok {
 		return 0, false
 	}
 	if !d.cfg.reachable[t] || d.emitted[t] {
 		return 0, false
 	}
-	regs := d.cfg.writtenRegs(f, t)
+	regs := d.cfg.writtenRegs(f, bodyEnd)
 	d.materialize(regs)
 	accName := fmt.Sprintf("$acc%d", d.tempN)
 	d.tempN++
@@ -1037,7 +1049,7 @@ func (d *dctx) emitForwardConditional(cond Expr, i, t, hi int, lp *loop) (int, b
 	if len(outers) > 0 {
 		d.forwardExits = append(d.forwardExits, &forwardExitInfo{targets: outers, regs: regs, acc: accName})
 	}
-	body := d.capture(func() { d.emitRange(f, t, lp) })
+	body := d.capture(func() { d.emitRange(f, bodyEnd, lp) })
 	d.forwardExits = d.forwardExits[:oldExits]
 	if !endsTerminal(body) {
 		for _, rr := range scope(regs) {
@@ -1059,7 +1071,50 @@ func (d *dctx) emitForwardConditional(cond Expr, i, t, hi int, lp *loop) (int, b
 		d.env.reg[r] = varExpr(name)
 	}
 	d.env.acc = varExpr(accName)
-	return t, true
+	return ret, true
+}
+
+// forwardTryCompletionToTarget reports whether the blocks between the end of
+// the current try body and the guard target are only exception handlers of an
+// already-emitted try plus side-effect-free completion jumps that reach target.
+// A guard inside a protected body may then be structured inside that body and
+// let the enclosing try emitter resume at its normal completion instead of
+// jumping across the handler layout.
+func (d *dctx) forwardTryCompletionToTarget(hi, target int) bool {
+	if hi < 0 || target <= hi || target > len(d.cfg.blocks) {
+		return false
+	}
+	for b := hi; b < target; b++ {
+		if !d.cfg.reachable[b] {
+			continue
+		}
+		if hidx, ok := d.cfg.handlerAt[b]; ok {
+			if hidx < 0 || hidx >= len(d.cfg.handlers) {
+				return false
+			}
+			ti := d.cfg.handlers[hidx].tryIndex
+			if ti < 0 || ti >= len(d.tryEmitted) || !d.tryEmitted[ti] {
+				return false
+			}
+			continue
+		}
+		if d.emitted[b] {
+			return false
+		}
+		blk := d.cfg.blocks[b]
+		if blk == nil || len(blk.insts) != 1 {
+			return false
+		}
+		in := &blk.insts[0]
+		if in.Insn == nil || in.Unknown || !in.Insn.Jump || in.Insn.Cond {
+			return false
+		}
+		t := d.cfg.blockAtOffset(in.Target)
+		if t <= b || t > target {
+			return false
+		}
+	}
+	return true
 }
 
 // forwardTryTouches reports whether a try region or one of its handler bodies
@@ -1132,16 +1187,12 @@ func (d *dctx) forwardTryPrelude(lo, k, hi int) bool {
 		if _, ok := d.cfg.handlerAt[b]; ok {
 			return false
 		}
-		if d.cfg.blockEndsConditional(b) {
-			for _, s := range d.cfg.blocks[b].succ {
-				if s < lo || s > hi || (s > k && s != hi) {
-					return false
-				}
-			}
-			continue
-		}
+		// A prelude branch may form a forward diamond (for example a ternary
+		// value test) as long as every edge stays in the prefix, enters the
+		// protected range at its start k, or leaves directly to the guard
+		// target hi. Backward edges or jumps past the try start are rejected.
 		for _, s := range d.cfg.blocks[b].succ {
-			if s != b+1 && s != hi {
+			if s <= b || s < lo || s > k && s != hi {
 				return false
 			}
 		}
@@ -1393,10 +1444,14 @@ func (d *dctx) forwardTryBodyOnly(lo, hi int) bool {
 		}
 		// A compiler suspend/resume guard inside the try is safe to keep in
 		// the structured body while both edges stay inside the guarded range
-		// (or rejoin at hi). Any other conditional is user control flow owned
-		// by the region emitter, so the guard must not claim that range.
+		// (or rejoin at hi). A user conditional in the prelude before the
+		// protected range is also safe when both edges stay inside the range:
+		// it is a plain guard around the try and emitRange structures it
+		// without competing for try ownership. Any other conditional is user
+		// control flow owned by the region emitter, so the guard must not
+		// claim that range.
 		if d.cfg.blockEndsConditional(b) {
-			if !d.forwardSuspendGuardBlock(b) {
+			if !d.forwardSuspendGuardBlock(b) && b >= reg.blockStart {
 				return false
 			}
 			for _, s := range d.cfg.blocks[b].succ {
@@ -1490,7 +1545,23 @@ func (d *dctx) rangeOwnsTry(ti, lo, hi int) bool {
 		return false
 	}
 	tr := &d.cfg.tries[ti]
-	if tr.blockStart < lo || tr.blockEnd > hi || tr.blockEnd <= tr.blockStart {
+	if tr.blockEnd <= tr.blockStart {
+		// A degenerate try region has no protected blocks, so its handlers are
+		// exception-table roots with no incoming edges. They can be owned by a
+		// forward arm when their whole spans stay inside it: the arm emitter
+		// elides pure rethrow handlers and preserves any real handler body.
+		if tr.blockStart < lo || tr.blockStart > hi {
+			return false
+		}
+		for _, h := range tr.catches {
+			end := d.cfg.handlerBodyEnd(h)
+			if h.start < lo || end > hi {
+				return false
+			}
+		}
+		return true
+	}
+	if tr.blockStart < lo || tr.blockEnd > hi {
 		return false
 	}
 	for _, h := range tr.catches {
@@ -1544,12 +1615,39 @@ func (d *dctx) ownedForwardRange(lo, hi, from int, lp *loop) (map[int]bool, bool
 	if !allowTry && lp == nil && !d.forwardRangeTriesClosed(lo, hi) {
 		return nil, false
 	}
+	// Blocks of a sibling conditional arm are temporarily marked emitted while
+	// this arm is being captured. They are not part of this arm's control flow,
+	// so skip them unless the arm can actually reach them; an emitted block the
+	// arm reaches still means the arm is incomplete and must stay on the
+	// fallback path.
+	inArm := make([]bool, n)
+	inArm[lo] = true
+	stack := []int{lo}
+	for len(stack) > 0 {
+		x := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		for _, s := range d.cfg.blocks[x].succ {
+			if s >= lo && s < hi && s < n && !inArm[s] {
+				inArm[s] = true
+				stack = append(stack, s)
+			}
+		}
+		for _, s := range d.cfg.exceptionSuccessors(x) {
+			if s >= lo && s < hi && s < n && !inArm[s] {
+				inArm[s] = true
+				stack = append(stack, s)
+			}
+		}
+	}
 	var outers map[int]bool
 	for b := lo; b < hi; b++ {
 		if !d.cfg.reachable[b] {
 			continue
 		}
 		if d.emitted[b] {
+			if !inArm[b] {
+				continue
+			}
 			// A handler block whose try wrapper was already elided (for
 			// example a pure rethrow nested inside an awaiting guard arm) is
 			// not part of the arm's normal flow. Skip it only when no normal
@@ -1591,7 +1689,7 @@ func (d *dctx) ownedForwardRange(lo, hi, from int, lp *loop) (map[int]bool, bool
 				}
 				continue
 			}
-			if lp != nil && (s == lp.header || s == lp.end) {
+			if lp != nil && (s == lp.header || s == lp.end || (s == lp.latch && d.loopLatchTarget(lp, b, s))) {
 				continue
 			}
 			if s > hi && d.normalOuterTarget(s) && (!d.emitted[s] || d.inlineTerminalExit(b, s)) {

@@ -929,7 +929,13 @@ func switchCaseConstName(name string) bool {
 		return false
 	}
 	c := name[0]
-	return c >= 'A' && c <= 'Z' || c == '_'
+	if c >= 'A' && c <= 'Z' || c == '_' {
+		return true
+	}
+	// Enum members in ArkTS commonly use a lowercase "k" prefix followed by a
+	// capitalized name (kContactAddSceneBottle). The prefix still keeps plain
+	// local variables and ordinary property reads out of switch recovery.
+	return c == 'k' && len(name) > 1 && name[1] >= 'A' && name[1] <= 'Z'
 }
 
 func switchSimpleDiscriminant(e Expr) bool {

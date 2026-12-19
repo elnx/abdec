@@ -25,6 +25,7 @@ func TestPostPassOrder(t *testing.T) {
 		"pruneUnusedSuspensions",
 		"recoverArkUIBuilderChains",
 		"hoistEscapingLets",
+		"dropPureRethrowCatches",
 		"simplifyGotoGuards",
 	}
 	passes := postPasses()

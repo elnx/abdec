@@ -49,6 +49,7 @@ var methodPostPasses = []methodPass{
 		}
 		return out
 	}},
+	{name: "dropPureRethrowCatches", run: func(d *dctx) []Stmt { return dropPureRethrowCatches(d.stmts) }},
 	// simplifyGotoGuards runs last: it rewrites the final statement tree
 	// after temp/boolean simplification and after hoistEscapingLets has made
 	// escaping block declarations explicit, so wrapping a fallback cannot

@@ -192,6 +192,78 @@ func (c *cfg) naturalLoopBody(header, latch int, augPred [][]int) bitset {
 	return body
 }
 
+// extendExceptionLoopEnd extends a recovered loop from its normal back-edge body
+// end to its canonical exit target when the blocks in between are only the
+// exception handlers (and their straight control flow) of tries protected by
+// blocks inside the loop. The augmented dominator set proves the header is the
+// only normal or exception entry to that handler tail, and every normal
+// predecessor and successor stays inside the extended span or reaches the
+// loop exit directly.
+func (c *cfg) extendExceptionLoopEnd(header, end, exit int, dom []bitset) (int, bool) {
+	n := len(c.blocks)
+	if header < 0 || end < header || exit <= end || exit > n || len(dom) != n {
+		return 0, false
+	}
+	seen := map[int]bool{}
+	var stack []int
+	for _, h := range c.handlers {
+		if h.start < end || h.start >= exit || !c.reachable[h.start] {
+			continue
+		}
+		if !seen[h.start] {
+			seen[h.start] = true
+			stack = append(stack, h.start)
+		}
+	}
+	if len(stack) == 0 {
+		return 0, false
+	}
+	for len(stack) > 0 {
+		x := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		check := func(s int) bool {
+			if s == exit {
+				return true
+			}
+			if s < header || s >= exit {
+				return false
+			}
+			if c.reachable[s] && !seen[s] {
+				seen[s] = true
+				stack = append(stack, s)
+			}
+			return true
+		}
+		for _, s := range c.blocks[x].succ {
+			if !check(s) {
+				return 0, false
+			}
+		}
+		for _, s := range c.exceptionSuccessors(x) {
+			if !check(s) {
+				return 0, false
+			}
+		}
+	}
+	for b := end; b < exit; b++ {
+		if !c.reachable[b] {
+			continue
+		}
+		if !seen[b] || !dom[b].has(header) {
+			return 0, false
+		}
+		for _, p := range c.blocks[b].pred {
+			if p >= header && p < exit {
+				continue
+			}
+			if p >= 0 && p < n && c.reachable[p] {
+				return 0, false
+			}
+		}
+	}
+	return exit, true
+}
+
 // validateExceptionLoop checks that a natural-loop candidate has the canonical
 // contiguous guard-loop shape and refines its span. It returns nil to fail
 // closed when the header is not a conditional guard, the loop exit is not the
@@ -235,7 +307,23 @@ func (c *cfg) validateExceptionLoop(cand *loop, dom []bitset) *loop {
 	default:
 		return nil
 	}
-	if entry < header || entry >= end || exit != end {
+	if entry < header || entry >= end || exit < end {
+		return nil
+	}
+	if exit > end {
+		// Exception-only handlers of tries inside the loop may be laid out
+		// between the last loop block and the loop's normal exit. Extend the
+		// lexical span over that handler tail when every block in it is
+		// reachable from a handler root inside the tail, stays within the
+		// span, and is dominated by the loop header under the augmented
+		// exception-edge dominance relation.
+		ext, ok := c.extendExceptionLoopEnd(header, end, exit, dom)
+		if !ok || ext != exit {
+			return nil
+		}
+		end = ext
+	}
+	if exit != end {
 		return nil
 	}
 	// Every reachable block in the loop span must belong to the loop and be
@@ -360,7 +448,7 @@ func (d *dctx) loopCrossesSplitTry(l *loop, hi int) bool {
 				break
 			}
 			if h.start < l.end {
-				if end > l.end {
+				if end > l.end && !d.handlerSharedWithNormal(h, reg) {
 					ok = false
 					break
 				}
