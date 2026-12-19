@@ -18,6 +18,27 @@ func resolveLexAliases(d *dctx) []Stmt {
 		return nil
 	}
 	stmts := d.stmts
+	// IR lowering emits entry-placeholder Lets for lex cells. A captured own
+	// cell declared at method entry through d.need must keep its assignments:
+	// remove the placeholder Let and its local-store tracking so dead-store
+	// cleanup cannot drop the value read by a nested closure.
+	if d.ir && len(d.capturedDecls) > 0 {
+		out := make([]Stmt, 0, len(stmts))
+		changed := false
+		for _, s := range stmts {
+			if l, ok := s.(*Let); ok && l.Decl && l.Value == nil &&
+				d.capturedDecls[l.Name] && !strings.HasPrefix(l.Name, "$") {
+				delete(d.decls, l.Name)
+				d.need[l.Name] = true
+				changed = true
+				continue
+			}
+			out = append(out, s)
+		}
+		if changed {
+			stmts = out
+		}
+	}
 	if d.m != nil && d.m.IsConstructor() {
 		if cells, _ := constructorReceiverCellNames(stmts); len(cells) > 0 {
 			for name := range cells {

@@ -2,6 +2,7 @@ package decomp
 
 import (
 	"maps"
+	"slices"
 	"strings"
 	"sync"
 
@@ -119,6 +120,7 @@ type closureGraph struct {
 	captures         map[uint32]*lexCaptureChain
 	ownSlots         map[lexOwnSlotKey]lexSlotNameInfo
 	capturedSlots    map[lexOwnSlotKey]bool
+	writtenSlots     map[lexOwnSlotKey]bool
 	slotArgs         map[lexOwnSlotKey]int
 	slotArgBad       map[lexOwnSlotKey]bool
 	argNames         map[uint32]map[int]string
@@ -204,6 +206,7 @@ type lexScan struct {
 	slotArgs   map[lexOwnSlotKey]int
 	slotArgBad map[lexOwnSlotKey]bool
 	captured   map[lexOwnSlotKey]bool
+	written    map[lexOwnSlotKey]bool
 	byMethod   map[uint32]*abc.Method
 	// nsNames maps a namespace installer method to the class/namespace binding
 	// its single argument carries. nsSlots records the environment slots that
@@ -332,6 +335,7 @@ func buildClosureGraph(f *abc.File, c *abc.Class) *closureGraph {
 		slotArgBad: map[lexOwnSlotKey]bool{},
 		captured:   map[lexOwnSlotKey]bool{},
 		byMethod:   byMethod,
+		written:    map[lexOwnSlotKey]bool{},
 		nsNames:    lexNamespaceInstallerNames(c),
 		nsSlots:    map[lexOwnSlotKey]bool{},
 	}
@@ -363,6 +367,7 @@ func buildClosureGraph(f *abc.File, c *abc.Class) *closureGraph {
 	scan.applyNamespaceCaptures()
 	graph.ownSlots = scan.slotNames
 	graph.capturedSlots = scan.captured
+	graph.writtenSlots = scan.written
 	graph.slotArgs = scan.slotArgs
 	graph.slotArgBad = scan.slotArgBad
 	graph.propagateOwnSlots()
@@ -403,6 +408,11 @@ type lexRegSym struct {
 	argIdx int
 	hasArg bool
 	origin *lexSlotRef
+	// anon identifies an unnamed allocated value so a store into a lexical
+	// slot can be linked to a later installer call consuming that slot.
+	anon uint64
+	// nsInstaller names the enum/namespace installer carried by this value.
+	nsInstaller string
 }
 
 // lexPendingCapture is one method definition observed during a scan. The
@@ -608,6 +618,21 @@ func (s *lexScan) scanMethod(dm *lexMethodCode) bool {
 	var aliases []uint32
 	changed := false
 	var pending []lexPendingCapture
+	anonSeq := uint64(0)
+	anonSlots := map[uint64][]lexOwnSlotKey{}
+	nextAnon := func() uint64 {
+		anonSeq++
+		return anonSeq
+	}
+	addAnonSlot := func(id uint64, key lexOwnSlotKey) {
+		if id == 0 {
+			return
+		}
+		if slices.Contains(anonSlots[id], key) {
+			return
+		}
+		anonSlots[id] = append(anonSlots[id], key)
+	}
 	recordAt := func(target *abc.Method, stacks [][]*lexFrame) {
 		if target == nil || !s.members[target.ID] {
 			return
@@ -714,7 +739,7 @@ func (s *lexScan) scanMethod(dm *lexMethodCode) bool {
 			// The stored register still aliases the accumulator, so a hole
 			// guard that names the accumulator names the register too.
 			if rs := regsOf(in); len(rs) > 0 {
-				if acc.name == "" && acc.origin == nil && !acc.hasArg {
+				if acc.name == "" && acc.origin == nil && !acc.hasArg && acc.anon == 0 && acc.nsInstaller == "" {
 					delete(regs, rs[0])
 				} else {
 					regs[rs[0]] = acc
@@ -724,7 +749,7 @@ func (s *lexScan) scanMethod(dm *lexMethodCode) bool {
 		case "mov":
 			if rs := regsOf(in); len(rs) >= 2 {
 				sym := lexRegValue(m, dm.regs, regs, rs[1], in.Offset)
-				if sym.name == "" && sym.origin == nil && !sym.hasArg {
+				if sym.name == "" && sym.origin == nil && !sym.hasArg && sym.anon == 0 && sym.nsInstaller == "" {
 					delete(regs, rs[0])
 				} else {
 					regs[rs[0]] = sym
@@ -790,8 +815,17 @@ func (s *lexScan) scanMethod(dm *lexMethodCode) bool {
 			for _, stack := range stacks {
 				if idx := len(stack) - 1 - level; idx >= 0 && idx < len(stack) {
 					fr := stack[idx]
-					if s.isNamespaceInstallerArg(m, value) && fr.originValid {
-						s.nsSlots[lexOwnSlotKey{method: fr.owner, off: fr.off, slot: slot}] = true
+					if fr.originValid {
+						key := lexOwnSlotKey{method: fr.owner, off: fr.off, slot: slot}
+						if fr.owner != m.ID {
+							s.written[key] = true
+						}
+						if value.anon != 0 {
+							addAnonSlot(value.anon, key)
+						}
+						if s.isNamespaceInstallerArg(m, value) {
+							s.nsSlots[key] = true
+						}
 					}
 					fr.store(slot, value)
 				}
@@ -812,14 +846,27 @@ func (s *lexScan) scanMethod(dm *lexMethodCode) bool {
 			for _, r := range aliases {
 				regs[r] = acc
 			}
+		case "callarg0", "callarg1", "callarg2", "callarg3",
+			"callargs0", "callargs1", "callargs2", "callargs3":
+			if acc.nsInstaller != "" {
+				if rs := regsOf(in); len(rs) == 1 {
+					if sym, ok := regs[rs[0]]; ok && sym.anon != 0 {
+						keys := anonSlots[sym.anon]
+						if len(keys) == 1 {
+							s.observeSlotName(keys[0], acc.nsInstaller, 0, true)
+						}
+					}
+				}
+			}
+			acc, aliases = lexRegSym{flags: lexNameUnnamed, anon: nextAnon()}, nil
 		case "definefunc", "definemethod":
 			acc, aliases = lexRegSym{}, nil
 			if target := defTarget; target != nil {
 				recordAt(target, stacks)
 				if name := lexMethodName(target.Name); name != "" {
-					acc = lexRegSym{name: name}
+					acc = lexRegSym{name: name, nsInstaller: s.namespaceInstallerName(target)}
 				} else {
-					acc = lexRegSym{flags: lexNameUnnamed}
+					acc = lexRegSym{flags: lexNameUnnamed, anon: nextAnon()}
 				}
 			}
 		case "supercallthisrange", "supercallrange":
@@ -848,7 +895,7 @@ func (s *lexScan) scanMethod(dm *lexMethodCode) bool {
 			for _, target := range litTargets {
 				recordAt(target, stacks)
 			}
-			acc, aliases = lexRegSym{flags: lexNameUnnamed}, nil
+			acc, aliases = lexRegSym{flags: lexNameUnnamed, anon: nextAnon()}, nil
 		case "ldexternalmodulevar", "ldlocalmodulevar", "getmodulenamespace", "ldmodulenamespace":
 			acc, aliases = lexRegSym{}, nil
 			if name := s.module.opName(baseMnemonic(in.Insn.Mnemonic), s.f, m, in); lexSourceName(name) {
@@ -889,7 +936,7 @@ func (s *lexScan) scanMethod(dm *lexMethodCode) bool {
 			}
 		default:
 			if in.Insn.Acc == isa.AccOut || in.Insn.Acc == isa.AccInOut {
-				acc, aliases = lexRegSym{flags: lexNameUnnamed}, nil
+				acc, aliases = lexRegSym{flags: lexNameUnnamed, anon: nextAnon()}, nil
 			}
 		}
 	}
@@ -913,17 +960,20 @@ func lexRegValue(m *abc.Method, rn *lexRegNames, regs map[uint32]lexRegSym, r ui
 		}
 		return sym
 	}
-	if sym, ok := regs[r]; ok && (sym.name != "" || sym.origin != nil || sym.hasArg) {
+	if sym, ok := regs[r]; ok && (sym.name != "" || sym.origin != nil || sym.hasArg || sym.anon != 0 || sym.nsInstaller != "") {
+		if sym.name == "" && sym.origin == nil && !sym.hasArg {
+			return withArg(sym)
+		}
 		if sym.name != "" && sym.flags&lexNameGeneric == 0 {
 			return withArg(sym)
 		}
 		if name := rn.nameAt(r, pc); name != "" {
-			return withArg(lexRegSym{name: name, origin: sym.origin, hasArg: sym.hasArg, argIdx: sym.argIdx})
+			return withArg(lexRegSym{name: name, origin: sym.origin, hasArg: sym.hasArg, argIdx: sym.argIdx, anon: sym.anon, nsInstaller: sym.nsInstaller})
 		}
 		if sym.name != "" {
 			return withArg(sym)
 		}
-		return withArg(lexRegSym{name: regName(m, r), flags: lexNameGeneric, origin: sym.origin, hasArg: sym.hasArg, argIdx: sym.argIdx})
+		return withArg(lexRegSym{name: regName(m, r), flags: lexNameGeneric, origin: sym.origin, hasArg: sym.hasArg, argIdx: sym.argIdx, anon: sym.anon, nsInstaller: sym.nsInstaller})
 	}
 	if name := rn.nameAt(r, pc); name != "" {
 		return withArg(lexRegSym{name: name})
@@ -1779,10 +1829,11 @@ func (ms *lexModuleSymbols) namespaceName(f *abc.File, m *abc.Method, in *isa.In
 }
 
 // lexNamespaceInstallerNames finds top-level namespace installer functions:
-// a named function whose name matches a class group in the same record and
-// whose single user argument receives the namespace object. Protobuf-style
-// nested class groups are defined inside such a function, and their methods
-// read the namespace binding from its lexical environment.
+// a named function whose single user argument receives the namespace object.
+// Protobuf-style nested class groups are defined inside such a function, and
+// their methods read the namespace binding from its lexical environment.
+// Namespace installers are either named after a class group in the same record
+// or structurally attach named functions/classes to their argument.
 func lexNamespaceInstallerNames(c *abc.Class) map[uint32]string {
 	if c == nil {
 		return nil
@@ -1797,9 +1848,6 @@ func lexNamespaceInstallerNames(c *abc.Class) map[uint32]string {
 			classNames[info.ctorName] = true
 		}
 	}
-	if len(classNames) == 0 {
-		return nil
-	}
 	out := map[uint32]string{}
 	for _, m := range c.Methods {
 		if m == nil || m.Code == nil || m.Code.NumArgs == 0 {
@@ -1809,16 +1857,144 @@ func lexNamespaceInstallerNames(c *abc.Class) map[uint32]string {
 			continue
 		}
 		name := lexMethodName(m.Name)
-		if name == "" || !classNames[name] {
+		if name == "" {
 			continue
 		}
 		n := int(m.Code.NumArgs)
 		if n != hiddenArgCount(m, n)+1 {
 			continue
 		}
-		out[m.ID] = name
+		if classNames[name] || lexMethodInstallsNamespace(m) {
+			out[m.ID] = name
+		}
 	}
 	return out
+}
+
+// namespaceInstallerName returns the namespace binding carried by target when
+// target is an enum constructor or a namespace installer function.
+func (s *lexScan) namespaceInstallerName(target *abc.Method) string {
+	if target == nil {
+		return ""
+	}
+	if info := parseModuleMethod(target); info.kind == moduleMethodEnum && info.ctorName != "" {
+		return info.ctorName
+	}
+	if s != nil {
+		if name := s.nsNames[target.ID]; name != "" {
+			return name
+		}
+	}
+	return ""
+}
+
+// lexMethodInstallsNamespace reports whether a single-argument named function
+// stores its argument in a lexical environment and attaches defined
+// functions/classes to a value read back from that environment. This is the
+// shape of exported namespace/class installer functions whose nested closures
+// read the namespace object from their captured environment.
+func lexMethodInstallsNamespace(m *abc.Method) bool {
+	if m == nil || m.Code == nil || len(m.Code.Bytes) == 0 {
+		return false
+	}
+	n := int(m.Code.NumArgs)
+	hidden := hiddenArgCount(m, n)
+	if hidden < 0 || hidden >= n {
+		return false
+	}
+	argReg := uint32(int(m.Code.NumVRegs) + hidden)
+	insts := decodedInsts(m)
+	var stack []int
+	frameArg := map[int]map[int]bool{}
+	regs := map[uint32]bool{argReg: true}
+	accArg := false
+	attached := false
+	nestedDef := false
+	for i := range insts {
+		in := &insts[i]
+		if in.Insn == nil {
+			continue
+		}
+		mn := baseMnemonic(in.Insn.Mnemonic)
+		switch mn {
+		case "newlexenv", "newlexenvwithname":
+			stack = append(stack, in.Offset)
+			accArg = false
+		case "poplexenv":
+			if len(stack) > 0 {
+				stack = stack[:len(stack)-1]
+			}
+		case "lda":
+			accArg = false
+			if rs := regsOf(in); len(rs) > 0 {
+				accArg = regs[rs[0]]
+			}
+		case "sta":
+			if rs := regsOf(in); len(rs) > 0 {
+				if accArg {
+					regs[rs[0]] = true
+				} else {
+					delete(regs, rs[0])
+				}
+			}
+		case "mov":
+			if rs := regsOf(in); len(rs) >= 2 {
+				if regs[rs[1]] {
+					regs[rs[0]] = true
+				} else {
+					delete(regs, rs[0])
+				}
+			}
+		case "ldlexvar":
+			accArg = false
+			imm := immsOf(in)
+			if len(imm) >= 2 {
+				level, slot := int(imm[0].U), int(imm[1].U)
+				idx := len(stack) - 1 - level
+				if idx >= 0 && idx < len(stack) {
+					accArg = frameArg[stack[idx]][slot]
+				}
+			}
+		case "stlexvar":
+			imm := immsOf(in)
+			value := accArg
+			if rs := regsOf(in); len(rs) > 0 {
+				value = regs[rs[0]]
+			}
+			if len(imm) >= 2 && value {
+				level, slot := int(imm[0].U), int(imm[1].U)
+				idx := len(stack) - 1 - level
+				if idx >= 0 && idx < len(stack) {
+					off := stack[idx]
+					if frameArg[off] == nil {
+						frameArg[off] = map[int]bool{}
+					}
+					frameArg[off][slot] = true
+				}
+			}
+		case "definefunc", "definemethod", "defineclasswithbuffer":
+			nestedDef = true
+			accArg = false
+		case "stobjbyname", "stownbyname", "definepropertybyname", "definefieldbyname":
+			if rs := regsOf(in); len(rs) > 0 && regs[rs[0]] {
+				attached = true
+			}
+			accArg = false
+		case "stobjbyvalue", "stownbyvalue", "definepropertybyvalue", "definefieldbyvalue":
+			if rs := regsOf(in); len(rs) >= 2 && regs[rs[0]] {
+				attached = true
+			}
+			accArg = false
+		default:
+			if in.Insn.Acc == isa.AccOut || in.Insn.Acc == isa.AccInOut {
+				accArg = false
+			}
+		}
+		if attached && nestedDef {
+			return true
+		}
+	}
+	return false
 }
 
 // isNamespaceInstallerArg reports whether sym is the single user argument of a

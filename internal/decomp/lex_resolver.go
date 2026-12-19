@@ -118,6 +118,7 @@ func (r *lexResolver) resolveCaptureBinding(idx, slot int, in *isa.Inst) (lexBin
 	rawWeak := false
 	touched := false
 	key := lexAliasKey{}
+	frameOrigin := lexFrameOrigin{}
 	if idx <= 0 {
 		level := -idx
 		key = lexAliasKey{captured: true, level: level, slot: slot}
@@ -127,10 +128,17 @@ func (r *lexResolver) resolveCaptureBinding(idx, slot int, in *isa.Inst) (lexBin
 				rawGeneric = chain.isGeneric(level, slot)
 				rawWeak = chain.isWeak(level, slot)
 				touched = chain.seenAt(level, slot)
+				if level < len(chain.origins) {
+					frameOrigin = chain.origins[level]
+				}
 			}
 		}
 	} else {
 		key = lexAliasKey{env: idx, slot: slot}
+	}
+	if idx <= 0 && (raw == "this" || (raw == "a2" && rawGeneric)) &&
+		r.capturedReceiverAllowed(frameOrigin, slot, in) {
+		return lexBinding{name: "this"}, true
 	}
 	guard := ""
 	if in != nil {
@@ -179,6 +187,71 @@ func (r *lexResolver) resolveCaptureBinding(idx, slot int, in *isa.Inst) (lexBin
 		return lexBinding{}, false
 	}
 	return lexBinding{name: r.alias(origin, key), alias: true}, true
+}
+
+// capturedReceiverAllowed reports whether a captured receiver slot from origin
+// may be rendered as this in the target method. It requires both methods to be
+// instance methods in the same class-group domain and the slot to stay
+// read-only, so nested classes and mutable cells fail closed.
+func (r *lexResolver) capturedReceiverAllowed(origin lexFrameOrigin, slot int, in *isa.Inst) bool {
+	if r == nil || r.d == nil || r.d.f == nil || r.d.m == nil {
+		return false
+	}
+	if in == nil || in.Insn == nil || baseMnemonic(in.Insn.Mnemonic) != "ldlexvar" {
+		return false
+	}
+	if !origin.valid {
+		return false
+	}
+	m := r.d.m
+	if !lexMethodHasThisReceiver(m) {
+		return false
+	}
+	c := r.d.f.ClassAt(m.ClassID)
+	if c == nil {
+		return false
+	}
+	om := methodByIDIn(c, origin.method)
+	if om == nil || !lexMethodHasThisReceiver(om) {
+		return false
+	}
+	mg, og := methodGroupKey(m.Name), methodGroupKey(om.Name)
+	if mg != "" || og != "" {
+		if mg == "" || mg != og {
+			return false
+		}
+	} else if om.ClassID != m.ClassID {
+		return false
+	}
+	if graph := r.d.closureGraph(); graph != nil {
+		key := lexOwnSlotKey{method: origin.method, off: origin.off, slot: slot}
+		if graph.writtenSlots[key] {
+			return false
+		}
+	}
+	return true
+}
+
+// lexMethodHasThisReceiver reports whether m is rendered as an instance class
+// method (or a lambda nested in one) whose receiver argument a2 is this.
+// Top-level module functions/lambdas, enums and skipped helpers fail closed.
+func lexMethodHasThisReceiver(m *abc.Method) bool {
+	if m == nil || m.Code == nil || m.Code.NumArgs < 3 {
+		return false
+	}
+	if isTopLevelModuleMethod(m) || strings.HasPrefix(m.Name, "#*") {
+		return false
+	}
+	switch parseModuleMethod(m).kind {
+	case moduleMethodTopNamed, moduleMethodTopAnon, moduleMethodEnum, moduleMethodSkipped:
+		return false
+	case moduleMethodGroupMethod, moduleMethodGroupCtor:
+		return hiddenArgCount(m, int(m.Code.NumArgs)) == 3
+	}
+	if m.IsStatic() {
+		return false
+	}
+	return hiddenArgCount(m, int(m.Code.NumArgs)) == 3
 }
 
 // lexExtendedGuardName looks farther than lexGuardNameAfter for a hole guard

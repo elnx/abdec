@@ -3,6 +3,7 @@ package decomp
 import (
 	"fmt"
 	"slices"
+	"strings"
 )
 
 // This file owns lexical-environment lowering for the value IR. Own
@@ -172,6 +173,7 @@ func prepareIRLex(d *dctx, c *cfg) (*irLexInfo, bool) {
 	}
 	ownResults := lexOwnSlotResults(d.f, d.m)
 	r := d.lexResolver()
+	graph := d.closureGraph()
 	prefs := map[irLexCellKey]irLexPref{}
 	var keys []irLexCellKey
 	seen := map[irLexCellKey]bool{}
@@ -249,38 +251,79 @@ func prepareIRLex(d *dctx, c *cfg) (*irLexInfo, bool) {
 			}
 		}
 	}
-	used := map[string]bool{}
-	for _, key := range keys {
+	// Own cells that are only stored (and never loaded in this method) can
+	// still be captured by a nested closure. Use the closure graph's own-slot
+	// name so a forwarding cell keeps its source binding instead of an
+	// uninitialized synthetic placeholder.
+	if graph != nil && d.m != nil {
+		for _, key := range keys {
+			if !key.own {
+				continue
+			}
+			if pref, ok := prefs[key]; ok && pref.name != "" {
+				continue
+			}
+			info, ok := graph.ownSlotInfo(d.m.ID, key.id, key.slot)
+			if !ok || info.bad || info.name == "" || info.flags&(lexNameGeneric|lexNameWeak) != 0 {
+				continue
+			}
+			if !lexSourceName(info.name) || strings.HasPrefix(info.name, "$") || info.name == "this" {
+				continue
+			}
+			prefs[key] = irLexPref{rank: 75, name: info.name, declare: true}
+		}
+	}
+	type irLexAssign struct {
+		key     irLexCellKey
+		name    string
+		declare bool
+	}
+	assigns := make([]irLexAssign, len(keys))
+	taken := map[string]bool{}
+	// Reserve undeclared source captures before choosing declared cell names,
+	// so a local/own cell with the same spelling is alpha-renamed instead of
+	// turning the captured source binding into an uninitialized placeholder.
+	for i, key := range keys {
 		pref := prefs[key]
 		name := pref.name
 		declare := pref.declare
+		if name == "this" && !declare {
+			assigns[i] = irLexAssign{key: key, name: name, declare: false}
+			continue
+		}
 		if name == "" {
 			name = irLexFallbackName(key)
 			declare = true
 		}
-		if used[name] || !lexUsableName(name) {
-			if declare {
-				name = irUniqueCellName(name, used, r)
-			} else {
-				// A colliding free capture cannot keep its source spelling; use
-				// an explicit synthetic cell so the two slots stay distinct.
-				name = irUniqueCellName(irLexFallbackName(key), used, r)
+		if !declare {
+			if !lexUsableName(name) || taken[name] || r.d.decls[name] || r.d.need[name] {
+				name = irLexFallbackName(key)
 				declare = true
+			} else {
+				taken[name] = true
+				assigns[i] = irLexAssign{key: key, name: name, declare: false}
+				continue
 			}
-		} else if declare {
-			name = irUniqueCellName(name, used, r)
 		}
-		// A source capture that was not declared still must not collide with
-		// an existing declaration/need from other lowering.
-		if !declare && (r.d.decls[name] || r.d.need[name]) {
-			name = irUniqueCellName(irLexFallbackName(key), used, r)
-			declare = true
+		assigns[i] = irLexAssign{key: key, name: name, declare: declare}
+	}
+	for i := range assigns {
+		a := &assigns[i]
+		if !a.declare {
+			info.cells[a.key] = irLexCellInfo{name: a.name, declare: false}
+			continue
 		}
-		used[name] = true
-		if declare {
-			d.need[name] = true
+		name := irUniqueCellName(a.name, taken, r)
+		taken[name] = true
+		d.need[name] = true
+		if a.key.own && graph != nil && !strings.HasPrefix(name, "$") &&
+			graph.isCapturedSlot(d.m.ID, a.key.id, a.key.slot) {
+			if d.capturedDecls == nil {
+				d.capturedDecls = map[string]bool{}
+			}
+			d.capturedDecls[name] = true
 		}
-		info.cells[key] = irLexCellInfo{name: name, declare: declare}
+		info.cells[a.key] = irLexCellInfo{name: name, declare: true}
 	}
 	return info, true
 }
