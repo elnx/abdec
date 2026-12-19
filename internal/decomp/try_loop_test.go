@@ -297,3 +297,50 @@ func TestRecoverSwitchDeclinesExceptionShapes(t *testing.T) {
 		}
 	})
 }
+
+// TestLoopCrossesSplitTryAllowsClosedOutOfLoopHandler covers a try whose
+// protected range starts inside a loop body and whose exception-only handler
+// is laid out after the loop. The loop may expand across the split try when
+// the handler is closed and cannot be entered or left by normal flow.
+func TestLoopCrossesSplitTryAllowsClosedOutOfLoopHandler(t *testing.T) {
+	blocks := []*block{
+		tryLoopFlowBlock(0, []int{1}),
+		tryLoopFlowBlock(1, []int{2}),
+		tryLoopFlowBlock(2, []int{3}),
+		tryLoopFlowBlock(3, nil),
+		tryLoopFlowBlock(4, nil, isa.Inst{Insn: isa.Table[0x0065]}),
+	}
+	c := &cfg{
+		blocks:    blocks,
+		reachable: []bool{true, true, true, true, true},
+	}
+	for i, b := range blocks {
+		b.index = i
+	}
+	attachTryTestMetadata(c, tryRegion{
+		blockStart: 1, blockEnd: 3,
+		catches: []tryCatch{{start: 4, end: 5, typeName: "any"}},
+	})
+	d := newTestDctx()
+	d.cfg = c
+	d.tryEmitted = make([]bool, len(c.tries))
+	d.ranges = []emitRangeSpan{{lo: 0, hi: 6}, {lo: 1, hi: 4}}
+	l := &loop{header: 0, latch: 2, end: 4}
+	if !d.loopCrossesSplitTry(l, 1) {
+		t.Fatal("closed out-of-loop handler was rejected")
+	}
+
+	// A normal predecessor from outside the handler span means the handler is
+	// shared continuation code and must not be swallowed by the loop try.
+	blocks[4].pred = []int{0}
+	if d.loopCrossesSplitTry(l, 1) {
+		t.Fatal("handler with an external normal predecessor was accepted")
+	}
+	blocks[4].pred = nil
+
+	// A successor outside the handler span means the handler body is open.
+	blocks[4].succ = []int{2}
+	if d.loopCrossesSplitTry(l, 1) {
+		t.Fatal("handler with an external successor was accepted")
+	}
+}

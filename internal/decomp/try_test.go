@@ -378,6 +378,55 @@ func TestUnstructuredCatchKeepsHandler(t *testing.T) {
 	}
 }
 
+// TestUnstructuredCatchNormalFlowEmittedAsCode covers a handler entry block
+// that is also the target of a normal branch (for example a tail-merged
+// return). Emitting it as ordinary code avoids a spurious "unstructured catch"
+// marker; a structured try will still re-emit it as the catch body.
+func TestUnstructuredCatchNormalFlowEmittedAsCode(t *testing.T) {
+	insts := isa.Decode([]byte{0x65}) // returnundefined
+	c := &cfg{
+		blocks: []*block{
+			{index: 0, start: 0, end: 1, insts: isa.Decode([]byte{0x00})},
+			{index: 1, start: 1, end: 2, insts: insts, pred: []int{0}},
+		},
+		reachable: []bool{true, true},
+		handlerAt: map[int]int{1: 0},
+	}
+	d := &dctx{
+		f:       &abc.File{},
+		m:       &abc.Method{Name: "probe", Code: &abc.Code{NumVRegs: 1}},
+		cfg:     c,
+		env:     &env{reg: map[uint32]Expr{}, lex: [][]Expr{{}}},
+		decls:   map[string]bool{},
+		need:    map[string]bool{},
+		emitted: map[int]bool{},
+		handled: map[int]bool{},
+	}
+	h := tryCatch{start: 1, end: 2, typeName: "any"}
+	d.emitUnstructuredCatch(h)
+	got := StmtsToString(d.stmts)
+	if strings.Contains(got, "unstructured catch") {
+		t.Fatalf("shared handler emitted a catch marker:\n%s", got)
+	}
+	if got != "return;\n" {
+		t.Fatalf("shared handler output:\n%s\nwant:\nreturn;", got)
+	}
+	if !d.emitted[1] {
+		t.Fatal("shared handler block was not emitted")
+	}
+	if d.need["$exception"] {
+		t.Fatal("shared handler requested $exception")
+	}
+	// A second encounter sees the emitted block and consumes it once.
+	d.emitUnstructuredCatch(h)
+	if got := StmtsToString(d.stmts); got != "return;\n" {
+		t.Fatalf("shared handler was emitted twice:\n%s", got)
+	}
+	if !d.handled[1] {
+		t.Fatal("second encounter did not mark the handler handled")
+	}
+}
+
 func openAbcMethod(t *testing.T, path, name string) (*abc.File, *abc.Method) {
 	t.Helper()
 	data, err := os.ReadFile(path)

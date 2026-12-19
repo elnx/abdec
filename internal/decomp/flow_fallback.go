@@ -401,6 +401,10 @@ func (d *dctx) flushPath(cond Expr, t, f, hi int, lp *loop) int {
 		if taken, ok := constantCond(cond); ok && !deadCloseFlag(cond) {
 			return d.flushConstantPath(taken, t, f, lp)
 		}
+		if d.pureReturnUndefinedTarget(t) && !isIteratorCloseGuard(cond) && !deadCloseFlag(cond) {
+			d.emit(&If{Cond: cond, Then: []Stmt{&Return{}}})
+			return f
+		}
 		d.emit(&Comment{Text: fmt.Sprintf("unstructured conditional jump: if (%s) goto block %d", exprString(cond), t)})
 		return -1
 	}
@@ -410,6 +414,24 @@ func (d *dctx) flushPath(cond Expr, t, f, hi int, lp *loop) int {
 	d.emit(&Comment{Text: "unstructured conditional jump"})
 	d.emitExplicitConditional(cond, t, f)
 	return -1
+}
+
+// pureReturnUndefinedTarget reports whether block t is a single
+// returnundefined instruction reachable as a normal target. A guard that
+// jumps there exits the function with undefined; expressing it as an early
+// return preserves the edge without a goto into a shared tail block.
+func (d *dctx) pureReturnUndefinedTarget(t int) bool {
+	if d == nil || d.cfg == nil || t < 0 || t >= len(d.cfg.blocks) || !d.cfg.reachable[t] {
+		return false
+	}
+	if _, ok := d.cfg.handlerAt[t]; ok {
+		return false
+	}
+	b := d.cfg.blocks[t]
+	if b == nil || len(b.insts) != 1 || b.insts[0].Insn == nil || b.insts[0].Unknown {
+		return false
+	}
+	return b.insts[0].Insn.Mnemonic == "returnundefined"
 }
 
 // deadCloseFlag reports the compiler's always-false iterator-close flag. The

@@ -1015,6 +1015,16 @@ func (d *dctx) emitUnstructuredCatch(h tryCatch) {
 		d.handled[h.start] = true
 		return
 	}
+	if d.handlerReachedNormally(h) {
+		// The handler entry is also entered by normal control flow (for
+		// example a tail-merged return/continuation targeted by an internal
+		// branch). Emit it as ordinary code rather than an exception-only
+		// catch marker; a structured try will still re-emit it as catch body.
+		d.handled[h.start] = true
+		d.emitRange(h.start, d.cfg.handlerBodyEnd(h), nil)
+		d.handled[h.start] = false
+		return
+	}
 	d.handled[h.start] = true
 	d.need["$exception"] = true
 	d.emit(&Comment{Text: "unstructured catch"})
@@ -1032,6 +1042,23 @@ func (d *dctx) emitUnstructuredCatch(h tryCatch) {
 	for _, st := range d.simplifyCatchStmts(body) {
 		d.emit(st)
 	}
+}
+
+// handlerReachedNormally reports whether a handler entry block has a
+// reachable normal predecessor. Exception-table edges are not part of
+// block.pred, so any predecessor is a real normal control-flow edge and the
+// block is shared continuation code rather than an exception-only body.
+func (d *dctx) handlerReachedNormally(h tryCatch) bool {
+	b := h.start
+	if d == nil || d.cfg == nil || b < 0 || b >= len(d.cfg.blocks) {
+		return false
+	}
+	for _, p := range d.cfg.blocks[b].pred {
+		if p != b && p >= 0 && p < len(d.cfg.reachable) && d.cfg.reachable[p] {
+			return true
+		}
+	}
+	return false
 }
 
 // simplifyCatchStmts normalizes compiler scaffolding that can wrap real catch

@@ -1353,3 +1353,51 @@ func TestFlushPathKeepsUnknownConditionMarker(t *testing.T) {
 		})
 	}
 }
+
+// TestFlushPathStructuresPureReturnUndefinedGuard verifies that a guard whose
+// taken edge targets a single returnundefined block becomes an early return.
+// The shown condition stays on the live path; only the pure tail block is
+// folded into return, so no edge or side effect is hidden.
+func TestFlushPathStructuresPureReturnUndefinedGuard(t *testing.T) {
+	jnez := flowInsn("jnez")
+	jmp := flowInsn("jmp")
+	retUndef := &isa.Insn{Mnemonic: "returnundefined", Return: true, Size: 1}
+	blocks := []*block{
+		{index: 0, start: 0, insts: []isa.Inst{{Offset: 0, Insn: jnez, Target: 2}}, succ: []int{2, 1}},
+		{index: 1, start: 1, insts: []isa.Inst{{Offset: 1, Insn: jmp, Target: 2}}, pred: []int{0}, succ: []int{2}},
+		{index: 2, start: 2, insts: []isa.Inst{{Offset: 2, Insn: retUndef}}, pred: []int{0, 1}},
+	}
+	d := loopTestCtx(blocks)
+	if next := d.flushPath(varExpr("c"), 2, 1, 1, nil); next != 1 {
+		t.Fatalf("flushPath returned %d, want fallthrough 1", next)
+	}
+	if got, want := StmtsToString(d.stmts), "if (c) {\n  return;\n}\n"; got != want {
+		t.Fatalf("guard output:\n%s\nwant:\n%s", got, want)
+	}
+	if len(d.jumpLabels) != 0 {
+		t.Fatalf("early return recorded jump targets: %v", d.jumpLabels)
+	}
+
+	// A target block with extra instructions is not a pure returnundefined
+	// tail and keeps the diagnostic path.
+	blocks[2].insts = []isa.Inst{{Offset: 2, Insn: flowInsn("nop")}, {Offset: 3, Insn: retUndef}}
+	d = loopTestCtx(blocks)
+	if next := d.flushPath(varExpr("c"), 2, 1, 1, nil); next != -1 {
+		t.Fatalf("non-pure target returned %d, want -1", next)
+	}
+	if got := StmtsToString(d.stmts); !strings.Contains(got, "// unstructured conditional jump: if (c) goto block 2") {
+		t.Fatalf("non-pure target lost diagnostic:\n%s", got)
+	}
+
+	// Iterator-close guards keep their diagnostic for for-of recovery even if
+	// the target happens to be returnundefined.
+	blocks[2].insts = []isa.Inst{{Offset: 2, Insn: retUndef}}
+	d = loopTestCtx(blocks)
+	closeCond := &Bin{Op: "==", L: undefinedExpr(), R: &Prop{Obj: varExpr("iter"), Name: "return"}}
+	if next := d.flushPath(closeCond, 2, 1, 1, nil); next != -1 {
+		t.Fatalf("iterator-close guard returned %d, want -1", next)
+	}
+	if got := StmtsToString(d.stmts); !strings.Contains(got, "unstructured conditional jump") {
+		t.Fatalf("iterator-close guard lost diagnostic:\n%s", got)
+	}
+}

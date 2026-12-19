@@ -329,8 +329,10 @@ func (c *cfg) tryBodyEnd(reg *tryRegion, limit int) int {
 // otherwise cut off at the nested range boundary, so their back edge is never
 // seen with loop context and the header condition collapses to constants plus
 // an unstructured goto. The expansion is allowed only when the boundary is a
-// pending try start whose protected range and handlers all lie inside the loop
-// span and the loop end stays within the enclosing emission range.
+// pending try start whose protected range lies inside the loop span, every
+// handler either lies inside the loop span or is a closed exception-only
+// region laid out after the loop, and the loop end stays within the enclosing
+// emission range.
 func (d *dctx) loopCrossesSplitTry(l *loop, hi int) bool {
 	if d == nil || d.cfg == nil || l == nil || l.header < 0 || hi <= l.header || hi >= l.end || l.end > len(d.cfg.blocks) {
 		return false
@@ -353,7 +355,21 @@ func (d *dctx) loopCrossesSplitTry(l *loop, hi int) bool {
 		ok := true
 		for _, h := range reg.catches {
 			end := d.handlerEnd(h)
-			if h.start < hi || h.start >= l.end || end <= h.start || end > l.end {
+			if h.start < hi || end <= h.start {
+				ok = false
+				break
+			}
+			if h.start < l.end {
+				if end > l.end {
+					ok = false
+					break
+				}
+				continue
+			}
+			// The handler is laid out after the loop. It can still be emitted
+			// with the try when it is an exception-only closed region that no
+			// normal path outside itself enters or leaves.
+			if end > outer.hi || end > len(d.cfg.blocks) || !d.handlerClosedOutsideLoop(h.start, end) {
 				ok = false
 				break
 			}
@@ -363,4 +379,37 @@ func (d *dctx) loopCrossesSplitTry(l *loop, hi int) bool {
 		}
 	}
 	return false
+}
+
+// handlerClosedOutsideLoop reports whether [lo,hi) is reached only through
+// the exception table and stays entirely within itself: every block is
+// reachable, unemitted, has no normal predecessor from outside the span, and
+// only has successors inside the span (terminal blocks have none).
+func (d *dctx) handlerClosedOutsideLoop(lo, hi int) bool {
+	if d == nil || d.cfg == nil || lo < 0 || hi <= lo || hi > len(d.cfg.blocks) {
+		return false
+	}
+	if _, ok := d.cfg.handlerAt[lo]; !ok {
+		return false
+	}
+	for b := lo; b < hi; b++ {
+		if !d.cfg.reachable[b] || d.emitted[b] {
+			return false
+		}
+		for _, p := range d.cfg.blocks[b].pred {
+			if p >= lo && p < hi {
+				continue
+			}
+			if p >= 0 && p < len(d.cfg.reachable) && d.cfg.reachable[p] {
+				return false
+			}
+		}
+		for _, s := range d.cfg.blocks[b].succ {
+			if s >= lo && s < hi {
+				continue
+			}
+			return false
+		}
+	}
+	return true
 }
