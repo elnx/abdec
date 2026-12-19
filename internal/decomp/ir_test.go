@@ -1772,3 +1772,62 @@ func TestIRBranchPhiConditionPreserved(t *testing.T) {
 		t.Fatalf("output:\n%s\nwant:\n%s", got, want)
 	}
 }
+
+// TestIRConditionCallMaterializedOnce verifies an effectful call whose value is
+// only observed by a branch condition is materialized into one statement
+// instead of being emitted both as an expression statement and inline in the
+// condition.
+func TestIRConditionCallMaterializedOnce(t *testing.T) {
+	d := irTestRegionCtx(4, nil)
+	meth := newIRMethod(d.f, d.m)
+	meth.Blocks = nil
+	b0 := irTestBlock(meth, 0)
+	b1 := irTestBlock(meth, 1)
+	b2 := irTestBlock(meth, 2)
+	b3 := irTestBlock(meth, 3)
+
+	callee := irTestBlockConst(meth, b0, varExpr("f"))
+	call := &irInsn{index: meth.nextInsn, op: irOpCall, effect: true}
+	meth.nextInsn++
+	call.use(callee)
+	cv := meth.newValue()
+	call.setResult(cv)
+	b0.Insns = append(b0.Insns, call)
+	b0.Cond = cv
+	b0.Target = 2
+
+	v1 := irTestBlockConst(meth, b1, intExpr(1))
+	v2 := irTestBlockConst(meth, b2, intExpr(2))
+	join := meth.newValue()
+	b3.Phis = append(b3.Phis, &irPhi{Result: join, Incoming: []*irValue{v1, v2}, Reg: 0})
+	meth.phiUse([]*irValue{v1, v2})
+	irTestReturn(meth, b3, join)
+
+	irTestEdge(b0, b1)
+	irTestEdge(b0, b2)
+	irTestEdge(b1, b3)
+	irTestEdge(b2, b3)
+
+	d.regions = &region{
+		kind: regionSeq, lo: 0, hi: 4,
+		children: []*region{
+			{
+				kind: regionIf, lo: 0, hi: 3, cond: 0, join: 3,
+				head: &region{kind: regionBlock, lo: 0, hi: 1},
+				els:  &region{kind: regionBlock, lo: 1, hi: 2},
+				then: &region{kind: regionBlock, lo: 2, hi: 3},
+			},
+			{kind: regionBlock, lo: 3, hi: 4},
+		},
+	}
+	if !emitIR(d, meth) {
+		t.Fatal("emitIR failed")
+	}
+	got := StmtsToString(d.stmts)
+	if strings.Count(got, "f()") != 1 {
+		t.Fatalf("condition call evaluated more than once:\n%s", got)
+	}
+	if !strings.Contains(got, "let $t0 = f();") {
+		t.Fatalf("condition call was not materialized:\n%s", got)
+	}
+}

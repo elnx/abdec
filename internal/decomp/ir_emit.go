@@ -38,6 +38,11 @@ type irEmitter struct {
 	bridge        map[int]bool
 	contStack     []int
 	tryBlockStack []map[int]bool
+
+	// condUsed lists values that are branch conditions, so an effectful call
+	// whose value is only observed by the branch is materialized before the
+	// condition instead of being emitted twice (statement and inline test).
+	condUsed map[*irValue]bool
 }
 
 // emitIR materializes the planned values and emits the effect statements of
@@ -50,7 +55,12 @@ func emitIR(d *dctx, meth *irMethod) bool {
 		return false
 	}
 	irPlanMaterialization(meth)
-	e := &irEmitter{d: d, meth: meth}
+	e := &irEmitter{d: d, meth: meth, condUsed: map[*irValue]bool{}}
+	for _, b := range meth.Blocks {
+		if b != nil && b.Cond != nil {
+			e.condUsed[b.Cond] = true
+		}
+	}
 	if d.cfg != nil && len(d.cfg.tries) != 0 {
 		bridge, ok := irFinalizerBridge(d.cfg)
 		if !ok {
@@ -301,7 +311,7 @@ func (e *irEmitter) emitInsn(in *irInsn) bool {
 			}
 			return true
 		}
-		if in.result == nil || len(in.result.effectiveUses()) == 0 {
+		if in.result == nil || (len(in.result.effectiveUses()) == 0 && !e.condUsed[in.result]) {
 			e.d.emit(&ExprStmt{Value: e.valueExpr(in)})
 			return true
 		}

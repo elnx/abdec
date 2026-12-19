@@ -286,3 +286,37 @@ func TestIRLexLoopStoreLoad(t *testing.T) {
 		t.Fatalf("lex cell not registered in need: %v", d.need)
 	}
 }
+
+// TestIRLexHandlerEntryStack verifies a catch handler can read a lexical cell
+// when the protected range keeps a constant frame stack. The handler has no
+// normal predecessor, so its entry frame state must come from the protected
+// range rather than failing the lex flow check closed.
+func TestIRLexHandlerEntryStack(t *testing.T) {
+	m := probeTryMethod("lex_handler", lexConcat(
+		lexNewEnv(1),       // @0 frame A
+		lexLda(0),          // @2
+		lexStLexVar(0, 0),  // @4 A[0] = v0
+		[]byte{0x00},       // @6 ldundefined
+		[]byte{0xfe, 0x00}, // @7 throw
+		lexLdLexVar(0, 0),  // @9 handler: A[0]
+		lexRet(),           // @11
+	), []abc.TryBlock{{
+		StartPC: 6,
+		Length:  3,
+		Catches: []abc.CatchBlock{{HandlerPC: 9, CodeSize: 3}},
+	}})
+	if reason, ok := irSupportReason(&abc.File{}, m); !ok {
+		t.Fatalf("support check rejected lex handler: %s", reason)
+	}
+	d, ok := decompileIR(&abc.File{}, m)
+	if !ok {
+		t.Fatal("decompileIR rejected lex handler")
+	}
+	out := StmtsToString(d.stmts)
+	if !strings.Contains(out, "try {") || !strings.Contains(out, "} catch ($exception: any) {") {
+		t.Fatalf("lex handler try shape lost:\n%s", out)
+	}
+	if !strings.Contains(out, "$capture_v0_e0s0") {
+		t.Fatalf("handler lost its lexical cell read:\n%s", out)
+	}
+}

@@ -512,6 +512,21 @@ func irValidateTries(c *cfg, regions *region) (string, bool) {
 		if irTryGuardOnly(c, tr) {
 			return "guard-only try", false
 		}
+		// A class definition inside a protected range is a compiler module
+		// prologue whose class binding is rendered by the class model and
+		// whose try is elided by the legacy emitter. Stay on the legacy
+		// backend rather than inventing a local class declaration.
+		for b := tr.blockStart; b < tr.blockEnd; b++ {
+			if b < 0 || b >= len(c.blocks) || c.blocks[b] == nil {
+				continue
+			}
+			for j := range c.blocks[b].insts {
+				in := &c.blocks[b].insts[j]
+				if in.Insn != nil && baseMnemonic(in.Insn.Mnemonic) == "defineclasswithbuffer" {
+					return "class in try", false
+				}
+			}
+		}
 		spans = append(spans, span{kind: "try", ti: ti, lo: tr.blockStart, hi: tr.blockEnd})
 		hs := make([]tryCatch, len(tr.catches))
 		copy(hs, tr.catches)
@@ -763,6 +778,40 @@ func (e *irEmitter) blockNoop(i int) bool {
 	return true
 }
 
+// irTryBodyTrivial reports whether the captured protected body only contains
+// register self-assignments, which carry no source statement.
+func irTryBodyTrivial(stmts []Stmt) bool {
+	for _, st := range stmts {
+		a, ok := st.(*Assign)
+		if !ok {
+			return false
+		}
+		lhs, ok := a.Target.(*Var)
+		if !ok {
+			return false
+		}
+		rhs, ok := a.Value.(*Var)
+		if !ok || lhs.Name != rhs.Name {
+			return false
+		}
+	}
+	return true
+}
+
+// irPureRethrowBody reports whether a captured catch body only rethrows the
+// bound exception value.
+func irPureRethrowBody(stmts []Stmt) bool {
+	if len(stmts) != 1 {
+		return false
+	}
+	th, ok := stmts[0].(*Throw)
+	if !ok {
+		return false
+	}
+	v, ok := th.Value.(*Var)
+	return ok && v.Name == "$exception"
+}
+
 // irTryHandlers returns the non-finalizer catches in source order, matching
 // the order parseTry created catch child regions.
 func irTryHandlers(tr *tryRegion) (catches []tryCatch, finalizer *tryCatch) {
@@ -844,6 +893,30 @@ func (e *irEmitter) emitTryRegion(r *region, next int) bool {
 		catches[i].Body = irCollapseReturnTemps(catches[i].Body)
 	}
 	finally = irCollapseReturnTemps(finally)
+	// A protected range that only emits trivial self-assignments (for example
+	// a class-definition prologue whose class is rendered by the class model)
+	// with handlers that all just rethrow is elided like the legacy emitter:
+	// without the try the exception propagates the same way. Keep a marker
+	// per dropped handler so the elided guard stays visible.
+	if len(finally) == 0 && irTryBodyTrivial(body) && len(catches) > 0 {
+		allRethrow := true
+		for i := range catches {
+			if !irPureRethrowBody(catches[i].Body) {
+				allRethrow = false
+				break
+			}
+		}
+		if allRethrow {
+			for _, h := range handlers {
+				typ := h.typeName
+				if typ == "" {
+					typ = "any"
+				}
+				e.d.emit(&Comment{Text: "catch (" + typ + ") elided: protected range emitted no statements"})
+			}
+			return true
+		}
+	}
 	// Flatten a compiler wrapper where the outer protected body is just the
 	// inner try/catch and the outer try supplies the finally clause.
 	if len(finally) > 0 && len(catches) == 0 && len(body) == 1 {

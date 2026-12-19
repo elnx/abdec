@@ -85,20 +85,79 @@ func irLexFrameFlow(c *cfg) ([][]int, bool) {
 		queue = append(queue, bi)
 		return true
 	}
-	if !add(0, nil) {
+	propagate := func() bool {
+		for len(queue) > 0 {
+			bi := queue[0]
+			queue = queue[1:]
+			exit, ok := irLexBlockExit(c.blocks[bi], entries[bi])
+			if !ok {
+				return false
+			}
+			for _, succ := range c.blocks[bi].succ {
+				if !add(succ, exit) {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	if !add(0, nil) || !propagate() {
 		return nil, false
 	}
-	for len(queue) > 0 {
-		bi := queue[0]
-		queue = queue[1:]
-		exit, ok := irLexBlockExit(c.blocks[bi], entries[bi])
-		if !ok {
-			return nil, false
-		}
-		for _, succ := range c.blocks[bi].succ {
-			if !add(succ, exit) {
-				return nil, false
+	// Exception handlers have no normal predecessor edges. Their entry state
+	// is the frame stack of the protected range, which is well-defined only
+	// when every protected block keeps one fixed stack at every instruction
+	// boundary (an exception thrown between a push and pop could otherwise
+	// reach the handler with either stack). Seed handler entries from that
+	// stack and propagate their normal successors until no more handlers are
+	// discovered.
+	seededTry := make([]bool, len(c.tries))
+	for {
+		progress := false
+		for ti := range c.tries {
+			if seededTry[ti] {
+				continue
 			}
+			tr := &c.tries[ti]
+			if tr.blockStart < 0 || tr.blockEnd <= tr.blockStart || tr.blockEnd > n {
+				continue
+			}
+			base := entries[tr.blockStart]
+			constant := ready[tr.blockStart]
+			for b := tr.blockStart; b < tr.blockEnd && constant; b++ {
+				if !ready[b] || !slices.Equal(entries[b], base) || !irLexBlockKeepsStack(c.blocks[b]) {
+					constant = false
+				}
+			}
+			if !constant {
+				continue
+			}
+			seededTry[ti] = true
+			seeded := false
+			for _, h := range tr.catches {
+				if h.start < 0 || h.start >= n {
+					return nil, false
+				}
+				if ready[h.start] {
+					if !slices.Equal(entries[h.start], base) {
+						return nil, false
+					}
+					continue
+				}
+				if !add(h.start, base) {
+					return nil, false
+				}
+				seeded = true
+			}
+			if seeded {
+				progress = true
+				if !propagate() {
+					return nil, false
+				}
+			}
+		}
+		if !progress {
+			break
 		}
 	}
 	for i := range n {
@@ -110,6 +169,26 @@ func irLexFrameFlow(c *cfg) ([][]int, bool) {
 		}
 	}
 	return entries, true
+}
+
+// irLexBlockKeepsStack reports whether a block never pushes or pops its own
+// lexical frame, so an exception taken at any instruction leaves the same
+// frame stack the block entered with.
+func irLexBlockKeepsStack(b *block) bool {
+	if b == nil {
+		return false
+	}
+	for i := range b.insts {
+		in := &b.insts[i]
+		if in.Insn == nil || in.Unknown {
+			return false
+		}
+		switch baseMnemonic(in.Insn.Mnemonic) {
+		case "newlexenv", "newlexenvwithname", "poplexenv":
+			return false
+		}
+	}
+	return true
 }
 
 // irLexBlockExit applies the block's frame pushes and pops to its entry stack.
