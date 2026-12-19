@@ -353,6 +353,13 @@ func (ctx *moduleMainContext) stripModuleMainStatements(f *abc.File, c *abc.Clas
 	}
 	i := 0
 	for i < len(stmts) {
+		if next, ok := ctx.matchedPrototypeAlias(stmts, i); ok {
+			for k := i; k < next; k++ {
+				drop[k] = true
+			}
+			i = next
+			continue
+		}
 		if next, built, ok := ctx.matchedModuleLiteralBuild(stmts, i); ok {
 			if built != nil && len(ctx.namesForKey(ctx.exprKey(built))) > 0 {
 				tempName := ""
@@ -807,6 +814,27 @@ func moduleMainStmtsPure(f *abc.File, c *abc.Class, m *abc.Method, cache *method
 	tempBindings := map[string][]string{}
 	pendingDecls := map[string]bool{}
 	for i := 0; i < len(stmts); {
+		if a, ok := stmts[i].(*Assign); ok && a != nil && moduleIsUndefinedExpr(a.Value) {
+			if _, ok := ctx.namespaceExportTarget(a.Target); ok {
+				i++
+				continue
+			}
+			if v, ok := a.Target.(*Var); ok && v != nil && ctx.namespaceDeclared(v.Name) {
+				i++
+				continue
+			}
+		}
+		if next, vars, ok := ctx.matchedNamespaceWiring(stmts, i); ok {
+			for _, v := range vars {
+				delete(pendingDecls, v)
+			}
+			i = next
+			continue
+		}
+		if next, ok := ctx.matchedPrototypeAlias(stmts, i); ok {
+			i = next
+			continue
+		}
 		tempName := ""
 		if l, ok := stmts[i].(*Let); ok && l != nil {
 			tempName = l.Name

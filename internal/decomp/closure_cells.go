@@ -492,6 +492,6 @@ func inlineChildLambdasForTargets(f *abc.File, records []*abc.Class, methodInfo 
 		if cache.inlined[cand.m] {
 			continue
 		}
-		tryInlineLambda(f, cand, records, methodInfo, allMethods, cache, globals, graph, nameCount, arkuiRec, refsCache, nil)
+		tryInlineLambda(f, cand, records, methodInfo, allMethods, cache, globals, graph, nameCount, arkuiRec, arkuiBuilder, refsCache, nil)
 	}
 }

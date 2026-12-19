@@ -1264,6 +1264,9 @@ func buildLocalArrowPlan(f *abc.File, parent *abc.Method, pe *methodEntry, pw bo
 			hasLocalRef = true
 			continue
 		}
+		if callerAllowsUnresolvedFree(f, parent, lm, le, pe, fname) {
+			continue
+		}
 		return nil, false
 	}
 	if !hasLocalRef && !strings.HasPrefix(cand.name, "$") {

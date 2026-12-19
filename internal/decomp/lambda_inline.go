@@ -40,9 +40,10 @@ type lambdaCodeGraph struct {
 }
 
 type lambdaScanOcc struct {
-	directArg bool
-	unsafe    bool
-	env       map[string]string // rendered caller name -> raw cached name
+	directArg  bool
+	promiseArg bool
+	unsafe     bool
+	env        map[string]string // rendered caller name -> raw cached name
 }
 
 type lambdaScanState struct {
@@ -120,13 +121,10 @@ func inlineLambdasInGroup(f *abc.File, classes []*abc.Class, cache *methodCache)
 				// module-main suppression pass still recognizes the wiring.
 				continue
 			}
-			if arkuiRec[c] {
-				if arkuiBuilder[m] {
-					continue
-				}
-				if !lambdaNeedsCaptureInline(f, m, cache) {
-					continue
-				}
+			if arkuiRec[c] && arkuiBuilder[m] {
+				// Builder lambdas consumed by a reconstructed ArkUI page plan
+				// must stay standalone until the build parser consumes them.
+				continue
 			}
 			name, ok := names.lookup(m)
 			if !ok || name == "" {
@@ -229,7 +227,7 @@ func inlineLambdasInGroup(f *abc.File, classes []*abc.Class, cache *methodCache)
 		}
 		if batch == nil {
 			processed[i] = true
-			tryInlineLambda(f, cands[i], records, methodInfo, allMethods, cache, globals, graph, nameCount, arkuiRec, refsCache, nil)
+			tryInlineLambda(f, cands[i], records, methodInfo, allMethods, cache, globals, graph, nameCount, arkuiRec, arkuiBuilder, refsCache, nil)
 			continue
 		}
 		for _, idx := range groupIdx {
@@ -237,7 +235,7 @@ func inlineLambdasInGroup(f *abc.File, classes []*abc.Class, cache *methodCache)
 			if cache.inlined[cands[idx].m] {
 				continue
 			}
-			tryInlineLambda(f, cands[idx], records, methodInfo, allMethods, cache, globals, graph, nameCount, arkuiRec, refsCache, batch)
+			tryInlineLambda(f, cands[idx], records, methodInfo, allMethods, cache, globals, graph, nameCount, arkuiRec, arkuiBuilder, refsCache, batch)
 		}
 	}
 	// Reconstruct local arrows after call-site inlining so their lifted bodies
@@ -271,7 +269,7 @@ func anonymousLambdaMethod(m *abc.Method) bool {
 		// Named nested function/lambda: keep standalone.
 		return false
 	}
-	if i := strings.Index(raw, "~@"); i >= 0 && (i == 0 || raw[i-1] == '#' || raw[i-1] == '*') {
+	if i := strings.Index(raw, "~@"); i >= 0 && lambdaMarkerBoundary(raw, i) {
 		rest := raw[i+2:]
 		j := 0
 		for j < len(rest) && !strings.ContainsRune("=><#*", rune(rest[j])) {
@@ -309,6 +307,26 @@ func anonymousLambdaMethod(m *abc.Method) bool {
 		return true
 	}
 	return strings.HasPrefix(raw, "#*@") || strings.HasPrefix(raw, "#*#")
+}
+
+// lambdaMarkerBoundary reports whether the `~@` marker at index i begins a
+// lambda-name segment. Compiler class-group prefixes place one or more
+// `&@<hex>` segments between the leading `#` and `~@` (for example
+// `#&@0~@3=@3*#`), so accept that prefix chain as well as `#`/`*`.
+func lambdaMarkerBoundary(raw string, i int) bool {
+	for {
+		if i == 0 || raw[i-1] == '#' || raw[i-1] == '*' {
+			return true
+		}
+		k := i - 1
+		for k >= 0 && isModuleHex(raw[k]) {
+			k--
+		}
+		if k < 1 || k == i-1 || raw[k] != '@' || raw[k-1] != '&' {
+			return false
+		}
+		i = k - 1
+	}
 }
 
 // hashedAnonymousLambdaName recognizes compiler-hashed anonymous method names
@@ -671,7 +689,7 @@ func tryInlineLambda(f *abc.File, cand lambdaCandidate, records []*abc.Class,
 	methodInfo map[*abc.Method]lambdaMethodInfo,
 	allMethods []*abc.Method, cache *methodCache, globals map[string]bool,
 	graph *lambdaCodeGraph, nameCount map[string]int, arkuiRec map[*abc.Class]bool,
-	refsCache map[*abc.Method]map[string]bool, batch *inlineBatch) {
+	arkuiBuilder map[*abc.Method]bool, refsCache map[*abc.Method]map[string]bool, batch *inlineBatch) {
 	lm := cand.m
 	if cache.inlined[lm] {
 		return
@@ -715,11 +733,14 @@ func tryInlineLambda(f *abc.File, cand lambdaCandidate, records []*abc.Class,
 				return
 			}
 			if n > 0 {
+				if refMethod != nil && refMethod != m {
+					return
+				}
 				refs += n
 				refMethod = m
 			}
 		}
-		if refs != 1 || refMethod == nil {
+		if refs == 0 || refMethod == nil {
 			return
 		}
 		caller = refMethod
@@ -728,10 +749,10 @@ func tryInlineLambda(f *abc.File, cand lambdaCandidate, records []*abc.Class,
 		return
 	}
 	if info, ok := methodInfo[caller]; ok {
-		// ArkUI component-builder lambdas may inline a user handler callback as
-		// an attribute value; only the page's build/initialRender scaffolding
-		// itself is off limits, and builder lambdas are never candidates.
-		if (info.name == "initialRender" || info.name == "build") && arkuiRec[info.rec] {
+		// The initialRender method of a successfully reconstructed ArkUI page
+		// is consumed by the page parser; keep it intact. Failed page plans
+		// are never parsed again, so their initialRender builders can inline.
+		if arkuiRec[info.rec] && (info.name == "build" || info.name == "initialRender" && arkuiBuilder[caller]) {
 			return
 		}
 	}
@@ -762,11 +783,8 @@ func tryInlineLambda(f *abc.File, cand lambdaCandidate, records []*abc.Class,
 		state = &lambdaScanState{target: cand.name, w: w}
 		scanCallerStmts(caller, ce.res.Stmts, rootEnv, state)
 	}
-	if len(state.occ) != 1 {
-		return
-	}
-	occ := state.occ[0]
-	if occ.unsafe || !occ.directArg {
+	occs := state.occ
+	if !lambdaOccurrencesUsable(occs) {
 		return
 	}
 	// In bytecode mode, ensure no other method mentions a unique synthetic
@@ -789,22 +807,36 @@ func tryInlineLambda(f *abc.File, cand lambdaCandidate, records []*abc.Class,
 			}
 		}
 	}
-	arrow, ok := buildInlinedArrow(f, caller, ce, w, callerHasThis, occ.env, lm, le, globals)
-	if !ok {
-		return
+	arrows := make([]Expr, 0, len(occs))
+	promiseCtx := false
+	for _, o := range occs {
+		if o.promiseArg {
+			promiseCtx = true
+		}
 	}
-	newStmts, replaced := replaceLambdaArg(ce.res.Stmts, cand.name, arrow)
+	for _, o := range occs {
+		arrow, ok := buildInlinedArrow(f, caller, ce, w, callerHasThis, o.env, lm, le, globals, promiseCtx)
+		if !ok {
+			return
+		}
+		arrows = append(arrows, arrow)
+	}
+	newStmts, replaced := replaceLambdaArg(ce.res.Stmts, cand.name, arrows)
 	if !replaced {
 		return
 	}
 	if batch != nil && batch.active && len(batch.states) > 0 {
-		for n := range referencedNames([]Stmt{&ExprStmt{Value: arrow}}) {
-			if _, ok := batch.states[n]; ok {
-				delete(batch.states, n)
+		for _, arrow := range arrows {
+			for n := range referencedNames([]Stmt{&ExprStmt{Value: arrow}}) {
+				if _, ok := batch.states[n]; ok {
+					delete(batch.states, n)
+				}
 			}
 		}
 	}
-	ce.applyInlineUpdates(cand.name, arrow)
+	for _, arrow := range arrows {
+		ce.applyInlineUpdates(cand.name, arrow)
+	}
 	ce.res.Stmts = newStmts
 	// The caller's cached rewrite/types were derived from the old tree.
 	ce.rewrite = nil
@@ -1000,19 +1032,23 @@ func scanCallerStmtsTargets(stmts []Stmt, rootEnv map[string]string, w bodyRewri
 		}
 	}
 	var scanExpr func(e Expr, direct bool, env map[string]string)
+	var scanExprPromise func(e Expr, direct, promise bool, env map[string]string)
 	var scanStmts func(list []Stmt, env map[string]string)
-	use := func(name string, direct bool, env map[string]string) {
+	use := func(name string, direct, promise bool, env map[string]string) {
 		if st := states[name]; st != nil {
-			st.occ = append(st.occ, lambdaScanOcc{directArg: direct, env: cloneEnv(env)})
+			st.occ = append(st.occ, lambdaScanOcc{directArg: direct, promiseArg: promise, env: cloneEnv(env)})
 		}
 	}
 	scanExpr = func(e Expr, direct bool, env map[string]string) {
+		scanExprPromise(e, direct, false, env)
+	}
+	scanExprPromise = func(e Expr, direct, promise bool, env map[string]string) {
 		if e == nil {
 			return
 		}
 		switch x := e.(type) {
 		case *Var:
-			use(x.Name, direct, env)
+			use(x.Name, direct, promise, env)
 		case *Raw:
 			unsafeMention(x.Text)
 		case *ProtocolExpr:
@@ -1030,8 +1066,16 @@ func scanCallerStmtsTargets(stmts []Stmt, rootEnv map[string]string, w bodyRewri
 			}
 		case *New:
 			scanExpr(x.Callee, false, env)
-			for _, a := range x.Args {
-				scanExpr(a, true, env)
+			promise := false
+			if v, ok := x.Callee.(*Var); ok && v.Name == "Promise" {
+				promise = true
+			}
+			for i, a := range x.Args {
+				if promise && i == 0 {
+					scanExprPromise(a, true, true, env)
+				} else {
+					scanExpr(a, true, env)
+				}
 			}
 		case *Bin:
 			scanExpr(x.L, false, env)
@@ -1080,12 +1124,12 @@ func scanCallerStmtsTargets(stmts []Stmt, rootEnv map[string]string, w bodyRewri
 						}
 					}
 				} else if !x.Decl {
-					use(x.Name, false, env)
+					use(x.Name, false, false, env)
 				}
 			case *Assign:
 				switch t := x.Target.(type) {
 				case *Var:
-					use(t.Name, false, env)
+					use(t.Name, false, false, env)
 				default:
 					scanExpr(x.Target, false, env)
 				}
@@ -1143,18 +1187,45 @@ func scanCallerStmtsTargets(stmts []Stmt, rootEnv map[string]string, w bodyRewri
 	scanStmts(stmts, rootEnv)
 }
 
-// replaceLambdaArg replaces the unique direct call/new argument Var named
-// target with arrow. It returns a copy-on-write statement list.
-func replaceLambdaArg(stmts []Stmt, target string, arrow Expr) ([]Stmt, bool) {
+// lambdaOccurrencesUsable reports whether every recorded reference to a lambda
+// can be replaced by an inline arrow. A single direct value use is accepted.
+// Multiple uses are accepted only for Promise executor arguments, where the
+// function object identity is not observable and compiler spills may duplicate
+// the reference; other multi-use lambdas stay standalone to preserve identity.
+func lambdaOccurrencesUsable(occ []lambdaScanOcc) bool {
+	if len(occ) == 0 {
+		return false
+	}
+	if len(occ) == 1 {
+		return !occ[0].unsafe && occ[0].directArg
+	}
+	hasPromise := false
+	for _, o := range occ {
+		if o.unsafe || !o.directArg {
+			return false
+		}
+		if o.promiseArg {
+			hasPromise = true
+		}
+	}
+	return hasPromise
+}
+
+// replaceLambdaArg replaces every direct value reference Var named target with
+// the next arrow from arrows. It returns a copy-on-write statement list.
+func replaceLambdaArg(stmts []Stmt, target string, arrows []Expr) ([]Stmt, bool) {
 	var replExprCtx func(e Expr, direct bool) (Expr, bool)
 	var replStmtsCtx func([]Stmt) ([]Stmt, bool)
+	nextArrow := 0
 	replExprCtx = func(e Expr, direct bool) (Expr, bool) {
 		if e == nil {
 			return e, false
 		}
 		if v, ok := e.(*Var); ok {
 			if v.Name == target {
-				if direct {
+				if direct && nextArrow < len(arrows) {
+					arrow := arrows[nextArrow]
+					nextArrow++
 					return arrow, true
 				}
 				return e, false
@@ -1403,6 +1474,9 @@ func replaceLambdaArg(stmts []Stmt, target string, arrow Expr) ([]Stmt, bool) {
 		return out, true
 	}
 	res, changed := replStmtsCtx(stmts)
+	if changed && nextArrow != len(arrows) {
+		return stmts, false
+	}
 	return res, changed
 }
 
@@ -2007,7 +2081,7 @@ func analyzeLambdaFreeNames(stmts []Stmt, params, declNames []string) (map[strin
 
 func buildInlinedArrow(f *abc.File, caller *abc.Method, ce *methodEntry, w bodyRewrite,
 	callerHasThis bool, callerEnv map[string]string, lm *abc.Method, le *methodEntry,
-	globals map[string]bool) (*Arrow, bool) {
+	globals map[string]bool, promiseCtx bool) (*Arrow, bool) {
 	if lm == nil || lm.Code == nil || le == nil || le.res == nil {
 		return nil, false
 	}
@@ -2264,6 +2338,9 @@ func buildInlinedArrow(f *abc.File, caller *abc.Method, ce *methodEntry, w bodyR
 		if callerAllowsUnresolvedFree(f, caller, lm, le, ce, name) {
 			continue
 		}
+		if promiseCtx && callerAllowsPromiseFree(f, caller, ce, name) {
+			continue
+		}
 		return nil, false
 	}
 	if len(sub) > 0 {
@@ -2326,14 +2403,42 @@ func callerAllowsCapturePassThrough(f *abc.File, caller *abc.Method, ce *methodE
 // catch-register artifact) resolves identically after inlining. Captured names
 // remain fail-closed because they must bind through the caller's environment.
 func callerAllowsUnresolvedFree(f *abc.File, caller, lm *abc.Method, le *methodEntry, ce *methodEntry, name string) bool {
-	if caller == nil || lm == nil || ce == nil || ce.res == nil || name == "" {
+	if !isTopLevelModuleMethod(caller) || !isTopLevelModuleMethod(lm) {
 		return false
 	}
-	if !isTopLevelModuleMethod(caller) || !isTopLevelModuleMethod(lm) {
+	return callerAllowsSharedScopeFree(f, caller, lm, le, ce, name)
+}
+
+// callerAllowsPromiseFree is the Promise-executor variant: it requires the
+// caller not to bind or capture the name, but accepts closure metadata that
+// maps the name to a module/outer slot no longer materialized in the lambda.
+func callerAllowsPromiseFree(f *abc.File, caller *abc.Method, ce *methodEntry, name string) bool {
+	if caller == nil || ce == nil || ce.res == nil || name == "" || strings.HasPrefix(name, "$") {
 		return false
 	}
 	if ce.boundNames(f, caller)[name] {
 		return false
+	}
+	if ce.refNames()[name] {
+		return true
+	}
+	own, graph := ce.capturedSets(f, caller)
+	return !own[name] && !graph[name]
+}
+
+// callerAllowsSharedScopeFree checks whether an unresolved free name is
+// neither bound nor captured by the caller or lambda. It is additionally
+// enabled for Promise executor lambdas, whose call site proves the name is a
+// shared module/global reference rather than a missing capture.
+func callerAllowsSharedScopeFree(f *abc.File, caller, lm *abc.Method, le *methodEntry, ce *methodEntry, name string) bool {
+	if caller == nil || lm == nil || ce == nil || ce.res == nil || name == "" {
+		return false
+	}
+	if ce.boundNames(f, caller)[name] {
+		return false
+	}
+	if ce.refNames()[name] {
+		return true
 	}
 	own, graph := ce.capturedSets(f, caller)
 	if own[name] || graph[name] {
