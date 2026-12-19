@@ -574,6 +574,12 @@ func nestedApplyClassCapturePlan(f *abc.File, c *abc.Class, g *moduleClassGroup,
 			return false
 		}
 	}
+	siteRendered := func(w bodyRewrite, name string) string {
+		if r, ok := w.renames[name]; ok && r != "" {
+			return r
+		}
+		return name
+	}
 	// Collect instantiation sites outside the class.
 	type siteInfo struct {
 		method *abc.Method
@@ -668,11 +674,19 @@ func nestedApplyClassCapturePlan(f *abc.File, c *abc.Class, g *moduleClassGroup,
 		if graph != nil {
 			chain = graph.captures[m.ID]
 		}
+		renderedNeeds := make([]string, len(needs))
+		for i, need := range needs {
+			renderedNeeds[i] = siteRendered(w, need.field)
+		}
 		for _, siteBound := range sites {
-			for _, need := range needs {
+			for i, need := range needs {
 				name := need.field
+				siteName := renderedNeeds[i]
 				origin := need.origin
 				_, boundVisible := siteBound[name]
+				if !boundVisible && siteName != name {
+					_, boundVisible = siteBound[siteName]
+				}
 				// Origin method that is part of this instantiation closure
 				// (the defining method itself or an inlined definer) must be
 				// visible as a rendered binding at the call site.

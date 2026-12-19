@@ -44,7 +44,7 @@ func TestModulePerfGuardCopyRegisterVariant(t *testing.T) {
 		inst("mov", reg(0), reg(312)),              // 9
 		inst("strictnoteq", imm(0), reg(0)),        // 10
 		inst("jeqz", imm(16)),                      // 11
-		inst("lda", reg(0)),                        // 12
+		inst("lda", reg(313)),                      // 12
 		inst("callrange", imm(1), imm(4), reg(0)),  // 13
 		inst("ldundefined"),                        // 14
 		inst("return"),                             // 15
@@ -118,6 +118,35 @@ func TestNestedClassCaptureEmptyCtorAndGenericArg(t *testing.T) {
 		"  constructor(saId: any) {",
 		"    this.saId = saId;",
 		"new LoadSACallbackStub(saId);",
+		"return this.saId;",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %q in:\n%s", want, out)
+		}
+	}
+}
+
+func TestNestedClassCaptureFixedParamSiteUsesRenderedName(t *testing.T) {
+	body := []Stmt{&Return{Value: varExpr("saId")}}
+	outerBody := []Stmt{
+		&ExprStmt{Value: &New{Callee: varExpr("LoadSACallbackStub")}},
+		&Return{},
+	}
+	n := newNestedClassFixture(t,
+		[]Stmt{&Return{Value: varExpr("this")}},
+		body, outerBody, nil, true,
+	)
+	n.cache.m[n.outer].rewrite = &bodyRewrite{
+		skipArg:    -1,
+		realParams: true,
+		params:     []argLocalParam{{name: "arg0"}},
+		renames:    map[string]string{"saId": "arg0"},
+	}
+	out := renderNestedFixture(n)
+	for _, want := range []string{
+		"private saId: any;",
+		"constructor(saId: any)",
+		"new LoadSACallbackStub(arg0)",
 		"return this.saId;",
 	} {
 		if !strings.Contains(out, want) {
