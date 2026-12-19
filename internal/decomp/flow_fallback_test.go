@@ -422,6 +422,85 @@ func TestForwardConditionalStructuresContainedTry(t *testing.T) {
 	}
 }
 
+// TestForwardConditionalStructuresTryWithSharedHandler covers a guard body
+// whose try handler is the shared continuation the guard jumps to. The
+// protected range and its straight completion tail become one structured try
+// and the continuation block is emitted once after the guard.
+func TestForwardConditionalStructuresTryWithSharedHandler(t *testing.T) {
+	jnez := flowInsn("jnez")
+	jmp := flowInsn("jmp")
+	ldai := flowInsn("ldai")
+	catches := []tryCatch{{start: 3, end: 4, typeName: "any"}}
+	blocks := []*block{
+		{index: 0, start: 0, insts: []isa.Inst{{Offset: 0, Insn: jnez, Target: 3}}, succ: []int{3, 1}},
+		{index: 1, start: 1, insts: []isa.Inst{{Offset: 1, Insn: ldai, Values: []isa.Value{{Kind: isa.Imm, I: 1}}}}, pred: []int{0}, succ: []int{2}},
+		{index: 2, start: 2, insts: []isa.Inst{{Offset: 2, Insn: jmp, Target: 3}}, pred: []int{1}, succ: []int{3}},
+		{index: 3, start: 3, insts: []isa.Inst{{Offset: 3, Insn: flowInsn("return")}}, pred: []int{0, 2}},
+	}
+	d := loopTestCtx(blocks)
+	d.cfg.ipdom = negIPDom(len(blocks))
+	d.cfg.tries = []tryRegion{{blockStart: 1, blockEnd: 2, catches: catches}}
+	d.cfg.tryAt = map[int]int{1: 0}
+	d.cfg.handlers = catches
+	d.cfg.handlerAt = map[int]int{3: 0}
+	d.tryEmitted = make([]bool, len(d.cfg.tries))
+	d.handled = map[int]bool{}
+	d.env.acc = varExpr("c")
+	d.emitRange(0, len(blocks), nil)
+	got := StmtsToString(d.stmts)
+	if strings.Contains(got, "unstructured conditional jump") {
+		t.Fatalf("shared-handler try guard was not structured:\n%s", got)
+	}
+	for _, want := range []string{"if (!c) {", "try {", "} catch ($exception: any) {", "return"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %q in:\n%s", want, got)
+		}
+	}
+	for i := range blocks {
+		if !d.emitted[i] {
+			t.Fatalf("block %d was dropped:\n%s", i, got)
+		}
+	}
+}
+
+// TestForwardConditionalCrossesRangeIntoTry covers a guard whose fallthrough
+// spans a protected try across the current range end. The enclosing range and
+// pending try prove the span is a try completion tail, so the guard structures
+// instead of leaving a diagnostic.
+func TestForwardConditionalCrossesRangeIntoTry(t *testing.T) {
+	jnez := flowInsn("jnez")
+	jmp := flowInsn("jmp")
+	ldai := flowInsn("ldai")
+	catches := []tryCatch{{start: 4, end: 5, typeName: "any"}}
+	blocks := []*block{
+		{index: 0, start: 0, insts: []isa.Inst{{Offset: 0, Insn: jnez, Target: 4}}, succ: []int{4, 1}},
+		{index: 1, start: 1, insts: []isa.Inst{{Offset: 1, Insn: ldai, Values: []isa.Value{{Kind: isa.Imm, I: 1}}}}, pred: []int{0}, succ: []int{2}},
+		{index: 2, start: 2, insts: []isa.Inst{{Offset: 2, Insn: ldai, Values: []isa.Value{{Kind: isa.Imm, I: 2}}}}, pred: []int{1}, succ: []int{3}},
+		{index: 3, start: 3, insts: []isa.Inst{{Offset: 3, Insn: jmp, Target: 4}}, pred: []int{2}, succ: []int{4}},
+		{index: 4, start: 4, insts: []isa.Inst{{Offset: 4, Insn: flowInsn("return")}}, pred: []int{0, 3}},
+	}
+	d := loopTestCtx(blocks)
+	d.cfg.ipdom = negIPDom(len(blocks))
+	d.cfg.tries = []tryRegion{{blockStart: 2, blockEnd: 3, catches: catches}}
+	d.cfg.tryAt = map[int]int{2: 0}
+	d.cfg.handlers = catches
+	d.cfg.handlerAt = map[int]int{4: 0}
+	d.tryEmitted = make([]bool, len(d.cfg.tries))
+	d.handled = map[int]bool{}
+	d.ranges = []emitRangeSpan{{lo: 0, hi: len(blocks)}}
+	d.env.acc = varExpr("c")
+	d.emitConditional(blocks[0], 0, 2, nil, blocks[0].insts[0])
+	got := StmtsToString(d.stmts)
+	if strings.Contains(got, "unstructured conditional jump") {
+		t.Fatalf("cross-range try guard was not structured:\n%s", got)
+	}
+	for _, want := range []string{"if (!c) {", "try {", "} catch ($exception: any) {"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %q in:\n%s", want, got)
+		}
+	}
+}
+
 // TestForwardConditionalDeclinesNestedConditionalTry keeps the diagnostic
 // fallback when the guard body contains a conditional block next to a try.
 // That is the regression shape: the region emitter owns the conditional, so

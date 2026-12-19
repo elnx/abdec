@@ -718,8 +718,17 @@ func (d *dctx) forwardExitStmts(target int) []Stmt {
 // own. Any uncertainty keeps the diagnostic fallback.
 func (d *dctx) emitForwardConditional(cond Expr, i, t, hi int, lp *loop) (int, bool) {
 	f := i + 1
-	if t <= f || t > hi || t >= len(d.cfg.blocks) {
+	if t <= f || t >= len(d.cfg.blocks) {
 		return 0, false
+	}
+	if t > hi {
+		// A range split at a pending try start leaves the guard's body or
+		// target across the current range end. The body is structureable when
+		// an enclosing range owns the whole span and a pending try sits at the
+		// split, so the guard does not swallow unrelated sibling code.
+		if !d.enclosingRangeCovers(f, t) || !d.forwardCrossTryContext(f, t) {
+			return 0, false
+		}
 	}
 	outers, ok := d.ownedForwardRange(f, t, i, lp)
 	if !ok {
@@ -780,20 +789,179 @@ func (d *dctx) forwardTryTouches(reg *tryRegion, lo, hi int) bool {
 	return false
 }
 
-// forwardTryBodyOnly reports whether [lo,hi) is exactly one self-contained
-// try/catch statement: the body starts at the protected range, the protected
-// range and every handler tile the body without gaps or overlaps, only this
-// try claims the protected start and handler entries, and no conditional block
-// or nested loop sits inside. Such a body is fully owned by the try emitter,
-// so a forward guard can structure it without swallowing a larger region.
-// Every other shape declines and keeps the diagnostic fallback.
+// forwardCrossTryContext reports whether the span [lo,hi] at a range boundary
+// belongs to try emission: a pending try starts in the span, or the body
+// starts inside a protected range whose completion tail crosses the current
+// range end. A guard may cross the current range end only in that context, so
+// an unrelated terminal tail join keeps the diagnostic fallback.
+func (d *dctx) forwardCrossTryContext(lo, hi int) bool {
+	if lo < 0 || hi < lo {
+		return false
+	}
+	for ti := range d.cfg.tries {
+		reg := &d.cfg.tries[ti]
+		if len(reg.catches) == 0 {
+			continue
+		}
+		if !d.tryEmitted[ti] && reg.blockStart >= lo && reg.blockStart <= hi {
+			return true
+		}
+		if reg.blockStart <= lo && lo < reg.blockEnd {
+			return true
+		}
+	}
+	return false
+}
+
+// enclosingRangeCovers reports whether any active emission range contains
+// [lo,hi). A guard may structure a body that falls beyond its current range
+// only when an enclosing range owns the entire span and the current range ends
+// exactly at the body start.
+func (d *dctx) enclosingRangeCovers(lo, hi int) bool {
+	for _, r := range d.ranges {
+		if r.lo <= lo && hi <= r.hi {
+			return true
+		}
+	}
+	return false
+}
+
+// forwardTryPrelude reports whether [lo,k) is a guard prefix that flows into
+// a protected range at k. Prefix blocks may fall through, jump forward inside
+// the prefix or to hi, and may branch as a guard chain, but they may not skip
+// into the protected range or cross a handler/try boundary.
+func (d *dctx) forwardTryPrelude(lo, k, hi int) bool {
+	if lo < 0 || k < lo || k > hi || hi > len(d.cfg.blocks) {
+		return false
+	}
+	for b := lo; b < k; b++ {
+		if !d.cfg.reachable[b] || d.emitted[b] {
+			return false
+		}
+		if _, ok := d.cfg.tryAt[b]; ok {
+			return false
+		}
+		if _, ok := d.cfg.handlerAt[b]; ok {
+			return false
+		}
+		if d.cfg.blockEndsConditional(b) {
+			for _, s := range d.cfg.blocks[b].succ {
+				if s < lo || s > hi || (s > k && s != hi) {
+					return false
+				}
+			}
+			continue
+		}
+		for _, s := range d.cfg.blocks[b].succ {
+			if s != b+1 && s != hi {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// forwardTryEncloses reports whether reg is a surrounding protected range
+// that fully contains [lo,hi) and whose handlers all lie outside it. Such a try
+// owns none of the guarded blocks, so it does not compete with an inner try
+// that starts at lo.
+func forwardTryEncloses(reg *tryRegion, lo, hi int) bool {
+	if reg == nil || reg.blockStart >= lo || reg.blockEnd < hi {
+		return false
+	}
+	for _, h := range reg.catches {
+		if h.start < hi && h.end > lo {
+			return false
+		}
+	}
+	return true
+}
+
+// forwardStraightTail reports whether [lo,hi) is a continuation tail after a
+// protected range: every reachable block falls through or jumps forward to the
+// next block or straight to hi, with no branches, handlers, or nested tries.
+// Empty ranges are trivially straight.
+func (d *dctx) forwardStraightTail(lo, hi int) bool {
+	if lo < 0 || hi < lo || hi > len(d.cfg.blocks) {
+		return false
+	}
+	for b := lo; b < hi; b++ {
+		if !d.cfg.reachable[b] || d.emitted[b] {
+			return false
+		}
+		if _, ok := d.cfg.tryAt[b]; ok {
+			return false
+		}
+		if _, ok := d.cfg.handlerAt[b]; ok {
+			return false
+		}
+		if d.cfg.blockEndsConditional(b) {
+			return false
+		}
+		if l := d.cfg.loops[b]; l != nil && l.header == b && l.end <= hi {
+			return false
+		}
+		for _, s := range d.cfg.blocks[b].succ {
+			if s != b+1 && s != hi {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// forwardSuspendGuardBlock reports whether block b is part of a compiler
+// suspend/resume state-machine guard in a generator or async method. Such
+// conditionals encode await/yield dispatch and are safe inside a try body; a
+// regular user conditional keeps the forward guard declined.
+func (d *dctx) forwardSuspendGuardBlock(b int) bool {
+	if !d.isGeneratorMethod() && !d.isAsyncMethod() {
+		return false
+	}
+	if b < 0 || b >= len(d.cfg.blocks) {
+		return false
+	}
+	for i := range d.cfg.blocks[b].insts {
+		in := &d.cfg.blocks[b].insts[i]
+		if in.Insn == nil {
+			continue
+		}
+		switch baseMnemonic(in.Insn.Mnemonic) {
+		case "suspendgenerator", "resumegenerator", "getresumemode", "asyncfunctionawaituncaught":
+			return true
+		}
+	}
+	return false
+}
+
+// forwardTryBodyOnly reports whether [lo,hi) is one self-contained guarded
+// try statement: the protected range starts at lo or after a straight guard
+// prefix, its handlers tile the body or share the continuation at hi, and the
+// only blocks after the last span are a straight completion tail. Compiler
+// suspend guards are allowed inside the body; user conditionals and nested
+// loops still decline so the region emitter keeps ownership. Such a body is
+// fully owned by the try emitter, so a forward guard can structure it without
+// swallowing a larger region. Every other shape keeps the diagnostic fallback.
 func (d *dctx) forwardTryBodyOnly(lo, hi int) bool {
 	if lo < 0 || hi <= lo || hi > len(d.cfg.blocks) {
 		return false
 	}
 	ti := -1
 	for idx := range d.cfg.tries {
-		if !d.forwardTryTouches(&d.cfg.tries[idx], lo, hi) {
+		if d.tryEmitted[idx] {
+			// An enclosing try that is already being emitted owns its
+			// protected body and handlers; it does not compete with a nested
+			// try that starts at lo.
+			continue
+		}
+		reg := &d.cfg.tries[idx]
+		if !d.forwardTryTouches(reg, lo, hi) {
+			continue
+		}
+		if forwardTryEncloses(reg, lo, hi) {
+			// A surrounding protected range that fully contains the guarded
+			// body and keeps its handlers outside does not claim any block
+			// inside it; only the innermost try starting at lo is emitted.
 			continue
 		}
 		// A second try touching the body (partially overlapping protected or
@@ -807,27 +975,40 @@ func (d *dctx) forwardTryBodyOnly(lo, hi int) bool {
 		return false
 	}
 	reg := &d.cfg.tries[ti]
-	// The body must begin at the protected range and hold at least one
-	// handler, otherwise the emitted try would not be self-contained.
-	if reg.blockStart != lo || reg.blockEnd <= reg.blockStart || reg.blockEnd > hi || len(reg.catches) == 0 {
+	// The body starts at the protected range or at a guard prefix that flows
+	// into it, and holds at least one handler, otherwise the emitted try
+	// would not be self-contained.
+	if reg.blockStart < lo || reg.blockStart >= hi || reg.blockEnd <= reg.blockStart || reg.blockEnd > hi || len(reg.catches) == 0 {
 		return false
 	}
-	if got, ok := d.cfg.tryAt[lo]; !ok || got != ti {
+	if got, ok := d.cfg.tryAt[reg.blockStart]; !ok || got != ti {
+		return false
+	}
+	if !d.forwardTryPrelude(lo, reg.blockStart, hi) {
 		return false
 	}
 	spans := make([]emitRangeSpan, 1, len(reg.catches)+1)
 	spans[0] = emitRangeSpan{lo: reg.blockStart, hi: reg.blockEnd}
 	for _, h := range reg.catches {
 		end := d.handlerEnd(h)
+		if h.start >= reg.blockEnd && h.start == hi && d.handlerSharedWithNormal(h, reg) {
+			// The handler entry is the shared continuation the guard jumps
+			// to. A shared handler is emitted as an empty catch clause and its
+			// block stays for the normal walk after the guard, so it claims no
+			// part of the guarded body.
+			continue
+		}
 		if h.start < lo || end <= h.start || end > hi {
 			return false
 		}
 		spans = append(spans, emitRangeSpan{lo: h.start, hi: end})
 	}
-	// The spans must tile [lo,hi) exactly: a gap leaves shared continuation
-	// code and an overlap makes two handlers compete for one block.
+	// The spans must tile [lo,hi) without gaps or overlaps. A straight-line
+	// tail after the last span is accepted when every block can only fall
+	// through to hi (for example the completion jump that ends a protected
+	// range before a shared continuation).
 	sort.Slice(spans, func(i, j int) bool { return spans[i].lo < spans[j].lo })
-	if spans[0].lo != lo {
+	if spans[0].lo != reg.blockStart {
 		return false
 	}
 	for i := 1; i < len(spans); i++ {
@@ -835,11 +1016,15 @@ func (d *dctx) forwardTryBodyOnly(lo, hi int) bool {
 			return false
 		}
 	}
-	if spans[len(spans)-1].hi != hi {
+	tail := spans[len(spans)-1].hi
+	if tail < lo || tail > hi {
+		return false
+	}
+	if !d.forwardStraightTail(tail, hi) {
 		return false
 	}
 	for b := lo; b < hi; b++ {
-		if idx, ok := d.cfg.tryAt[b]; ok && (b != lo || idx != ti) {
+		if idx, ok := d.cfg.tryAt[b]; ok && (b != reg.blockStart || idx != ti) {
 			return false
 		}
 		if hidx, ok := d.cfg.handlerAt[b]; ok {
@@ -851,10 +1036,19 @@ func (d *dctx) forwardTryBodyOnly(lo, hi int) bool {
 				return false
 			}
 		}
-		// A conditional block means the region emitter starts another
-		// construct inside the body; the guard must not claim that range.
+		// A compiler suspend/resume guard inside the try is safe to keep in
+		// the structured body while both edges stay inside the guarded range
+		// (or rejoin at hi). Any other conditional is user control flow owned
+		// by the region emitter, so the guard must not claim that range.
 		if d.cfg.blockEndsConditional(b) {
-			return false
+			if !d.forwardSuspendGuardBlock(b) {
+				return false
+			}
+			for _, s := range d.cfg.blocks[b].succ {
+				if s < lo || s > hi {
+					return false
+				}
+			}
 		}
 	}
 	for _, l := range d.cfg.loops {
