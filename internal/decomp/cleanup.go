@@ -786,3 +786,135 @@ func pureExpr(e Expr) bool {
 	}
 	return false
 }
+
+// foldCompilerConditions rewrites provably constant branch conditions and
+// removes the compiler's hole/pending-exception completion guards. These
+// checks compare the compiler hole sentinel (lowered to undefined) with itself
+// or with a temporary explicitly staged to undefined; they are dead when the
+// branch only rethrows that sentinel and can be removed without changing
+// observable behavior.
+func foldCompilerConditions(stmts []Stmt) []Stmt {
+	if len(stmts) == 0 {
+		return stmts
+	}
+	out := make([]Stmt, 0, len(stmts))
+	for i := range stmts {
+		s := stmts[i]
+		switch x := s.(type) {
+		case *If:
+			x.Then = foldCompilerConditions(x.Then)
+			x.Else = foldCompilerConditions(x.Else)
+			if isCompilerPendingThrow(x) {
+				continue
+			}
+			if i > 0 && isCompilerPendingThrowAfter(stmts[i-1], x) {
+				continue
+			}
+			out = append(out, x)
+		case *While:
+			x.Body = foldCompilerConditions(x.Body)
+			out = append(out, x)
+		case *DoWhile:
+			x.Body = foldCompilerConditions(x.Body)
+			out = append(out, x)
+		case *For:
+			x.Init = foldCompilerConditions(x.Init)
+			x.Post = foldCompilerConditions(x.Post)
+			x.Body = foldCompilerConditions(x.Body)
+			out = append(out, x)
+		case *ForOf:
+			x.Body = foldCompilerConditions(x.Body)
+			out = append(out, x)
+		case *Switch:
+			for j := range x.Cases {
+				x.Cases[j].Body = foldCompilerConditions(x.Cases[j].Body)
+			}
+			out = append(out, x)
+		case *Try:
+			x.Body = foldCompilerConditions(x.Body)
+			for j := range x.Catches {
+				x.Catches[j].Body = foldCompilerConditions(x.Catches[j].Body)
+			}
+			x.Finally = foldCompilerConditions(x.Finally)
+			out = append(out, x)
+		default:
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func isUndefinedLiteral(e Expr) bool {
+	c, ok := e.(*Const)
+	return ok && c.Text == "undefined"
+}
+
+// isCompilerPendingThrow matches: if (undefined != undefined) throw undefined;
+// and the single-variable spelling produced when the pending sentinel was
+// materialized as a local.
+func isCompilerPendingThrow(x *If) bool {
+	if x == nil || len(x.Else) != 0 || len(x.Then) != 1 {
+		return false
+	}
+	th, ok := x.Then[0].(*Throw)
+	if !ok || th.Value == nil {
+		return false
+	}
+	b, ok := x.Cond.(*Bin)
+	if !ok || (b.Op != "!=" && b.Op != "!==") {
+		return false
+	}
+	if isUndefinedLiteral(b.L) && isUndefinedLiteral(b.R) {
+		return isUndefinedLiteral(th.Value) || th.Value == nil
+	}
+	return false
+}
+
+// isCompilerPendingThrowAfter matches the staged guard:
+//
+//	v = undefined;
+//	if (undefined != v) throw v;
+//
+// where prev assigns the same undefined sentinel the guard rethrows.
+func isCompilerPendingThrowAfter(prev Stmt, x *If) bool {
+	if x == nil || len(x.Else) != 0 || len(x.Then) != 1 {
+		return false
+	}
+	th, ok := x.Then[0].(*Throw)
+	if !ok || th.Value == nil {
+		return false
+	}
+	b, ok := x.Cond.(*Bin)
+	if !ok || (b.Op != "!=" && b.Op != "!==") {
+		return false
+	}
+	var guard string
+	switch v := th.Value.(type) {
+	case *Var:
+		guard = v.Name
+	default:
+		return false
+	}
+	var name string
+	var val Expr
+	switch a := prev.(type) {
+	case *Let:
+		name, val = a.Name, a.Value
+	case *Assign:
+		if v, ok := a.Target.(*Var); ok {
+			name, val = v.Name, a.Value
+		}
+	}
+	if name == "" || name != guard || !isUndefinedLiteral(val) {
+		return false
+	}
+	lv, lok := b.L.(*Var)
+	rv, rok := b.R.(*Var)
+	if lok && lv.Name == name && isUndefinedLiteral(b.R) {
+		return true
+	}
+	if rok && rv.Name == name && isUndefinedLiteral(b.L) {
+		return true
+	}
+	return false
+}

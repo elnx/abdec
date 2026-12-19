@@ -655,6 +655,76 @@ func isIteratorCloseGuard(cond Expr) bool {
 	return strings.Contains(exprString(cond), ".return")
 }
 
+// materializeLinearJoin commits live registers whose current symbolic
+// expression is not yet bound to their canonical name when the linear walk
+// falls into a block that another path already jumps to with a label. The
+// assignment is emitted before the block's label, so the jumping paths keep
+// their own value while the fallthrough path materializes its edge value.
+func (d *dctx) materializeLinearJoin(i int) {
+	if d == nil || d.cfg == nil || i < 0 || i >= len(d.cfg.blocks) {
+		return
+	}
+	if !d.needsLabel(i) || d.emitted[i] || !d.cfg.reachable[i] {
+		return
+	}
+	preds := 0
+	for _, p := range d.cfg.blocks[i].pred {
+		if p >= 0 && p < len(d.cfg.blocks) && d.cfg.reachable[p] {
+			preds++
+		}
+	}
+	if preds < 2 {
+		return
+	}
+	other := d.entryEnv[i]
+	if other == nil {
+		return
+	}
+	model := d.liveness()
+	in := model.liveIn(i)
+	n := model.regCount()
+	var regs map[uint32]bool
+	for r, cur := range d.env.reg {
+		if cur == nil {
+			continue
+		}
+		if int(r) < n && !in.liveReg(r) {
+			continue
+		}
+		name := d.activeRegName(r)
+		if isVar(cur, name) {
+			continue
+		}
+		// Materialize a literal edge value only when another incoming edge
+		// supplies a different value. If every edge carries the same constant,
+		// keeping the constant preserves constant-condition recovery and
+		// compiler completion guards; differing edges need a phi variable.
+		if _, ok := cur.(*Const); !ok {
+			continue
+		}
+		prev, ok := other.reg[r]
+		if !ok || exprEqual(prev, cur) {
+			continue
+		}
+		// A symbolic object expression on the other edge (for example a
+		// property load that was written back before a forward exit) is the
+		// shape that needs a phi variable. Plain variables, raws and constants
+		// already have a stable binding and materializing them here only
+		// obscures dead compiler guards.
+		switch prev.(type) {
+		case *Var, *Raw, *Const:
+			continue
+		}
+		if regs == nil {
+			regs = map[uint32]bool{}
+		}
+		regs[r] = true
+	}
+	if len(regs) > 0 {
+		d.materialize(regs)
+	}
+}
+
 // materializeExitRegs commits registers written by the conditional block into
 // their canonical variables. A forward guard leaves before the fallthrough
 // walk; keeping the writeback local to the branch block preserves its register

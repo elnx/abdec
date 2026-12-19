@@ -200,3 +200,40 @@ func TestSubstStmtDescendsIntoDoWhile(t *testing.T) {
 		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
 	}
 }
+
+func TestFoldCompilerPendingThrowGuards(t *testing.T) {
+	stmts := []Stmt{
+		&If{Cond: &Bin{Op: "!=", L: undefinedExpr(), R: undefinedExpr()}, Then: []Stmt{&Throw{Value: undefinedExpr()}}},
+		&Assign{Target: varExpr("v9"), Value: undefinedExpr()},
+		&If{Cond: &Bin{Op: "!=", L: undefinedExpr(), R: varExpr("v9")}, Then: []Stmt{&Throw{Value: varExpr("v9")}}},
+		&Return{Value: varExpr("result")},
+	}
+	got := StmtsToString(foldCompilerConditions(stmts))
+	if strings.Contains(got, "undefined != ") || strings.Contains(got, "throw") {
+		t.Fatalf("compiler pending throw guard survived:\n%s", got)
+	}
+	if !strings.Contains(got, "return result;") {
+		t.Fatalf("live continuation was dropped:\n%s", got)
+	}
+	keep := &If{Cond: &Bin{Op: "!=", L: varExpr("pending"), R: undefinedExpr()}, Then: []Stmt{&Throw{Value: varExpr("pending")}}}
+	out := foldCompilerConditions([]Stmt{keep})
+	if len(out) != 1 {
+		t.Fatalf("runtime pending-exception guard was dropped:\n%s", StmtsToString(out))
+	}
+}
+
+func TestSimplifyBooleanRejectsConstantComparisonWrappers(t *testing.T) {
+	stmts := []Stmt{
+		&If{
+			Cond: &Bin{Op: "&&", L: &Bin{Op: "==", L: undefinedExpr(), R: undefinedExpr()}, R: varExpr("ready")},
+			Then: []Stmt{&ExprStmt{Value: &Call{Callee: varExpr("work")}}},
+		},
+	}
+	got := StmtsToString(simplifyBoolConditions(stmts))
+	if strings.Contains(got, "undefined == undefined") {
+		t.Fatalf("constant completion wrapper survived:\n%s", got)
+	}
+	if !strings.Contains(got, "if (ready) {") {
+		t.Fatalf("user condition was lost:\n%s", got)
+	}
+}

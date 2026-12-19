@@ -20,7 +20,7 @@ type shortCondTest struct {
 // short-circuit tests and emits the corresponding If. The normal emitter
 // still owns every other conditional shape.
 func (d *dctx) recoverShortCircuitCond(i, hi int, lp *loop, last isa.Inst) (int, bool) {
-	if d.cfg == nil || (lp != nil && anonymousLambdaMethod(d.m)) {
+	if d.cfg == nil {
 		return 0, false
 	}
 	blocks := d.cfg.blocks
@@ -567,7 +567,7 @@ func simplifyBoolConditions(stmts []Stmt) []Stmt {
 	for _, s := range stmts {
 		simplifyBoolStmt(s)
 	}
-	return stmts
+	return foldCompilerConditions(stmts)
 }
 
 func simplifyBoolStmt(s Stmt) {
@@ -674,7 +674,18 @@ func simplifyBoolCond(e Expr) Expr {
 		return &Ternary{Cond: cond, Then: then, Else: els}
 	case *Bin:
 		if x.Op == "&&" || x.Op == "||" {
-			return &Bin{Op: x.Op, L: simplifyBoolCond(x.L), R: simplifyBoolCond(x.R)}
+			l := simplifyBoolCond(x.L)
+			r := simplifyBoolCond(x.R)
+			if v, ok := evalConstExpr(l); ok {
+				if x.Op == "&&" && !v.truthy() {
+					return l
+				}
+				if x.Op == "||" && v.truthy() {
+					return l
+				}
+				return r
+			}
+			return &Bin{Op: x.Op, L: l, R: r}
 		}
 	}
 	return simplifyBoolValue(e)
