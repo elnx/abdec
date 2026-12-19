@@ -1710,6 +1710,7 @@ func (d *dctx) exec(in *isa.Inst) {
 		d.setAcc(varExpr("this"))
 	case "callruntime.supercallforwardallargs":
 		d.emit(&ExprStmt{Value: &Call{Callee: varExpr("super"), Args: []Expr{&Un{Op: "...", X: varExpr("arguments")}}}})
+		d.setAcc(varExpr("this"))
 	case "callruntime.istrue":
 		d.setAcc(&Un{Op: "!!", X: d.acc()})
 	case "callruntime.isfalse":

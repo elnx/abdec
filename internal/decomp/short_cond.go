@@ -59,12 +59,14 @@ func (d *dctx) recoverShortCircuitCond(i, hi int, lp *loop, last isa.Inst) (int,
 	if target1 < 0 || target2 < 0 || fall2 >= n {
 		return 0, false
 	}
-	// The block after the second test is the short-circuit success path. A
-	// conditional there is another test of the same chain, not a body.
+	// The block after the second test is normally the short-circuit success
+	// path, but a conditional there can be either another test in the same
+	// chain or a nested conditional body. A join lets the branch-set proof
+	// below distinguish them; only joinless early exits keep rejecting it.
+	fall2Cond := false
 	if next := blocks[fall2]; len(next.insts) > 0 {
-		if nl := next.insts[len(next.insts)-1]; nl.Insn != nil && nl.Insn.Jump && nl.Insn.Cond {
-			return 0, false
-		}
+		nl := next.insts[len(next.insts)-1]
+		fall2Cond = nl.Insn != nil && nl.Insn.Jump && nl.Insn.Cond
 	}
 	// Both tests must be forward branches; backward edges belong to loops.
 	if target1 <= i || target2 <= i {
@@ -159,6 +161,9 @@ func (d *dctx) recoverShortCircuitCond(i, hi int, lp *loop, last isa.Inst) (int,
 		return 0, false
 	}
 	useJoin := join > i && join <= hi && join < n
+	if fall2Cond && !useJoin {
+		return 0, false
+	}
 	if useJoin && (trueBlk > join || falseBlk > join) {
 		return 0, false
 	}

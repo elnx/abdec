@@ -105,12 +105,12 @@ func (l *irLifter) entryState(bi int, exits []*irState) (*irState, bool) {
 	live := model.liveIn(bi)
 	nregs := model.regCount()
 	out := &irState{regs: map[uint32]*irValue{}}
-	incoming := make([]*irValue, len(preds))
 	for r := range nregs {
 		reg := uint32(r)
 		if !live.liveReg(reg) {
 			continue
 		}
+		incoming := make([]*irValue, len(preds))
 		for k, p := range preds {
 			state := exits[p]
 			if state == nil {
@@ -125,6 +125,7 @@ func (l *irLifter) entryState(bi int, exits []*irState) (*irState, bool) {
 		out.regs[reg] = l.mergeValue(l.meth.Blocks[bi], reg, false, incoming)
 	}
 	if live.acc {
+		incoming := make([]*irValue, len(preds))
 		for k, p := range preds {
 			state := exits[p]
 			if state == nil {

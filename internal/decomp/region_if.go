@@ -246,12 +246,9 @@ func (d *dctx) regionIfLeavesOwned(r *region, lo, hi int) bool {
 				ok = false
 			}
 		case regionOpaque:
-			for _, blk := range x.blocks {
-				if blk < lo || blk >= hi || !d.cfg.reachable[blk] || d.emitted[blk] {
-					ok = false
-					return
-				}
-			}
+			// emitRegion cannot render an opaque fallback; claim the node
+			// only when every leaf is structured.
+			ok = false
 		}
 	})
 	return ok

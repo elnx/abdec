@@ -1298,6 +1298,7 @@ func (l *irLifter) liftRuntime(in *isa.Inst, m string) bool {
 		l.acc = l.conversion("String", l.acc)
 	case "callruntime.supercallforwardallargs":
 		l.effectExpr(&Call{Callee: varExpr("super"), Args: []Expr{&Un{Op: "...", X: varExpr("arguments")}}})
+		l.acc = l.constValue(varExpr("this"))
 	case "callruntime.ldlazymodulevar", "callruntime.wideldlazymodulevar":
 		l.acc = l.constValue(varExpr(l.d.moduleImportName(firstImm(in), true)))
 	case "callruntime.ldlazysendablemodulevar", "callruntime.wideldlazysendablemodulevar":
