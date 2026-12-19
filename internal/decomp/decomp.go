@@ -125,6 +125,11 @@ type dctx struct {
 	// join that the enclosing walk or an exception region owns. See
 	// ownedByEnclosingRange.
 	ranges []emitRangeSpan
+	// allowTerminalExit lets a cross-edge region arm structure a conditional
+	// jump to a terminal block outside its range as an inline early exit. The
+	// region arm owns that edge; the generic fallback keeps terminal targets on
+	// the diagnostic path so iterator-close and rethrow recovery can see them.
+	allowTerminalExit bool
 
 	// switchPlanHi carries the enclosing protected-range end into a split
 	// emitTryBody subrange so switch dispatch chains that cross a nested try
@@ -760,6 +765,21 @@ func (d *dctx) emitConditional(b *block, i, hi int, lp *loop, last isa.Inst) int
 		keepGeneratorMode = keep
 		return normal
 	}
+	// A conditional branch that leaves the current emission range to a plain
+	// terminal block can be rendered as an inline early return/throw. The
+	// terminal block is not consumed: the enclosing walk still emits it at its
+	// own position for every other path that reaches it.
+	if d.allowTerminalExit && t > hi && t < len(d.cfg.blocks) && f == i+1 && f <= hi &&
+		!d.emitted[t] && d.cfg.reachable[t] && d.immediateTerminal(t) {
+		_, isTry := d.cfg.tryAt[t]
+		_, isHandler := d.cfg.handlerAt[t]
+		if !isTry && !isHandler {
+			body := d.capture(func() { d.emitBlock(d.cfg.blocks[t], false) })
+			d.emit(&If{Cond: cond, Then: body})
+			d.setAcc(undefinedExpr())
+			return f
+		}
+	}
 	// Loop exit / break handling.
 	if lp != nil {
 		tOut := t < lp.header || t >= lp.end
@@ -853,11 +873,20 @@ func (d *dctx) emitConditional(b *block, i, hi int, lp *loop, last isa.Inst) int
 		d.emitExplicitConditional(cond, t, f)
 		return -1
 	}
+	if next, ok := d.emitSharedTargetArm(cond, i, t, f, join, hi, lp); ok {
+		return next
+	}
 	// Materialize branch-written registers and the accumulator.
 	lo := min4(i+1, t, f, join)
 	hii := max4(i+1, t, f, join)
 	regs := d.cfg.writtenRegs(lo, hii)
-	d.materialize(regs)
+	if anonymousLambdaMethod(d.m) {
+		d.materialize(regs)
+	} else {
+		subst := d.materializeSubst(regs)
+		cond = replaceExprMap(cond, subst)
+		d.env.acc = replaceExprMap(d.env.acc, subst)
+	}
 	// The pre-branch materialization above stays complete: an arm may read a
 	// register that is dead after the join. Only registers the join still
 	// observes need an arm writeback.
@@ -875,14 +904,14 @@ func (d *dctx) emitConditional(b *block, i, hi int, lp *loop, last isa.Inst) int
 
 	var thenStmts, elseStmts []Stmt
 	if t == join {
-		thenStmts = d.captureBranch(writeback, accName, base, func() { d.emitRange(f, join, lp) })
+		thenStmts = d.captureArm(writeback, accName, base, f, join, lp)
 		d.emit(&If{Cond: negate(cond), Then: thenStmts})
 	} else if f == join {
-		thenStmts = d.captureBranch(writeback, accName, base, func() { d.emitRange(t, join, lp) })
+		thenStmts = d.captureArm(writeback, accName, base, t, join, lp)
 		d.emit(&If{Cond: cond, Then: thenStmts})
 	} else {
-		thenStmts = d.captureBranch(writeback, accName, base, func() { d.emitRange(t, join, lp) })
-		elseStmts = d.captureBranch(writeback, accName, base, func() { d.emitRange(f, join, lp) })
+		thenStmts = d.captureArm(writeback, accName, base, t, join, lp)
+		elseStmts = d.captureArm(writeback, accName, base, f, join, lp)
 		d.emit(&If{Cond: cond, Then: thenStmts, Else: elseStmts})
 	}
 	// Every written register keeps its canonical name so a later read never
@@ -939,6 +968,172 @@ func (d *dctx) take() []Stmt {
 	s := d.stmts
 	d.stmts = nil
 	return s
+}
+
+// armBlockSet returns the blocks in [start, stop) reachable from start via
+// normal CFG edges without leaving that range. A conditional arm must not
+// linearly emit blocks that belong only to the other arm, so the caller hides
+// blocks outside this set while emitting the arm. A start that is already the
+// stop boundary, unreachable, or out of range yields a nil set meaning there
+// is no arm body to emit.
+func (d *dctx) armBlockSet(start, stop int) map[int]bool {
+	blocks := d.cfg.blocks
+	if start < 0 || start >= len(blocks) || stop > len(blocks) || start >= stop || !d.cfg.reachable[start] {
+		return nil
+	}
+	set := map[int]bool{}
+	stack := []int{start}
+	for len(stack) > 0 {
+		x := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if x < start || x >= stop || !d.cfg.reachable[x] || set[x] {
+			continue
+		}
+		set[x] = true
+		for _, s := range blocks[x].succ {
+			if s >= start && s < stop {
+				stack = append(stack, s)
+			}
+		}
+		for _, s := range d.cfg.exceptionSuccessors(x) {
+			if s >= start && s < stop {
+				stack = append(stack, s)
+			}
+		}
+	}
+	if !set[start] {
+		return nil
+	}
+	return set
+}
+
+// armCrossesInto reports whether the arm starting at start reaches any block
+// in [thenLo, join) before leaving the current range. A true result means the
+// target arm is a shared continuation rather than an exclusive then-branch.
+func (d *dctx) armCrossesInto(start, thenLo, join int) bool {
+	blocks := d.cfg.blocks
+	if start < 0 || start >= len(blocks) || thenLo <= start || join > len(blocks) || thenLo >= join {
+		return false
+	}
+	seen := map[int]bool{}
+	stack := []int{start}
+	for len(stack) > 0 {
+		x := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if x < start || x >= join || !d.cfg.reachable[x] || seen[x] {
+			continue
+		}
+		seen[x] = true
+		for _, s := range blocks[x].succ {
+			if s >= thenLo && s < join {
+				return true
+			}
+			if s >= start && s < thenLo {
+				stack = append(stack, s)
+			}
+		}
+	}
+	return false
+}
+
+// emitSharedTargetArm emits the fallthrough arm of a conditional whose target
+// t is shared with that arm: the branch taken edge lands on t, and the
+// fallthrough arm can also reach t. The guard covers only [f,t); the enclosing
+// walk resumes at t so the shared continuation is emitted once with the merged
+// environment. It returns false when the shape is not this shared-target form.
+func (d *dctx) emitSharedTargetArm(cond Expr, i, t, f, join, hi int, lp *loop) (int, bool) {
+	// Anonymous compiler lambdas are matched by later ArkUI and closure
+	// recovery passes on their exact emitted shape; keep their shared-target
+	// branch structure unchanged and let the regular conditional emitter own it.
+	if anonymousLambdaMethod(d.m) {
+		return 0, false
+	}
+	if f != i+1 || t <= f || t >= join || join > hi || t >= len(d.cfg.blocks) {
+		return 0, false
+	}
+	if !d.cfg.reachable[t] || d.emitted[t] {
+		return 0, false
+	}
+	if _, ok := d.cfg.tryAt[t]; ok {
+		return 0, false
+	}
+	if _, ok := d.cfg.handlerAt[t]; ok {
+		return 0, false
+	}
+	if !d.armCrossesInto(f, t, join) {
+		return 0, false
+	}
+	regs := d.cfg.writtenRegs(f, t)
+	subst := d.materializeSubst(regs)
+	cond = replaceExprMap(cond, subst)
+	d.env.acc = replaceExprMap(d.env.acc, subst)
+	writeback := d.liveRegsAt(t, regs)
+	accName := ""
+	if d.accLiveAt(t) {
+		accName = fmt.Sprintf("$acc%d", d.tempN)
+		d.tempN++
+		d.setLet(accName, d.acc())
+	}
+	base := d.env.clone()
+	if accName != "" {
+		base.acc = varExpr(accName)
+	}
+	savedTerm := d.allowTerminalExit
+	d.allowTerminalExit = true
+	body := d.captureArm(writeback, accName, base, f, t, lp)
+	d.allowTerminalExit = savedTerm
+	if len(body) > 0 {
+		d.emit(&If{Cond: negate(cond), Then: body})
+	}
+	for rr := range regs {
+		name := d.regName(rr)
+		if base.names != nil && base.names[rr] != "" {
+			name = base.names[rr]
+		}
+		d.declare(name)
+		d.env.reg[rr] = varExpr(name)
+		if d.env.names == nil {
+			d.env.names = map[uint32]string{}
+		}
+		d.env.names[rr] = name
+	}
+	if accName != "" {
+		d.env.acc = varExpr(accName)
+	} else {
+		d.setAcc(undefinedExpr())
+	}
+	return t, true
+}
+
+// captureArm emits one structured conditional arm from start to stop. Blocks
+// in the range that are unreachable from start belong to the sibling arm or a
+// later construct, so they are hidden for the duration of the capture instead
+// of being emitted with this arm's environment.
+func (d *dctx) captureArm(regs map[uint32]bool, accName string, base *env, start, stop int, lp *loop) []Stmt {
+	set := d.armBlockSet(start, stop)
+	return d.captureBranch(regs, accName, base, func() {
+		if set == nil {
+			return
+		}
+		if anonymousLambdaMethod(d.m) {
+			d.emitRange(start, stop, lp)
+			return
+		}
+		var hidden []int
+		for x := start; x < stop && x < len(d.cfg.blocks); x++ {
+			if set[x] || d.emitted[x] {
+				continue
+			}
+			d.emitted[x] = true
+			hidden = append(hidden, x)
+		}
+		defer func() {
+			for _, x := range hidden {
+				d.emitted[x] = false
+			}
+		}()
+		d.emitRange(start, stop, lp)
+	})
 }
 
 // captureBranch emits one arm of a conditional from a cloned base environment
@@ -1010,6 +1205,202 @@ func (d *dctx) materialize(regs map[uint32]bool) {
 		}
 		d.env.names[r] = name
 	}
+}
+
+// materializeSubst canonicalizes the listed registers into their source names
+// and returns a map from the expression that was stored in a register to the
+// canonical variable that now holds it. A branch condition built before
+// materialization can be rewritten with the map so it reads the new value
+// instead of an expression that aliases the overwritten variable name.
+func (d *dctx) materializeSubst(regs map[uint32]bool) map[Expr]Expr {
+	var list []int
+	for r := range regs {
+		list = append(list, int(r))
+	}
+	sort.Ints(list)
+	var subst map[Expr]Expr
+	for _, rr := range list {
+		r := uint32(rr)
+		name := d.activeRegName(r)
+		cur, ok := d.env.reg[r]
+		if ok {
+			if v, isVar := cur.(*Var); isVar && v.Name == name {
+				d.declare(name)
+				if d.env.names == nil {
+					d.env.names = map[uint32]string{}
+				}
+				d.env.names[r] = name
+				continue
+			}
+			d.setLet(name, cur)
+			if cur != nil {
+				if subst == nil {
+					subst = map[Expr]Expr{}
+				}
+				subst[cur] = varExpr(name)
+			}
+		} else {
+			if !d.decls[name] {
+				d.setLet(name, nil)
+			}
+		}
+		d.env.reg[r] = varExpr(name)
+		if d.env.names == nil {
+			d.env.names = map[uint32]string{}
+		}
+		d.env.names[r] = name
+	}
+	return subst
+}
+
+// replaceExprMap returns a copy of e with the materialization substitutions
+// applied. It never mutates e in place: the same expression nodes may already
+// be referenced by emitted statements, so in-place rewriting would change
+// earlier output when a register is materialized later.
+func replaceExprMap(e Expr, subst map[Expr]Expr) Expr {
+	if e == nil || len(subst) == 0 {
+		return e
+	}
+	if repl, ok := subst[e]; ok {
+		return repl
+	}
+	switch x := e.(type) {
+	case *Const, *Var, *Raw, *Arrow:
+		return e
+	case *Prop:
+		obj := replaceExprMap(x.Obj, subst)
+		if obj == x.Obj {
+			return e
+		}
+		cp := *x
+		cp.Obj = obj
+		return &cp
+	case *Index:
+		obj := replaceExprMap(x.Obj, subst)
+		idx := replaceExprMap(x.Idx, subst)
+		if obj == x.Obj && idx == x.Idx {
+			return e
+		}
+		cp := *x
+		cp.Obj, cp.Idx = obj, idx
+		return &cp
+	case *Call:
+		callee := replaceExprMap(x.Callee, subst)
+		args, changed := replaceExprSlice(x.Args, subst)
+		if callee == x.Callee && !changed {
+			return e
+		}
+		cp := *x
+		cp.Callee, cp.Args = callee, args
+		return &cp
+	case *New:
+		callee := replaceExprMap(x.Callee, subst)
+		args, changed := replaceExprSlice(x.Args, subst)
+		if callee == x.Callee && !changed {
+			return e
+		}
+		cp := *x
+		cp.Callee, cp.Args = callee, args
+		return &cp
+	case *Bin:
+		l := replaceExprMap(x.L, subst)
+		r := replaceExprMap(x.R, subst)
+		if l == x.L && r == x.R {
+			return e
+		}
+		cp := *x
+		cp.L, cp.R = l, r
+		return &cp
+	case *Un:
+		inner := replaceExprMap(x.X, subst)
+		if inner == x.X {
+			return e
+		}
+		cp := *x
+		cp.X = inner
+		return &cp
+	case *Ternary:
+		cond := replaceExprMap(x.Cond, subst)
+		then := replaceExprMap(x.Then, subst)
+		els := replaceExprMap(x.Else, subst)
+		if cond == x.Cond && then == x.Then && els == x.Else {
+			return e
+		}
+		cp := *x
+		cp.Cond, cp.Then, cp.Else = cond, then, els
+		return &cp
+	case *ObjectLit:
+		fields := make([]ObjectField, len(x.Fields))
+		changed := false
+		for i, f := range x.Fields {
+			fields[i] = f
+			if v := replaceExprMap(f.Value, subst); v != f.Value {
+				fields[i].Value = v
+				changed = true
+			}
+		}
+		if !changed {
+			return e
+		}
+		cp := *x
+		cp.Fields = fields
+		return &cp
+	case *ArrayLit:
+		elems, changed := replaceExprSlice(x.Elems, subst)
+		if !changed {
+			return e
+		}
+		cp := *x
+		cp.Elems = elems
+		return &cp
+	case *Await:
+		inner := replaceExprMap(x.X, subst)
+		if inner == x.X {
+			return e
+		}
+		cp := *x
+		cp.X = inner
+		return &cp
+	case *Cast:
+		inner := replaceExprMap(x.X, subst)
+		if inner == x.X {
+			return e
+		}
+		cp := *x
+		cp.X = inner
+		return &cp
+	case *ProtocolExpr:
+		target := replaceExprMap(x.Target, subst)
+		if target == x.Target {
+			return e
+		}
+		cp := *x
+		cp.Target = target
+		return &cp
+	}
+	return e
+}
+
+func replaceExprSlice(elems []Expr, subst map[Expr]Expr) ([]Expr, bool) {
+	var out []Expr
+	for i, el := range elems {
+		next := replaceExprMap(el, subst)
+		if next == el {
+			if out != nil {
+				out[i] = next
+			}
+			continue
+		}
+		if out == nil {
+			out = make([]Expr, len(elems))
+			copy(out, elems)
+		}
+		out[i] = next
+	}
+	if out == nil {
+		return elems, false
+	}
+	return out, true
 }
 
 // splitLoopCondition turns the common while(true) shape

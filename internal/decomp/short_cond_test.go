@@ -356,3 +356,29 @@ func TestSimplifyBoolConditions(t *testing.T) {
 		})
 	}
 }
+
+// TestShortCondTrailingNonAccInstruction keeps a test operand intact when the
+// compiler inserts bookkeeping instructions that leave the accumulator
+// unchanged before the conditional jump (for example generator resume moves).
+func TestShortCondTrailingNonAccInstruction(t *testing.T) {
+	mov := isa.Inst{
+		Insn: shortCondTable["mov"],
+		Values: []isa.Value{
+			{Kind: isa.Reg, Reg: 4},
+			{Kind: isa.Reg, Reg: 0},
+		},
+	}
+	insts := [][]isa.Inst{
+		{shortCondLda(0), shortCondJump("jeqz", 3)},
+		{shortCondLda(1), mov, shortCondJump("jeqz", 3)},
+		{shortCondLdai(1), shortCondSta(3), shortCondJmp(4)},
+		{shortCondLdai(2), shortCondSta(3), shortCondJmp(4)},
+		{shortCondLda(3), shortCondReturn()},
+	}
+	d := shortCondTestContext(t, insts, [][]int{{3, 1}, {3, 2}, {4}, {4}, {}})
+	d.emitRange(0, len(insts), nil)
+	got := StmtsToString(d.stmts)
+	if !strings.Contains(got, "if (v0 && v1)") {
+		t.Fatalf("trailing non-accumulator move blocked short-circuit recovery:\n%s", got)
+	}
+}

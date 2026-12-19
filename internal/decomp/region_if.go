@@ -39,6 +39,12 @@ func (d *dctx) emitRegionIf(r *region, i, hi int, lp *loop) (int, bool) {
 		return r.join, true
 	}
 
+	// A fallthrough arm that can reach the target arm means the target is a
+	// shared continuation, not an exclusive then-branch.
+	if next, ok := d.emitSharedTargetArm(cond, i, t, f, r.join, hi, lp); ok {
+		return next, true
+	}
+
 	// Materialize branch-written registers and the accumulator exactly like
 	// emitConditional, then capture each arm from the same base state. The
 	// materialization stays complete, while only registers the join still

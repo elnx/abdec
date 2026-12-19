@@ -18,7 +18,7 @@ type shortCondTest struct {
 // short-circuit tests and emits the corresponding If. The normal emitter
 // still owns every other conditional shape.
 func (d *dctx) recoverShortCircuitCond(i, hi int, lp *loop, last isa.Inst) (int, bool) {
-	if d.cfg == nil || lp != nil {
+	if d.cfg == nil || (lp != nil && anonymousLambdaMethod(d.m)) {
 		return 0, false
 	}
 	blocks := d.cfg.blocks
@@ -32,15 +32,17 @@ func (d *dctx) recoverShortCircuitCond(i, hi int, lp *loop, last isa.Inst) (int,
 	if !d.cfg.reachable[i] || !d.cfg.reachable[i+1] {
 		return 0, false
 	}
-	// Never steal loop headers or protect-region entries.
+	// Never steal loop headers.
 	if d.cfg.loops[i] != nil || d.cfg.loops[i+1] != nil {
-		return 0, false
-	}
-	if _, ok := d.cfg.tryAt[i]; ok {
 		return 0, false
 	}
 	if _, ok := d.cfg.handlerAt[i]; ok {
 		return 0, false
+	}
+	if anonymousLambdaMethod(d.m) {
+		if _, ok := d.cfg.tryAt[i]; ok {
+			return 0, false
+		}
 	}
 
 	b1 := blocks[i]
@@ -168,6 +170,16 @@ func (d *dctx) recoverShortCircuitCond(i, hi int, lp *loop, last isa.Inst) (int,
 
 	cond := &Bin{Op: op, L: test1.operand, R: test2.operand}
 
+	// Inside a loop, only recover a condition whose outcomes stay within the
+	// current loop body. A guard that leaves the loop is owned by the loop
+	// emitter, which translates exits into break/continue.
+	if lp != nil {
+		if i == lp.header || trueBlk <= lp.header || trueBlk >= lp.end ||
+			falseBlk <= lp.header || falseBlk >= lp.end {
+			return 0, false
+		}
+	}
+
 	// Decide how the construct leaves the current range.
 	join := -1
 	if d.cfg.ipdom != nil {
@@ -177,6 +189,9 @@ func (d *dctx) recoverShortCircuitCond(i, hi int, lp *loop, last isa.Inst) (int,
 		return 0, false
 	}
 	useJoin := join > i && join <= hi && join < n
+	if lp != nil && (!useJoin || join >= lp.end) {
+		return 0, false
+	}
 	if fall2Cond && !useJoin {
 		return 0, false
 	}
@@ -228,9 +243,9 @@ func (d *dctx) recoverShortCircuitCond(i, hi int, lp *loop, last isa.Inst) (int,
 
 	var next int
 	if useJoin {
-		next = d.emitShortCondJoin(cond, trueBlk, falseBlk, join, i, trueSet, falseSet)
+		next = d.emitShortCondJoin(cond, trueBlk, falseBlk, join, i, trueSet, falseSet, lp)
 	} else {
-		next = d.emitShortCondExit(cond, trueBlk, falseBlk, trueTerm, falseTerm, i+1)
+		next = d.emitShortCondExit(cond, trueBlk, falseBlk, trueTerm, falseTerm, i+1, lp)
 	}
 	return next, true
 }
@@ -266,8 +281,10 @@ func (d *dctx) shortCondOperand(b *block, allowStmts bool) (shortCondTest, []Stm
 		if norm == "" || d.env.acc == nil {
 			return shortCondTest{}, nil, false
 		}
-	} else if last := body[len(body)-1].Insn; last == nil || (last.Acc != isa.AccOut && last.Acc != isa.AccInOut) {
-		return shortCondTest{}, nil, false
+	} else if anonymousLambdaMethod(d.m) {
+		if last := body[len(body)-1].Insn; last == nil || (last.Acc != isa.AccOut && last.Acc != isa.AccInOut) {
+			return shortCondTest{}, nil, false
+		}
 	}
 	prevInline := d.inlineCalls
 	d.inlineCalls = !allowStmts
@@ -305,11 +322,17 @@ func (d *dctx) shortCondOperand(b *block, allowStmts bool) (shortCondTest, []Stm
 }
 
 // emitShortCondJoin emits a two-outcome If whose branches meet at join.
-func (d *dctx) emitShortCondJoin(cond Expr, trueBlk, falseBlk, join, i int, trueSet, falseSet map[int]bool) int {
+func (d *dctx) emitShortCondJoin(cond Expr, trueBlk, falseBlk, join, i int, trueSet, falseSet map[int]bool, lp *loop) int {
 	lo := min(trueBlk, min(falseBlk, join))
 	hii := max(join, max(trueBlk, falseBlk))
 	regs := d.cfg.writtenRegs(lo, hii)
-	d.materialize(regs)
+	if anonymousLambdaMethod(d.m) {
+		d.materialize(regs)
+	} else {
+		subst := d.materializeSubst(regs)
+		cond = replaceExprMap(cond, subst)
+		d.env.acc = replaceExprMap(d.env.acc, subst)
+	}
 	accName := fmt.Sprintf("$acc%d", d.tempN)
 	d.tempN++
 	d.setLet(accName, d.acc())
@@ -318,14 +341,14 @@ func (d *dctx) emitShortCondJoin(cond Expr, trueBlk, falseBlk, join, i int, true
 
 	switch {
 	case trueBlk == join:
-		d.emit(&If{Cond: negate(cond), Then: d.shortCondBranchBody(falseBlk, join, falseSet, base, regs, accName)})
+		d.emit(&If{Cond: negate(cond), Then: d.shortCondBranchBody(falseBlk, join, falseSet, base, regs, accName, lp)})
 	case falseBlk == join:
-		d.emit(&If{Cond: cond, Then: d.shortCondBranchBody(trueBlk, join, trueSet, base, regs, accName)})
+		d.emit(&If{Cond: cond, Then: d.shortCondBranchBody(trueBlk, join, trueSet, base, regs, accName, lp)})
 	default:
 		d.emit(&If{
 			Cond: cond,
-			Then: d.shortCondBranchBody(trueBlk, join, trueSet, base, regs, accName),
-			Else: d.shortCondBranchBody(falseBlk, join, falseSet, base, regs, accName),
+			Then: d.shortCondBranchBody(trueBlk, join, trueSet, base, regs, accName, lp),
+			Else: d.shortCondBranchBody(falseBlk, join, falseSet, base, regs, accName, lp),
 		})
 	}
 	for _, r := range scope(regs) {
@@ -358,7 +381,8 @@ func (d *dctx) shortCondBranchSet(start, other, stop int) (map[int]bool, bool) {
 			continue
 		}
 		seen[x] = true
-		for _, s := range blocks[x].succ {
+		succ := append(append([]int(nil), blocks[x].succ...), d.cfg.exceptionSuccessors(x)...)
+		for _, s := range succ {
 			if s == stop {
 				continue
 			}
@@ -380,7 +404,7 @@ func (d *dctx) shortCondBranchSet(start, other, stop int) (map[int]bool, bool) {
 // shortCondBranchBody emits one side of a joined conditional. Blocks that do
 // not belong to the branch are hidden from emitRange so a linear scan cannot
 // leak the other arm into this body.
-func (d *dctx) shortCondBranchBody(start, stop int, set map[int]bool, base *env, regs map[uint32]bool, accName string) []Stmt {
+func (d *dctx) shortCondBranchBody(start, stop int, set map[int]bool, base *env, regs map[uint32]bool, accName string, lp *loop) []Stmt {
 	saved := d.env
 	d.env = base.clone()
 	var forced []int
@@ -391,7 +415,7 @@ func (d *dctx) shortCondBranchBody(start, stop int, set map[int]bool, base *env,
 		d.emitted[x] = true
 		forced = append(forced, x)
 	}
-	out := d.capture(func() { d.emitRange(start, stop, nil) })
+	out := d.capture(func() { d.emitRange(start, stop, lp) })
 	if !endsTerminal(out) {
 		for _, r := range scope(regs) {
 			name := d.regName(r)
@@ -415,11 +439,11 @@ func (d *dctx) shortCondBranchBody(start, stop int, set map[int]bool, base *env,
 // emitShortCondExit emits a joinless construct: either both outcomes are
 // terminal and become Then/Else, or the terminal side becomes an early exit
 // and the other side is the continuation.
-func (d *dctx) emitShortCondExit(cond Expr, trueBlk, falseBlk int, trueTerm, falseTerm bool, minNext int) int {
+func (d *dctx) emitShortCondExit(cond Expr, trueBlk, falseBlk int, trueTerm, falseTerm bool, minNext int, lp *loop) int {
 	body := func(start int) []Stmt {
 		saved := d.env
 		d.env = d.env.clone()
-		out := d.capture(func() { d.emitRange(start, start+1, nil) })
+		out := d.capture(func() { d.emitRange(start, start+1, lp) })
 		d.env = saved
 		return out
 	}
