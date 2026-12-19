@@ -299,6 +299,20 @@ func (s *auditSession) result() ([]AuditWarning, AuditWarningCounts) {
 	return s.warnings, s.counts
 }
 
+// offsetAuditWarningLines shifts body-relative warning lines by the number of
+// newlines already present in the final file builder. Zero lines remain zero,
+// meaning the warning is attributed only to its method.
+func offsetAuditWarningLines(warnings []AuditWarning, offset int) {
+	if offset <= 0 {
+		return
+	}
+	for i := range warnings {
+		if warnings[i].Line > 0 {
+			warnings[i].Line += offset
+		}
+	}
+}
+
 // selectAuditWarnings builds the bounded, deterministic per-ABC detail sample
 // from the per-file samples. All candidates are ordered by file, method and
 // line before per-kind quotas are applied, so no noisy kind can starve the
@@ -944,17 +958,11 @@ func (a *auditAnalyzer) reportEmptyIfBranch(x *If) {
 	if x == nil {
 		return
 	}
-	emptyThen := len(x.Then) == 0
-	// A nil Else slice means the statement has no else clause; only an
-	// explicitly present empty else block is suspicious.
-	emptyElse := x.Else != nil && len(x.Else) == 0
-	switch {
-	case emptyThen && emptyElse:
-		a.add(AuditEmptyIfBranch, "if has empty then and else branches: "+exprString(x.Cond))
-	case emptyThen:
+	// Only an empty then branch renders as a visibly empty block. A nil or
+	// empty Else slice is how ordinary if-without-else statements are stored
+	// (the renderer omits an absent else), so it is not suspicious.
+	if len(x.Then) == 0 {
 		a.add(AuditEmptyIfBranch, "if has empty then branch: "+exprString(x.Cond))
-	case emptyElse:
-		a.add(AuditEmptyIfBranch, "if has empty else branch: "+exprString(x.Cond))
 	}
 }
 

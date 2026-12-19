@@ -459,15 +459,12 @@ func TestAuditSemanticShapes(t *testing.T) {
 			wantDetail: "empty then branch",
 		},
 		{
-			name: "explicit empty else branch",
+			name: "explicit empty else branch of nonempty if",
 			stmts: []Stmt{&If{
 				Cond: flag(),
 				Then: []Stmt{&Return{Value: intExpr(1)}},
 				Else: []Stmt{},
 			}},
-			wantKind:   AuditEmptyIfBranch,
-			wantCount:  1,
-			wantDetail: "empty else branch",
 		},
 		{
 			name: "normal if without else",

@@ -624,6 +624,7 @@ func buildGroup(f *abc.File, g *sourceGroup, abcName string, workers int) groupB
 		b.WriteByte('\n')
 	}
 	b.WriteString(renderModuleVars(f, g.classes, cache))
+	bodyLineOffset := strings.Count(b.String(), "\n")
 	b.WriteString(body.String())
 	for _, line := range renderModuleExportLines(g.path, stripInlineModuleExports(exports, inlineExports)) {
 		b.WriteString(line)
@@ -632,6 +633,7 @@ func buildGroup(f *abc.File, g *sourceGroup, abcName string, workers int) groupB
 	st.unsupportedComments, st.unknownOpcodeComments = countGeneratedDiagnostics(body.String())
 	if cache.audit != nil {
 		st.auditWarnings, st.auditCounts = cache.audit.result()
+		offsetAuditWarningLines(st.auditWarnings, bodyLineOffset)
 		if st.unsupportedComments > st.auditCounts.UnsupportedOpcode {
 			st.auditCounts.UnsupportedOpcode = st.unsupportedComments
 		}
