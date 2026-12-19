@@ -1142,6 +1142,43 @@ func arkuiNegateExpr(e Expr) Expr {
 	return &Un{Op: "!", X: e}
 }
 
+// stripArkUIParameterAliases removes compiler-emitted local copies of the
+// item-builder parameter (for example `item = _item;` after debug-name
+// rewriting) that precede the component statements. The builder body's free
+// references to the alias become the reconstructed arrow parameter, so keeping
+// the copy would make the sequence parser reject an otherwise normal ForEach
+// item builder.
+func stripArkUIParameterAliases(stmts []Stmt, w bodyRewrite) []Stmt {
+	if len(stmts) == 0 || len(w.params) == 0 {
+		return stmts
+	}
+	params := make(map[string]bool, len(w.params))
+	for _, p := range w.params {
+		if p.name != "" {
+			params[p.name] = true
+		}
+	}
+	if len(params) == 0 {
+		return stmts
+	}
+	for len(stmts) > 0 {
+		a, ok := stmts[0].(*Assign)
+		if !ok {
+			break
+		}
+		target, ok := a.Target.(*Var)
+		if !ok {
+			break
+		}
+		value, ok := a.Value.(*Var)
+		if !ok || target.Name == "" || target.Name == value.Name || !params[value.Name] {
+			break
+		}
+		stmts = stmts[1:]
+	}
+	return stmts
+}
+
 // parseArkUIForEachNode reconstructs a ForEach call. The component builder
 // lambda carries ForEach.create() plus forEachUpdateFunction(elmtId, array,
 // itemGenerator, keyGenerator, ...), and the item generator is either a
@@ -1237,10 +1274,11 @@ func parseArkUIForEachNode(ctx *arkuiBuildCtx, lm *abc.Method, comp string) (*ar
 		return nil, false
 	}
 	ctx.mark(itemM)
-	is, _, ok := renderedStmtsFor(ctx.f, itemM, ctx.cache)
+	is, rewrite, ok := renderedStmtsFor(ctx.f, itemM, ctx.cache)
 	if !ok {
 		return nil, false
 	}
+	is = stripArkUIParameterAliases(is, rewrite)
 	if renames := captureReceiverRenames(is, ctx.recv); len(renames) > 0 {
 		is = renameStmts(is, renames)
 	}

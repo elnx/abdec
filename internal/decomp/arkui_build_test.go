@@ -404,6 +404,29 @@ func arkuiCallStmt(recv, method string, args ...Expr) Stmt {
 	}}
 }
 
+func TestStripArkUIParameterAliases(t *testing.T) {
+	observe := arkuiCmpObserve("$lambda_11", "Text")
+	stmts := []Stmt{
+		&Assign{Target: varExpr("item"), Value: varExpr("_item")},
+		&Assign{Target: varExpr("other"), Value: varExpr("_item")},
+		observe,
+	}
+	w := bodyRewrite{realParams: true, params: []argLocalParam{{name: "_item"}}}
+	got := stripArkUIParameterAliases(stmts, w)
+	if len(got) != 1 || got[0] != observe {
+		t.Fatalf("parameter aliases were not stripped: %s", StmtsToString(got))
+	}
+	// An assignment from a non-parameter variable is source logic, not a
+	// compiler alias, and must stay intact.
+	kept := []Stmt{
+		&Assign{Target: varExpr("item"), Value: varExpr("source")},
+		observe,
+	}
+	if got := stripArkUIParameterAliases(kept, w); len(got) != len(kept) {
+		t.Fatalf("non-parameter assignment was stripped: %s", StmtsToString(got))
+	}
+}
+
 func TestArkUIBuildFoldsNestedConditionalChain(t *testing.T) {
 	initial := &abc.Method{ID: 0x41, Name: "initialRender"}
 	text := &abc.Method{ID: 0x42, Name: "$lambda_3"}
