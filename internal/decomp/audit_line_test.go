@@ -20,7 +20,7 @@ func TestOffsetAuditWarningLines(t *testing.T) {
 }
 
 func TestAuditWarningLinesMatchFinalOutput(t *testing.T) {
-	data, err := os.ReadFile("../../testdata/closure.abc")
+	data, err := os.ReadFile("../../testdata/opcodes_generator.abc")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -28,7 +28,7 @@ func TestAuditWarningLinesMatchFinalOutput(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	files, stats, _ := BuildProjectWithWorkers(f, "closure.abc", "entry", 1)
+	files, stats, _ := BuildProjectWithWorkers(f, "opcodes_generator.abc", "entry", 1)
 	if len(files) == 0 || len(stats.AuditWarnings) == 0 {
 		t.Fatalf("fixture produced no audit warnings: files=%d warnings=%+v", len(files), stats.AuditWarnings)
 	}
@@ -36,13 +36,13 @@ func TestAuditWarningLinesMatchFinalOutput(t *testing.T) {
 	for _, sf := range files {
 		linesByPath[sf.Path] = strings.Split(string(sf.Content), "\n")
 	}
-	// The add method has a debug source comment as its body anchor; the audit
+	// The af method has a debug source comment as its body anchor; the audit
 	// warning line must point at that line in the final output, not the
 	// body-relative builder line.
-	const anchor = "// source: closure.ts:2"
+	const anchor = "// source: gen.ts:1"
 	checked := false
 	for _, w := range stats.AuditWarnings {
-		if w.Method != "add" {
+		if w.Method != "af" {
 			continue
 		}
 		lines := linesByPath[w.File]
@@ -56,6 +56,6 @@ func TestAuditWarningLinesMatchFinalOutput(t *testing.T) {
 		checked = true
 	}
 	if !checked {
-		t.Fatalf("no add warning to check: %+v", stats.AuditWarnings)
+		t.Fatalf("no af warning to check: %+v", stats.AuditWarnings)
 	}
 }

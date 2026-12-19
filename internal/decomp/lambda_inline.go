@@ -846,7 +846,11 @@ func tryInlineLambda(f *abc.File, cand lambdaCandidate, records []*abc.Class,
 	if cache.inlined == nil {
 		cache.inlined = map[*abc.Method]bool{}
 	}
+	if cache.inlineParent == nil {
+		cache.inlineParent = map[*abc.Method]*abc.Method{}
+	}
 	cache.inlined[lm] = true
+	cache.inlineParent[lm] = caller
 }
 
 func countNamedVarRefs(stmts []Stmt, name string) int {

@@ -159,7 +159,7 @@ func TestAuditSummaryNameExtraction(t *testing.T) {
 
 func TestBuildProjectAuditSummaryDeterministic(t *testing.T) {
 	open := func() *abc.File {
-		data, err := os.ReadFile("../../testdata/closure.abc")
+		data, err := os.ReadFile("../../testdata/finally_probe.abc")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -169,8 +169,8 @@ func TestBuildProjectAuditSummaryDeterministic(t *testing.T) {
 		}
 		return f
 	}
-	_, one, _ := BuildProjectWithWorkers(open(), "closure.abc", "entry", 1)
-	_, many, _ := BuildProjectWithWorkers(open(), "closure.abc", "entry", 8)
+	_, one, _ := BuildProjectWithWorkers(open(), "finally_probe.abc", "entry", 1)
+	_, many, _ := BuildProjectWithWorkers(open(), "finally_probe.abc", "entry", 8)
 	if one.AuditSummary == nil || many.AuditSummary == nil {
 		t.Fatalf("missing audit summary: %+v %+v", one.AuditSummary, many.AuditSummary)
 	}

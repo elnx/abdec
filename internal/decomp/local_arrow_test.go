@@ -368,3 +368,55 @@ func TestLocalArrowReconstructsAnonymousSingleUse(t *testing.T) {
 		t.Fatalf("standalone lambda definition was not suppressed:\n%s", out)
 	}
 }
+
+// TestLocalArrowReconstructsNestedNamedFunctionUnderInlinedParent covers the
+// lifted nested-function shape: outer defines mid, mid defines leaf, and mid
+// was already copied into outer before the local-arrow pass. leaf must be
+// reconstructed into outer despite the named function and the inlined
+// defining parent whose cached body still mentions leaf.
+func TestLocalArrowReconstructsNestedNamedFunctionUnderInlinedParent(t *testing.T) {
+	f, c := lexSlotFixtureFile(t,
+		lexSlotFixtureMethod{name: "func_main_0", code: lexConcat(lexDefineFunc(3), lexRet())},
+		lexSlotFixtureMethod{name: "#*#outer", code: lexConcat(lexDefineFunc(4), lexRet())},
+		lexSlotFixtureMethod{name: "#*#mid", code: lexConcat(lexDefineFunc(5), lexRet())},
+		lexSlotFixtureMethod{name: "#*#leaf", code: lexRet()},
+	)
+	main, outer, mid, leaf := c.Methods[0], c.Methods[1], c.Methods[2], c.Methods[3]
+	cache := newMethodCache()
+	cache.inlined = map[*abc.Method]bool{mid: true}
+	cache.inlineParent = map[*abc.Method]*abc.Method{mid: outer}
+	cache.m[outer] = &methodEntry{res: &Result{
+		Decls: []string{"base"},
+		Stmts: []Stmt{
+			&Assign{Target: varExpr("base"), Value: &Const{Text: "1"}},
+			&ExprStmt{Value: &Call{Callee: varExpr("leaf")}},
+		},
+	}}
+	// The cached inlined parent body still mentions leaf; it is not rendered
+	// separately and must not block leaf reconstruction.
+	cache.m[mid] = &methodEntry{res: &Result{
+		Stmts: []Stmt{&ExprStmt{Value: &Call{Callee: varExpr("leaf")}}},
+	}}
+	cache.m[leaf] = &methodEntry{res: &Result{
+		Stmts: []Stmt{&Return{Value: varExpr("base")}},
+	}}
+	methodInfo := map[*abc.Method]lambdaMethodInfo{
+		main:  {rec: c, name: "func_main_0"},
+		outer: {rec: c, name: "outer"},
+		mid:   {rec: c, name: "mid"},
+		leaf:  {rec: c, name: "leaf"},
+	}
+	graph := buildLambdaCodeGraph(f, c.Methods)
+	reconstructLocalArrowsInGroup(f, []*abc.Class{c}, methodInfo, c.Methods, cache,
+		map[string]bool{}, graph, map[*abc.Class]bool{}, map[*abc.Method]bool{}, false, false)
+
+	if !cache.inlined[leaf] || cache.inlineParent[leaf] != outer {
+		t.Fatalf("leaf was not reconstructed into outer: inlined=%v parent=%v", cache.inlined[leaf], cache.inlineParent[leaf])
+	}
+	got := StmtsToString(cache.m[outer].res.Stmts)
+	for _, want := range []string{"let leaf", "() => base"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %q in outer body:\n%s", want, got)
+		}
+	}
+}

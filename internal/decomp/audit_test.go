@@ -810,7 +810,7 @@ func TestAuditWarningLineNumbers(t *testing.T) {
 
 func TestAuditWarningsDeterministicAcrossWorkers(t *testing.T) {
 	open := func() *abc.File {
-		data, err := os.ReadFile("../../testdata/closure.abc")
+		data, err := os.ReadFile("../../testdata/finally_probe.abc")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -820,10 +820,10 @@ func TestAuditWarningsDeterministicAcrossWorkers(t *testing.T) {
 		}
 		return f
 	}
-	_, one, _ := BuildProjectWithWorkers(open(), "closure.abc", "entry", 1)
-	_, many, _ := BuildProjectWithWorkers(open(), "closure.abc", "entry", 8)
+	_, one, _ := BuildProjectWithWorkers(open(), "finally_probe.abc", "entry", 1)
+	_, many, _ := BuildProjectWithWorkers(open(), "finally_probe.abc", "entry", 8)
 	if one.AuditWarningCounts.Total() == 0 {
-		t.Fatal("closure fixture produced no audit warnings to compare")
+		t.Fatal("audit fixture produced no audit warnings to compare")
 	}
 	if !reflect.DeepEqual(one.AuditWarningCounts, many.AuditWarningCounts) ||
 		!reflect.DeepEqual(one.AuditWarnings, many.AuditWarnings) {

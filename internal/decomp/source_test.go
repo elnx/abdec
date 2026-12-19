@@ -267,8 +267,8 @@ func TestMethodReferenceMatchesDefinition(t *testing.T) {
 	if !strings.Contains(src, "function makeAdder(base: any): any {") {
 		t.Fatalf("top-level helper definition missing:\n%s", src)
 	}
-	if !strings.Contains(src, "function add(x: any): number {") {
-		t.Fatalf("reachable top-level lambda missing:\n%s", src)
+	if !strings.Contains(src, "let add = (x: any): number => {") {
+		t.Fatalf("nested local arrow missing:\n%s", src)
 	}
 	if strings.Contains(src, "class closure") {
 		t.Fatalf("pure function module emitted a synthetic class wrapper:\n%s", src)

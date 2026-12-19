@@ -352,7 +352,10 @@ func reconstructLocalArrowsInGroup(f *abc.File, records []*abc.Class, methodInfo
 		if arkuiRec[info.rec] && (arkuiBuilder[m] || info.name == "build" || info.name == "initialRender") {
 			continue
 		}
-		if !lambdaLikeMethod(m) {
+		if !lambdaLikeMethod(m) && (graph == nil || !graph.hasCode) {
+			// Named nested functions compiled by the bytecode backend are
+			// local declarations too. Only accept them when the definefunc
+			// graph can prove a single parent and no external references.
 			continue
 		}
 		name := info.name
@@ -366,12 +369,7 @@ func reconstructLocalArrowsInGroup(f *abc.File, records []*abc.Class, methodInfo
 		if !ok || parent == m || isMethodArgName(parent, name) {
 			continue
 		}
-		if pinfo, ok := methodInfo[parent]; !ok || pinfo.name == "" || methodNameSkipped(parent) ||
-			isTopLevelModuleMethod(parent) && !lambdaLikeMethod(parent) {
-			// Named functions at module scope stay standalone; their nested
-			// function expressions are not local arrows of a class or closure
-			// method. Top-level lambda bodies (Promise executors) still get
-			// their local arrow bindings.
+		if pinfo, ok := methodInfo[parent]; !ok || pinfo.name == "" || methodNameSkipped(parent) {
 			continue
 		}
 		if pinfo, ok := methodInfo[parent]; ok && (pinfo.name == "initialRender" || pinfo.name == "build") {
@@ -415,7 +413,7 @@ func reconstructLocalArrowsInGroup(f *abc.File, records []*abc.Class, methodInfo
 		}
 		otherRef := map[localArrowNS]map[string]map[*abc.Method]bool{}
 		for _, m := range allMethods {
-			if m == nil {
+			if m == nil || cache.inlined[m] {
 				continue
 			}
 			e := cache.get(f, m)
@@ -583,6 +581,12 @@ func localArrowParentOf(f *abc.File, m *abc.Method, info lambdaMethodInfo, metho
 		if total == 0 || total != graph.refCount[m.ID] {
 			return nil, false
 		}
+		if eff := effectiveInlineParent(cache, parent); eff != nil {
+			parent = eff
+			if pinfo, ok := methodInfo[parent]; !ok || pinfo.rec != info.rec || pinfo.name == "" {
+				return nil, false
+			}
+		}
 		return parent, true
 	}
 	// Synthetic fixture fallback: prefer the unique ordinary method that
@@ -727,12 +731,59 @@ func processLocalArrowGroup(f *abc.File, parent *abc.Method, list []*localArrowC
 	if cache.inlined == nil {
 		cache.inlined = map[*abc.Method]bool{}
 	}
+	if cache.inlineParent == nil {
+		cache.inlineParent = map[*abc.Method]*abc.Method{}
+	}
 	for _, p := range acceptedPlans {
 		cache.inlined[p.cand.m] = true
+		cache.inlineParent[p.cand.m] = parent
 	}
 	pe.rewrite = nil
 	pe.types = nil
 	pe.invalidateNormalized()
+}
+
+// methodInlinedInto reports whether m's rendered body was merged into
+// ancestor through a chain of call-site or local-arrow reconstructions.
+func methodInlinedInto(cache *methodCache, m, ancestor *abc.Method) bool {
+	if cache == nil || m == nil || ancestor == nil {
+		return false
+	}
+	seen := map[*abc.Method]bool{}
+	for m != nil && cache.inlined[m] && !seen[m] {
+		seen[m] = true
+		if m == ancestor {
+			return true
+		}
+		next := cache.inlineParent[m]
+		if next == nil || next == m {
+			return false
+		}
+		m = next
+	}
+	return m == ancestor
+}
+
+// effectiveInlineParent follows methods whose bodies were copied into an
+// enclosing rendered method (call-site inlining or local-arrow reconstruction)
+// until reaching the method that actually contains the copied statements.
+func effectiveInlineParent(cache *methodCache, m *abc.Method) *abc.Method {
+	if cache == nil || m == nil || !cache.inlined[m] {
+		return nil
+	}
+	seen := map[*abc.Method]bool{}
+	for cache.inlined[m] && !seen[m] {
+		seen[m] = true
+		next := cache.inlineParent[m]
+		if next == nil || next == m {
+			return nil
+		}
+		m = next
+	}
+	if cache.inlined[m] || len(seen) == 0 {
+		return nil
+	}
+	return m
 }
 
 func localArrowNameCollides(name string, analysis *parentScopeAnalysis, env *localNameEnv, pe *methodEntry) bool {
@@ -798,6 +849,14 @@ func shadowedAncestorCapture(f *abc.File, parent, lm *abc.Method, name string,
 			}
 			if !origin.valid || origin.method == parent.ID {
 				return "", false, false
+			}
+			if cache != nil {
+				if om := methodByIDIn(f.ClassAt(parent.ClassID), origin.method); om != nil && methodInlinedInto(cache, om, parent) {
+					// The origin frame belongs to a method already copied into
+					// the effective parent, so the parent's own binding is the
+					// same value rather than a colliding outer capture.
+					return "", false, false
+				}
 			}
 			// Find the parent's own capture-cell binding for that ancestor slot.
 			var candidates []string

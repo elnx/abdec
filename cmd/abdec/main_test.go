@@ -151,7 +151,7 @@ func TestRunPrintsAuditSummary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	os.Args = []string{"abdec", "-in", "../../testdata/closure.abc", "-out", out, "-jobs", "1"}
+	os.Args = []string{"abdec", "-in", "../../testdata/finally_probe.abc", "-out", out, "-jobs", "1"}
 	os.Stdout = w
 	runErr := run()
 	w.Close()

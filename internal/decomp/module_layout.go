@@ -175,7 +175,47 @@ func moduleGroupMarker(n string) (key, tail string, ok bool) {
 		if j == 0 || (j < len(rest) && !strings.ContainsRune("=><#*", rune(rest[j]))) {
 			return "", "", false
 		}
-		return prefix + "~@" + rest[:j], rest[j:], true
+		key = prefix + "~@" + rest[:j]
+		tail = rest[j:]
+		// A class declared inside a method is encoded as nested group
+		// segments after the outer group, for example
+		// "#~@6>@b~@c=#Inner" and "#~@6>@b~@c>#method". Keep those as
+		// their own group so nested class methods do not merge into the
+		// enclosing class and lose its captured bindings.
+		for len(tail) >= 2 && (tail[0] == '>' || tail[0] == '<') && tail[1] == '@' {
+			k := 2
+			for k < len(tail) && isModuleHex(tail[k]) {
+				k++
+			}
+			if k == 2 || k >= len(tail) || tail[k] != '~' {
+				break
+			}
+			k++
+			if k < len(tail) && tail[k] == '@' {
+				k++
+				start := k
+				for k < len(tail) && isModuleHex(tail[k]) {
+					k++
+				}
+				if k == start {
+					break
+				}
+			} else {
+				start := k
+				for k < len(tail) && isModuleIdentByte(tail[k]) {
+					k++
+				}
+				if k == start {
+					break
+				}
+			}
+			if k < len(tail) && !strings.ContainsRune("=><#*", rune(tail[k])) {
+				break
+			}
+			key += tail[:k]
+			tail = tail[k:]
+		}
+		return key, tail, true
 	}
 	j := 0
 	for j < len(rest) && isModuleIdentByte(rest[j]) {

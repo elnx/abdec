@@ -141,6 +141,9 @@ func TestParseModuleMethodNestedPrefixKinds(t *testing.T) {
 		{"#&@0&@3f~@43>#md5", moduleMethodGroupMethod, "#&@0&@3f~@43", ""},
 		{"#&@0&@264&@265~Icon=#Icon", moduleMethodGroupCtor, "#&@0&@264&@265~Icon", "Icon"},
 		{"#&@0&@264&@265~Icon<#create", moduleMethodGroupMethod, "#&@0&@264&@265~Icon", ""},
+		{"#~@6>@b~@c=#v6238", moduleMethodGroupCtor, "#~@6>@b~@c", "v6238"},
+		{"#~@6>@b~@c>#closeShareSheet", moduleMethodGroupMethod, "#~@6>@b~@c", ""},
+		{"#~@6>@b~@c>@d*#", moduleMethodGroupMethod, "#~@6>@b~@c", ""},
 		{"#&@0~a=#NamedRoot", moduleMethodGroupCtor, "#&@0~a", "NamedRoot"},
 		{"#&@0%#EmojiStatus", moduleMethodEnum, "", "EmojiStatus"},
 		{"#&@0&@78%#Type", moduleMethodEnum, "", "Type"},
@@ -159,6 +162,41 @@ func TestParseModuleMethodNestedPrefixKinds(t *testing.T) {
 		if got.kind != tc.kind || got.groupKey != tc.groupKey || got.ctorName != tc.ctorName {
 			t.Fatalf("parseModuleMethod(%q) = %+v, want kind=%v key=%q name=%q", tc.name, got, tc.kind, tc.groupKey, tc.ctorName)
 		}
+	}
+}
+
+func TestModuleLayoutSplitsNestedClassInsideMethodScope(t *testing.T) {
+	c := &abc.Class{
+		ID: 0x900, Name: "page", Descriptor: "L&entry/src/main/ets/pages/page&;",
+		Methods: []*abc.Method{
+			{ID: 0x901, ClassID: 0x900, Name: "#~@6=#Outer"},
+			{ID: 0x902, ClassID: 0x900, Name: "#~@6>#aboutToAppear"},
+			{ID: 0x903, ClassID: 0x900, Name: "#~@6>@b~@c=#Inner"},
+			{ID: 0x904, ClassID: 0x900, Name: "#~@6>@b~@c>#run"},
+			{ID: 0x905, ClassID: 0x900, Name: "func_main_0"},
+		},
+	}
+	out, layout, _ := renderTestModule(t, c, nil, nil)
+	if layout.failSafe {
+		t.Fatalf("nested class inside method fell back: %+v", layout)
+	}
+	if len(layout.groups) != 2 {
+		t.Fatalf("groups = %+v, want Outer and Inner", layout.groups)
+	}
+	want := map[string]string{"#~@6": "Outer", "#~@6>@b~@c": "Inner"}
+	for _, g := range layout.groups {
+		if name, ok := want[g.key]; !ok || g.name != name {
+			t.Fatalf("group key %q name = %q, want %q (ok=%v)", g.key, g.name, name, ok)
+		}
+	}
+	outerAt := strings.Index(out, "class Outer")
+	innerAt := strings.Index(out, "class Inner")
+	runAt := strings.Index(out, "  run(")
+	if outerAt < 0 || innerAt < 0 || runAt < 0 {
+		t.Fatalf("missing rendered classes/method:\n%s", out)
+	}
+	if !(outerAt < innerAt && innerAt < runAt) {
+		t.Fatalf("nested class method ran outside Inner (outer=%d inner=%d run=%d):\n%s", outerAt, innerAt, runAt, out)
 	}
 }
 

@@ -259,9 +259,10 @@ func (e *methodEntry) capturedSets(f *abc.File, m *abc.Method) (map[string]bool,
 }
 
 type methodCache struct {
-	mu      sync.Mutex
-	m       map[*abc.Method]*methodEntry
-	inlined map[*abc.Method]bool
+	mu           sync.Mutex
+	m            map[*abc.Method]*methodEntry
+	inlined      map[*abc.Method]bool
+	inlineParent map[*abc.Method]*abc.Method
 	// Module-layout caches are only touched by a group's single prep/render
 	// goroutine after prewarming, so they need no lock.
 	layoutRefs   map[*abc.Class]map[uint32]map[uint32]bool
