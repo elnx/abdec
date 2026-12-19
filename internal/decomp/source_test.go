@@ -152,9 +152,9 @@ func TestRenderMethodBodyBindsArgs(t *testing.T) {
 	}
 }
 
-// TestRenderMethodBodyOmitsUnusedArgAliases checks that only argument aliases
-// the rendered body reads are bound. Unread arguments stay reachable through
-// the args[] parameter model.
+// TestRenderMethodBodySynthesizesParamsWithoutDebugNames checks that a method
+// with no debug parameter names renders deterministic parameter names instead
+// of binding the argument alias prologue.
 func TestRenderMethodBodyOmitsUnusedArgAliases(t *testing.T) {
 	m := &abc.Method{Code: &abc.Code{NumArgs: 4}}
 	cache := newMethodCache()
@@ -163,7 +163,7 @@ func TestRenderMethodBodyOmitsUnusedArgAliases(t *testing.T) {
 	}}
 	var b strings.Builder
 	renderMethodBody(&b, nil, m, cache)
-	want := "    let a3 = args[3];\n    return a3 * 2;\n"
+	want := "    return arg0 * 2;\n"
 	if b.String() != want {
 		t.Fatalf("got:\n%s\nwant:\n%s", b.String(), want)
 	}

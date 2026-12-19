@@ -37,16 +37,14 @@ export class _GLOBAL {
     return this;
   }
 
-  betaHelper(...args: any[]): number {
+  betaHelper(arg0: any): number {
     // source: structure_beta.ts:3
-    let a3 = args[3];
-    return a3 * 7;
+    return arg0 * 7;
   }
 
-  nickname_2(...args: any[]): any {
+  nickname_2(arg0: any): any {
     // source: structure_beta.ts:22
-    let a3 = args[3];
-    this.title = a3;
+    this.title = arg0;
     return;
   }
 

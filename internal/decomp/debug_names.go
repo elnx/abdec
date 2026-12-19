@@ -365,6 +365,40 @@ func isSyntheticParamName(m *abc.Method, raw string) bool {
 	return false
 }
 
+// debugArgNameEvidence reports whether debug info carries any source-name
+// evidence for the method's user argument registers [hidden, NumArgs).
+// Parameter names in DebugInfo.Params and any non-empty local naming an
+// argument register count, even when the names are ambiguous, synthetic,
+// partial or invalid: those cases must fail closed instead of being replaced
+// by synthesized parameter names.
+func debugArgNameEvidence(m *abc.Method, hidden int) bool {
+	if m == nil || m.Code == nil || m.DebugInfo == nil {
+		return false
+	}
+	n := int(m.Code.NumArgs)
+	if hidden < 0 {
+		hidden = 0
+	}
+	if hidden > n {
+		hidden = n
+	}
+	for _, p := range m.DebugInfo.Params {
+		if strings.TrimSpace(p) != "" {
+			return true
+		}
+	}
+	for _, lv := range m.DebugInfo.Locals {
+		reg := int(lv.Register)
+		if reg < hidden || reg >= n {
+			continue
+		}
+		if strings.TrimSpace(lv.Name) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 // readArgLocals recovers source parameter names and types for the argument
 // registers [hidden, NumArgs) from DebugInfo.Locals. It is live-range aware:
 // split ranges that agree on one name merge, while a register that carries

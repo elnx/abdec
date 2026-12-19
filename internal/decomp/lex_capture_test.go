@@ -10,8 +10,8 @@ import (
 
 // TestCollidingCaptureAliasCoexistsWithTargetArgument renders a lambda that
 // both reads a colliding outer capture and accesses its own a3 user argument.
-// Lambdas capture this lexically, so a3 stays a user argument while the
-// captured value keeps its distinct alias.
+// Lambdas capture this lexically, so the user argument stays distinct from the
+// captured value alias.
 func TestCollidingCaptureAliasCoexistsWithTargetArgument(t *testing.T) {
 	outer := lexConcat(lexNewEnv(1), lexLda(8), lexStLexVar(0, 0), lexDefineFunc(3), lexRet())
 	inner := lexConcat(
@@ -40,10 +40,10 @@ func TestCollidingCaptureAliasCoexistsWithTargetArgument(t *testing.T) {
 	if !strings.Contains(out, "let $capture_a3: any;") {
 		t.Fatalf("missing capture alias declaration:\n%s", out)
 	}
-	if !strings.Contains(out, "a3.other") {
-		t.Fatalf("target user argument a3 was not preserved:\n%s", out)
+	if !strings.Contains(out, "arg0.other") {
+		t.Fatalf("target user argument was not preserved:\n%s", out)
 	}
-	if !strings.Contains(out, "$capture_a3(a3.other)") {
+	if !strings.Contains(out, "$capture_a3(arg0.other)") {
 		t.Fatalf("capture read did not use its alias:\n%s", out)
 	}
 	if strings.Contains(out, "this") || strings.Contains(out, "this(") {
@@ -706,7 +706,7 @@ func TestUnnamedCaptureAliasNeverBecomesReceiver(t *testing.T) {
 	if !strings.Contains(out, "let "+alias+": any;") {
 		t.Fatalf("missing explicit slot alias declaration:\n%s", out)
 	}
-	if !strings.Contains(out, alias+"(a3.other)") {
+	if !strings.Contains(out, alias+"(arg0.other)") {
 		t.Fatalf("alias was not used distinctly from the user argument:\n%s", out)
 	}
 	if strings.Contains(out, "this") || strings.Contains(out, "this(") || strings.Contains(out, "$lex") {

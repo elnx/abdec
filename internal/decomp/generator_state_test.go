@@ -45,14 +45,14 @@ func TestGeneratorStateRichFixture(t *testing.T) {
 	if strings.Count(got, "generator.throw()") < 4 {
 		t.Fatalf("missing throw-path markers:\n%s", got)
 	}
-	for _, want := range []string{"yield a3;", "try {", "catch ($exception: any)"} {
+	for _, want := range []string{"yield arg0;", "try {", "catch ($exception: any)"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("missing %q:\n%s", want, got)
 		}
 	}
 	// Multi-await async method with a nested try/catch.
 	for _, want := range []string{
-		"let $await0 = await a3;",
+		"let $await0 = await arg0;",
 		"let $await1 = await ($await0 + 1);",
 		"await foo();",
 	} {
@@ -60,7 +60,7 @@ func TestGeneratorStateRichFixture(t *testing.T) {
 			t.Fatalf("missing %q:\n%s", want, got)
 		}
 	}
-	_, asyncPart, found := strings.Cut(got, "async function af2(...args: any[]): any {\n")
+	_, asyncPart, found := strings.Cut(got, "async function af2(arg0: any): any {\n")
 	if !found {
 		t.Fatalf("generator method missing:\n%s", got)
 	}
@@ -74,7 +74,7 @@ func TestGeneratorStateRichFixture(t *testing.T) {
 		t.Fatalf("async awaits leaked $resumeMode:\n%s", asyncPart)
 	}
 	for _, want := range []string{
-		"let $await0 = await a3;",
+		"let $await0 = await arg0;",
 		"await foo();",
 		"catch ($exception: any)",
 		"console.log($exception)",

@@ -397,7 +397,7 @@ func TestLambdaInlineOuterArgCapture(t *testing.T) {
 		t.Fatal("outer argument capture callback was not inlined")
 	}
 	out := renderLambdaFixture(fx)
-	if !strings.Contains(out, "register(") || !strings.Contains(out, "a3 + 1") {
+	if !strings.Contains(out, "register(") || !strings.Contains(out, "arg0 + 1") {
 		t.Fatalf("outer argument capture was not mapped:\n%s", out)
 	}
 	if strings.Contains(out, "$capture_a3") || strings.Contains(out, "$lambda(") {
@@ -548,7 +548,7 @@ func TestStandaloneCaptureInitFromOuterArg(t *testing.T) {
 	)
 	prepareGroupRendering(fx.f, []*abc.Class{fx.c}, fx.cache)
 	out := renderLambdaFixture(fx)
-	if !strings.Contains(out, `a3.on("message");`) || !strings.Contains(out, "let a3 = args[3];") {
+	if !strings.Contains(out, `arg0.on("message");`) || !strings.Contains(out, "$lambda(arg0: any): any {") {
 		t.Fatalf("capture init from outer arg was not mapped to its binding:\n%s", out)
 	}
 	if strings.Contains(out, "$capture_a3_e0s1") {

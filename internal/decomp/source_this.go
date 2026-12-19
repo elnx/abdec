@@ -184,6 +184,19 @@ func planBodyRewriteImpl(m *abc.Method, r *Result, graph *closureGraph, e *metho
 			}
 		}
 	}
+	// When no parameter names were recovered at all, the arity alone still
+	// determines the source parameter list. Synthesize deterministic names
+	// only when debug info and the closure graph carried no argument-name
+	// evidence: ambiguous, conflicting or shadowed recovered names must keep
+	// failing closed to the variadic args signature.
+	if !hasParams && !useReal && hidden == 3 && n > hidden &&
+		!debugArgNameEvidence(m, hidden) && !closureArgNameEvidence(graph, m) {
+		if bindings, ok := syntheticArgParamBindings(m, hidden, recv, r,
+			namesOf(r.Stmts), raw, bodyIdentsOf(r.Stmts)); ok {
+			useReal = true
+			realParams = bindings
+		}
+	}
 	if recv < 0 && !hasParams && !useReal {
 		return w
 	}
@@ -478,6 +491,110 @@ func paramDeclaredReservedNames(m *abc.Method, r *Result) map[string]bool {
 }
 
 func argVarName(i int) string { return fmt.Sprintf("a%d", i) }
+
+// closureArgNameEvidence reports whether the closure graph recorded any
+// argument-name binding for m, even one later rejected as ambiguous,
+// conflicting or shadowed. Such names must fail closed instead of falling
+// back to synthesized parameter names.
+func closureArgNameEvidence(graph *closureGraph, m *abc.Method) bool {
+	if graph == nil || m == nil {
+		return false
+	}
+	if names, ok := graph.argNames[m.ID]; ok && names != nil {
+		return true
+	}
+	if m.Code == nil {
+		return false
+	}
+	n := int(m.Code.NumArgs)
+	hidden := hiddenArgCount(m, n)
+	for key := range graph.ownSlots {
+		if key.method != m.ID {
+			continue
+		}
+		if graph.slotArgBad[key] {
+			return true
+		}
+		if arg, ok := graph.slotArgs[key]; ok && arg >= hidden && arg < n {
+			return true
+		}
+	}
+	return false
+}
+
+// syntheticArgParamBindings names the user parameter registers [hidden,
+// NumArgs) deterministically when no debug or closure name was recovered.
+// The rewrite is only safe when the body does not mention the variadic args
+// or arguments bindings, does not reference the hidden non-receiver registers,
+// and no verbatim raw text names an argument register. The inferred receiver
+// register is skipped because it renders as this.
+func syntheticArgParamBindings(m *abc.Method, hidden, recv int, r *Result, refs, raw, bodyIdents map[string]bool) ([]argLocalParam, bool) {
+	if m == nil || m.Code == nil {
+		return nil, false
+	}
+	n := int(m.Code.NumArgs)
+	if hidden < 0 || hidden >= n {
+		return nil, false
+	}
+	if refs["args"] || refs["arguments"] || raw["args"] || raw["arguments"] {
+		return nil, false
+	}
+	for i := hidden; i < n; i++ {
+		if raw[argVarName(i)] {
+			return nil, false
+		}
+	}
+	for i := range hidden {
+		if i == recv {
+			continue
+		}
+		if refs[argVarName(i)] || raw[argVarName(i)] {
+			return nil, false
+		}
+	}
+	reserved := paramReservedNamesWith(m, r, bodyIdents)
+	for _, fixed := range []string{"this", "args", "arguments", "exports", "globalThis"} {
+		reserved[fixed] = true
+	}
+	var params []argLocalParam
+	next := 0
+	for i := hidden; i < n; i++ {
+		if i == recv {
+			continue
+		}
+		name := syntheticParamName(next, m, reserved)
+		reserved[name] = true
+		params = append(params, argLocalParam{name: name})
+		next++
+	}
+	if len(params) == 0 {
+		return nil, false
+	}
+	return params, true
+}
+
+// syntheticParamName picks arg<index>, adding a numeric suffix only when that
+// identifier already belongs to the method's name space or to another
+// synthesized parameter.
+func syntheticParamName(index int, m *abc.Method, reserved map[string]bool) string {
+	base := fmt.Sprintf("arg%d", index)
+	name := base
+	for suffix := 1; syntheticParamNameBlocked(m, name, reserved); suffix++ {
+		name = fmt.Sprintf("%s_%d", base, suffix)
+	}
+	return name
+}
+
+func syntheticParamNameBlocked(m *abc.Method, name string, reserved map[string]bool) bool {
+	if reserved[name] || isReservedWord(name) || registerName(m, name) || !validIdent(name) || strings.HasPrefix(name, "$") {
+		return true
+	}
+	switch name {
+	case "this", "args", "arguments", "exports", "globalThis":
+		return true
+	}
+	return false
+}
 
 // methodIsLambda reports whether m is a compiler-generated arrow/lambda
 // method. Arrow lambdas capture this from their lexical environment, so user
