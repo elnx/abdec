@@ -174,6 +174,8 @@ func moduleInitialDecls(f *abc.File, c *abc.Class, m *abc.Method) ([]*modVarDecl
 			return nil, nil
 		}
 	}
+	imports := moduleImportSlotNames(f, c)
+	perf := modulePerfScaffolding(insts, imports)
 	firstEnv := -1
 	for i := range insts {
 		switch baseMnemonic(insts[i].Insn.Mnemonic) {
@@ -193,6 +195,9 @@ func moduleInitialDecls(f *abc.File, c *abc.Class, m *abc.Method) ([]*modVarDecl
 		startIdx = 0
 	} else {
 		for i := range firstEnv {
+			if perf.ignored[insts[i].Offset] {
+				continue
+			}
 			mn := baseMnemonic(insts[i].Insn.Mnemonic)
 			if mn == "stmodulevar" || mn == "stlexvar" {
 				// Module bindings were already being initialized before this
@@ -232,7 +237,6 @@ func moduleInitialDecls(f *abc.File, c *abc.Class, m *abc.Method) ([]*modVarDecl
 		return nil, nil
 	}
 	declared := moduleDeclaredNames(c)
-	imports := moduleImportSlotNames(f, c)
 
 	type moduleSlotKey struct {
 		module bool
@@ -280,7 +284,7 @@ func moduleInitialDecls(f *abc.File, c *abc.Class, m *abc.Method) ([]*modVarDecl
 	}
 
 	flowInsts := insts[startIdx:]
-	blocks, flowOK := moduleFlowBlocks(flowInsts, m.Code.TryBlocks)
+	blocks, flowOK := moduleFlowBlocks(flowInsts, m.Code.TryBlocks, perf.skipFallthrough)
 	if !flowOK || len(blocks) == 0 {
 		return nil, nil
 	}
@@ -543,6 +547,21 @@ func moduleInitialDecls(f *abc.File, c *abc.Class, m *abc.Method) ([]*modVarDecl
 			} else {
 				st.acc = anyVal(&Prop{Obj: obj.expr, Name: name})
 			}
+		case "ldobjbyindex":
+			obj := st.acc
+			if len(regs) > 0 {
+				// deprecated.ldobjbyindex carries the receiver in a register.
+				obj = st.regs[regs[0]]
+			}
+			if modulePerfTracerBase(obj.expr) {
+				st.acc = anyVal(&Index{Obj: obj.expr, Idx: intExpr(lastImm(in))})
+				break
+			}
+			moduleInvalidateMutableLits(st)
+			moduleInvalidateWritten(in, st.regs)
+			if in.Insn.Acc == isa.AccOut || in.Insn.Acc == isa.AccInOut {
+				st.acc = modVarValue{}
+			}
 		case "callthis0", "callthis1", "callthis2", "callthis3":
 			if len(regs) == 0 {
 				st.acc = modVarValue{}
@@ -578,6 +597,10 @@ func moduleInitialDecls(f *abc.File, c *abc.Class, m *abc.Method) ([]*modVarDecl
 			st.acc = modVarValue{expr: expr, typ: moduleCallExprType(callee.expr)}
 		case "callarg0", "callarg1", "callarg2", "callarg3", "callargs2", "callargs3":
 			callee := st.acc
+			if modulePerfTracerIndex(callee.expr) {
+				st.acc = modVarValue{}
+				break
+			}
 			if callee.expr == nil {
 				st.acc = modVarValue{}
 				moduleInvalidateMutableLits(st)
@@ -609,6 +632,16 @@ func moduleInitialDecls(f *abc.File, c *abc.Class, m *abc.Method) ([]*modVarDecl
 			st.acc = modVarValue{
 				expr: &Call{Callee: callee.expr, Args: args},
 				typ:  moduleCallExprType(callee.expr),
+			}
+		case "callrange", "callargsrange":
+			if modulePerfTracerIndex(st.acc.expr) {
+				st.acc = modVarValue{}
+				break
+			}
+			moduleInvalidateMutableLits(st)
+			moduleInvalidateWritten(in, st.regs)
+			if in.Insn.Acc == isa.AccOut || in.Insn.Acc == isa.AccInOut {
+				st.acc = modVarValue{}
 			}
 		case "stlexvar":
 			if len(imms) < 2 || !st.stackKnown {
@@ -655,7 +688,7 @@ func moduleInitialDecls(f *abc.File, c *abc.Class, m *abc.Method) ([]*modVarDecl
 				break
 			}
 			obj := st.regs[regs[0]]
-			if obj.expr == nil {
+			if obj.expr == nil || modulePerfTargetClassBase(obj.expr) {
 				break
 			}
 			idx := int(lastImm(in))
@@ -673,7 +706,7 @@ func moduleInitialDecls(f *abc.File, c *abc.Class, m *abc.Method) ([]*modVarDecl
 				break
 			}
 			obj := st.regs[regs[0]]
-			if obj.expr != nil {
+			if obj.expr != nil && !modulePerfTargetClassBase(obj.expr) {
 				// The deprecated encoding keeps the value in a register; a
 				// dynamic key cannot be folded into a literal safely.
 				moduleInvalidateSimExpr(st, obj.expr)
@@ -824,7 +857,11 @@ func moduleInitialDecls(f *abc.File, c *abc.Class, m *abc.Method) ([]*modVarDecl
 		b := &blocks[bi]
 		uncond := unconditional(bi)
 		for idx := b.start; idx < b.end; idx++ {
-			transfer(&flowInsts[idx], st, uncond)
+			in := &flowInsts[idx]
+			if perf.ignored[in.Offset] {
+				continue
+			}
+			transfer(in, st, uncond)
 		}
 		for _, succ := range b.succ {
 			if succ < 0 || succ >= n || !reachable[succ] {
@@ -853,6 +890,9 @@ func moduleInitialDecls(f *abc.File, c *abc.Class, m *abc.Method) ([]*modVarDecl
 		uncond := unconditional(bi)
 		for idx := b.start; idx < b.end; idx++ {
 			in := &flowInsts[idx]
+			if perf.ignored[in.Offset] {
+				continue
+			}
 			store := transfer(in, st, uncond)
 			if store == nil {
 				continue
@@ -1113,6 +1153,174 @@ func joinModuleSimState(dst, src *moduleSimState) bool {
 	return changed
 }
 
+type modulePerfScaffoldInfo struct {
+	ignored         map[int]bool
+	skipFallthrough map[int]bool
+}
+
+// modulePerfScaffolding recognizes the compiler's perf instrumentation in
+// func_main_0. The early tracer guard only reports perf state and returns
+// before module initialization, so its fallthrough edge is not a module
+// initialization path. Ignoring the guard and its tracer call keeps stores
+// after the guard unconditional while ordinary conditionals keep both edges.
+func modulePerfScaffolding(insts []isa.Inst, imports map[int]string) modulePerfScaffoldInfo {
+	var out modulePerfScaffoldInfo
+	if len(insts) == 0 {
+		return out
+	}
+	idxAt := make(map[int]int, len(insts))
+	for i := range insts {
+		idxAt[insts[i].Offset] = i
+	}
+	markIgnored := func(from, to int) {
+		if out.ignored == nil {
+			out.ignored = map[int]bool{}
+		}
+		for i := from; i <= to; i++ {
+			if i >= 0 && i < len(insts) {
+				out.ignored[insts[i].Offset] = true
+			}
+		}
+	}
+	for j := 6; j < len(insts); j++ {
+		in := &insts[j]
+		if in.Insn == nil || !in.Insn.Jump || !in.Insn.Cond {
+			continue
+		}
+		if baseMnemonic(in.Insn.Mnemonic) != "jeqz" {
+			continue
+		}
+		undefIn := &insts[j-6]
+		staUndef := &insts[j-5]
+		ext := &insts[j-4]
+		loadIdx := &insts[j-3]
+		staTracer := &insts[j-2]
+		cmp := &insts[j-1]
+		if undefIn.Insn == nil || staUndef.Insn == nil || ext.Insn == nil ||
+			loadIdx.Insn == nil || staTracer.Insn == nil || cmp.Insn == nil {
+			continue
+		}
+		if mn := baseMnemonic(undefIn.Insn.Mnemonic); mn != "ldundefined" && mn != "lda.undefined" {
+			continue
+		}
+		if baseMnemonic(staUndef.Insn.Mnemonic) != "sta" {
+			continue
+		}
+		undefRegs := regsOf(staUndef)
+		if len(undefRegs) != 1 {
+			continue
+		}
+		undefinedReg := undefRegs[0]
+		if baseMnemonic(ext.Insn.Mnemonic) != "ldexternalmodulevar" {
+			continue
+		}
+		extImms := immsOf(ext)
+		if len(extImms) == 0 || imports[int(extImms[0].U)] != "$perfTracers" {
+			continue
+		}
+		if baseMnemonic(loadIdx.Insn.Mnemonic) != "ldobjbyindex" {
+			continue
+		}
+		if baseMnemonic(staTracer.Insn.Mnemonic) != "sta" {
+			continue
+		}
+		tracerRegs := regsOf(staTracer)
+		if len(tracerRegs) != 1 {
+			continue
+		}
+		tracerReg := tracerRegs[0]
+		if baseMnemonic(cmp.Insn.Mnemonic) != "strictnoteq" {
+			continue
+		}
+		cmpRegs := regsOf(cmp)
+		if len(cmpRegs) != 1 || cmpRegs[0] != undefinedReg {
+			continue
+		}
+		targetIdx, ok := idxAt[in.Target]
+		if !ok || targetIdx <= j+1 {
+			continue
+		}
+		if !modulePerfGuardBody(insts, j+1, targetIdx, tracerReg) {
+			continue
+		}
+		markIgnored(j-6, j)
+		markIgnored(j+1, targetIdx-1)
+		if out.skipFallthrough == nil {
+			out.skipFallthrough = map[int]bool{}
+		}
+		out.skipFallthrough[in.Offset] = true
+	}
+	return out
+}
+
+// modulePerfGuardBody verifies that the fallthrough arm of a perf tracer
+// guard only calls the tracer (with the module arguments and optional
+// $perfTraceStates helper) and optionally returns undefined.
+func modulePerfGuardBody(insts []isa.Inst, start, end int, tracerReg uint32) bool {
+	sawCall := false
+	calleeIsTracer := false
+	sawReturn := false
+	for i := start; i < end; i++ {
+		in := &insts[i]
+		if in.Insn == nil {
+			return false
+		}
+		mn := baseMnemonic(in.Insn.Mnemonic)
+		if sawReturn {
+			if mn == "nop" {
+				continue
+			}
+			return false
+		}
+		switch mn {
+		case "nop":
+		case "mov":
+			if sawCall {
+				return false
+			}
+		case "lda":
+			if sawCall {
+				return false
+			}
+			regs := regsOf(in)
+			if len(regs) != 1 {
+				return false
+			}
+			calleeIsTracer = regs[0] == tracerReg
+		case "ldundefined", "lda.undefined":
+			if !sawCall {
+				return false
+			}
+		case "callrange":
+			if sawCall || !calleeIsTracer {
+				return false
+			}
+			imms := immsOf(in)
+			if len(imms) < 1 || imms[0].U < 3 || imms[0].U > 4 {
+				return false
+			}
+			sawCall = true
+		case "callargs3":
+			if sawCall || !calleeIsTracer {
+				return false
+			}
+			regs := regsOf(in)
+			if len(regs) != 3 {
+				return false
+			}
+			sawCall = true
+		case "return", "returnundefined":
+			if !sawCall {
+				return false
+			}
+			sawReturn = true
+		default:
+			return false
+		}
+	}
+	return sawCall
+}
+
 type moduleFlowBlock struct {
 	start int
 	end   int
@@ -1123,7 +1331,7 @@ type moduleFlowBlock struct {
 // instructions. Exception edges are deliberately absent: stores reachable only
 // through a handler are never unconditional, and try-protected stores are
 // rejected separately by offset.
-func moduleFlowBlocks(insts []isa.Inst, tries []abc.TryBlock) ([]moduleFlowBlock, bool) {
+func moduleFlowBlocks(insts []isa.Inst, tries []abc.TryBlock, skipFallthrough map[int]bool) ([]moduleFlowBlock, bool) {
 	n := len(insts)
 	if n == 0 {
 		return nil, false
@@ -1188,7 +1396,7 @@ func moduleFlowBlocks(insts []isa.Inst, tries []abc.TryBlock) ([]moduleFlowBlock
 			if tb, ok := byStart[idxAt[last.Target]]; ok {
 				b.succ = append(b.succ, tb)
 			}
-			if last.Insn.Cond && b.end < n {
+			if last.Insn.Cond && b.end < n && !skipFallthrough[last.Offset] {
 				if tb, ok := byStart[b.end]; ok {
 					b.succ = append(b.succ, tb)
 				}

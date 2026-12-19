@@ -41,19 +41,22 @@ type moduleMainContext struct {
 	enums   map[string]bool
 	aliases map[string]Expr
 	pending map[string]bool
+	// perfTemps tracks compiler temporaries holding `$perfTracers[idx]`.
+	perfTemps map[string]bool
 }
 
 func newModuleMainContext(f *abc.File, c *abc.Class, m *abc.Method, cache *methodCache) *moduleMainContext {
 	ctx := &moduleMainContext{
-		f:       f,
-		c:       c,
-		cache:   cache,
-		lexVars: map[int]*modVarDecl{},
-		byName:  map[string]*modVarDecl{},
-		decls:   map[string]bool{},
-		enums:   map[string]bool{},
-		aliases: map[string]Expr{},
-		pending: map[string]bool{},
+		f:         f,
+		c:         c,
+		cache:     cache,
+		lexVars:   map[int]*modVarDecl{},
+		byName:    map[string]*modVarDecl{},
+		decls:     map[string]bool{},
+		enums:     map[string]bool{},
+		aliases:   map[string]Expr{},
+		pending:   map[string]bool{},
+		perfTemps: map[string]bool{},
 	}
 	if c == nil {
 		return ctx
@@ -151,6 +154,147 @@ func (ctx *moduleMainContext) exprRepresented(e Expr, budget map[string]int) boo
 	return true
 }
 
+// modulePerfTracerBase, modulePerfTracerIndex, and modulePerfTargetClassBase
+// recognize the compiler perf-support imports and indexed entries. They are
+// shared with the module-variable bytecode analysis.
+func modulePerfTracerBase(e Expr) bool {
+	v, ok := e.(*Var)
+	return ok && v.Name == "$perfTracers"
+}
+
+func modulePerfTracerIndex(e Expr) bool {
+	x, ok := e.(*Index)
+	return ok && x != nil && modulePerfTracerBase(x.Obj) && modulePerfIndexConst(x.Idx)
+}
+
+func modulePerfTargetClassBase(e Expr) bool {
+	v, ok := e.(*Var)
+	return ok && v.Name == "$perfTargetClasses"
+}
+
+func modulePerfTargetClassIndex(e Expr) bool {
+	x, ok := e.(*Index)
+	return ok && x != nil && modulePerfTargetClassBase(x.Obj) && modulePerfIndexConst(x.Idx)
+}
+
+func modulePerfIndexConst(e Expr) bool {
+	c, ok := e.(*Const)
+	if !ok || c == nil {
+		return false
+	}
+	_, err := strconv.ParseInt(strings.TrimSpace(c.Text), 10, 64)
+	return err == nil
+}
+
+func (ctx *moduleMainContext) perfTracerRef(e Expr) bool {
+	if modulePerfTracerIndex(e) {
+		return true
+	}
+	v, ok := e.(*Var)
+	return ok && ctx.perfTemps[v.Name]
+}
+
+func (ctx *moduleMainContext) perfTraceStatesArg(e Expr) bool {
+	v, ok := e.(*Var)
+	if !ok || v.Name == "" {
+		return false
+	}
+	if v.Name == "$perfTraceStates" {
+		return true
+	}
+	if ctx == nil || ctx.c == nil {
+		return false
+	}
+	for _, m := range ctx.c.Methods {
+		if m == nil || m.Name != "#*#$perfTraceStates" {
+			continue
+		}
+		if methodDisplayName(m, map[string]int{}) == v.Name {
+			return true
+		}
+		if ctx.f != nil && methodRefName(ctx.f, m) == v.Name {
+			return true
+		}
+	}
+	return false
+}
+
+func modulePerfCallArgs(args []Expr) bool {
+	if len(args) != 3 && len(args) != 4 {
+		return false
+	}
+	for i := range 3 {
+		v, ok := args[i].(*Var)
+		if !ok || v.Name == "" {
+			return false
+		}
+		idx, ok := argIndex(v.Name, 64)
+		if !ok || idx != i {
+			return false
+		}
+	}
+	return true
+}
+
+func (ctx *moduleMainContext) perfTracerCall(e Expr) bool {
+	call, ok := e.(*Call)
+	if !ok || call == nil {
+		return false
+	}
+	if !ctx.perfTracerRef(call.Callee) || !modulePerfCallArgs(call.Args) {
+		return false
+	}
+	if len(call.Args) == 4 && !ctx.perfTraceStatesArg(call.Args[3]) {
+		return false
+	}
+	return true
+}
+
+func (ctx *moduleMainContext) perfUndefinedNotEqual(e Expr) bool {
+	bin, ok := e.(*Bin)
+	if !ok || bin == nil || bin.Op != "!==" {
+		return false
+	}
+	if moduleIsUndefinedExpr(bin.L) && ctx.perfTracerRef(bin.R) {
+		return true
+	}
+	return moduleIsUndefinedExpr(bin.R) && ctx.perfTracerRef(bin.L)
+}
+
+// perfTracerGuard recognizes the compiler's perf tracer guard in either the
+// early-return form (call tracer then return undefined) or the trailing
+// call-only form. No other branch statements are accepted.
+func (ctx *moduleMainContext) perfTracerGuard(x *If) bool {
+	if x == nil || x.Cond == nil || len(x.Else) != 0 || !ctx.perfUndefinedNotEqual(x.Cond) {
+		return false
+	}
+	sawCall := false
+	sawReturn := false
+	for _, s := range x.Then {
+		switch y := s.(type) {
+		case *Comment:
+			continue
+		case *ExprStmt:
+			if sawCall || sawReturn || !ctx.perfTracerCall(y.Value) {
+				return false
+			}
+			sawCall = true
+		case *Return:
+			if !sawCall || sawReturn || !moduleTrivialDefaultReturn(y.Value) {
+				return false
+			}
+			sawReturn = true
+		default:
+			return false
+		}
+	}
+	return sawCall
+}
+
+func (ctx *moduleMainContext) perfTargetClassAssign(x *Assign) bool {
+	return x != nil && x.Value != nil && modulePerfTargetClassIndex(x.Target)
+}
+
 func moduleMainStmtsPure(f *abc.File, c *abc.Class, m *abc.Method, cache *methodCache) bool {
 	stmts, _, ok := normalizedMethodStmts(f, m, cache)
 	if !ok {
@@ -197,6 +341,13 @@ func moduleMainStmtsPure(f *abc.File, c *abc.Class, m *abc.Method, cache *method
 			}
 			return false
 		case *Let:
+			if x.Name != "" && ctx.perfTemps[x.Name] {
+				delete(ctx.perfTemps, x.Name)
+			}
+			if moduleTempName(x.Name) && modulePerfTracerIndex(x.Value) {
+				ctx.perfTemps[x.Name] = true
+				continue
+			}
 			if moduleTrivialWiringLet(x) || ctx.letRepresented(x) ||
 				arkuiFinalizeTempLet(x) || ctx.classAliasLet(x) {
 				continue
@@ -207,8 +358,18 @@ func moduleMainStmtsPure(f *abc.File, c *abc.Class, m *abc.Method, cache *method
 			}
 			return false
 		case *Assign:
+			if t, ok := x.Target.(*Var); ok && t.Name != "" {
+				if moduleTempName(t.Name) && modulePerfTracerIndex(x.Value) {
+					ctx.perfTemps[t.Name] = true
+					continue
+				}
+				if ctx.perfTemps[t.Name] {
+					delete(ctx.perfTemps, t.Name)
+				}
+			}
 			accepted := moduleMainExportAssign(f, c, x) || ctx.defaultExportAlias(x) ||
-				ctx.prototypeMethodAssign(x) || ctx.tempBindingAssign(f, c, x, tempBindings)
+				ctx.prototypeMethodAssign(x) || ctx.tempBindingAssign(f, c, x, tempBindings) ||
+				ctx.perfTargetClassAssign(x)
 			if !accepted && !ctx.assignRepresented(x) {
 				return false
 			}
@@ -216,6 +377,9 @@ func moduleMainStmtsPure(f *abc.File, c *abc.Class, m *abc.Method, cache *method
 				delete(pendingDecls, t.Name)
 			}
 		case *ExprStmt:
+			if ctx.perfTracerCall(x.Value) {
+				continue
+			}
 			if moduleMainStaticInitCall(f, c, x.Value, cache) {
 				continue
 			}
@@ -230,7 +394,7 @@ func moduleMainStmtsPure(f *abc.File, c *abc.Class, m *abc.Method, cache *method
 			}
 			return false
 		case *If:
-			if !ctx.enumInitIf(x) && !arkuiFinalizeInitIf(x) {
+			if !ctx.enumInitIf(x) && !arkuiFinalizeInitIf(x) && !ctx.perfTracerGuard(x) {
 				return false
 			}
 		case *RawStmt:

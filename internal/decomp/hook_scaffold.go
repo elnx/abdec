@@ -28,6 +28,104 @@ func renderClassFieldsWithPlan(b *strings.Builder, plan *classFieldPlan) {
 	}
 }
 
+// isPerfTraceStatesHelper recognizes the compiler's `$perfTraceStates`
+// top-level function injected alongside perf tracer guards. Only the exact
+// helper name, four-argument shape, and body (return undefined, optionally
+// after exporting entries read from the fourth argument's first array slot)
+// are skipped; unrelated user functions stay rendered.
+func isPerfTraceStatesHelper(f *abc.File, c *abc.Class, m *abc.Method, cache *methodCache) bool {
+	if m == nil || m.Name == "" || !strings.HasPrefix(m.Name, "#*#") {
+		return false
+	}
+	if methodDisplayName(m, map[string]int{}) != "$perfTraceStates" {
+		return false
+	}
+	if m.Code != nil && m.Code.NumArgs != 0 && m.Code.NumArgs != 4 {
+		return false
+	}
+	if cache == nil {
+		return false
+	}
+	stmts, _, ok := normalizedMethodStmts(f, m, cache)
+	if !ok {
+		return false
+	}
+	return perfTraceStatesHelperStmts(stmts)
+}
+
+func perfTraceStatesHelperStmts(stmts []Stmt) bool {
+	sawAssign := false
+	sawReturn := false
+	for _, s := range stmts {
+		switch x := s.(type) {
+		case *Comment:
+			continue
+		case *Let:
+			if sawAssign || sawReturn || x == nil || x.Value == nil {
+				return false
+			}
+			if idx, ok := argIndex(x.Name, 64); !ok || idx != 3 {
+				return false
+			}
+			if !perfTraceStatesArg3Expr(x.Value) {
+				return false
+			}
+		case *Assign:
+			if sawReturn || !perfTraceStatesExportAssign(x) {
+				return false
+			}
+			sawAssign = true
+		case *Return:
+			if sawReturn || !moduleTrivialDefaultReturn(x.Value) {
+				return false
+			}
+			sawReturn = true
+		default:
+			return false
+		}
+	}
+	return sawReturn
+}
+
+func perfTraceStatesArg3Expr(e Expr) bool {
+	x, ok := e.(*Index)
+	if !ok || x == nil {
+		return false
+	}
+	v, ok := x.Obj.(*Var)
+	if !ok || v.Name != "args" {
+		return false
+	}
+	c, ok := x.Idx.(*Const)
+	return ok && c != nil && strings.TrimSpace(c.Text) == "3"
+}
+
+func perfTraceStatesExportAssign(x *Assign) bool {
+	if x == nil || x.Value == nil {
+		return false
+	}
+	prop, ok := x.Target.(*Prop)
+	if !ok || prop == nil || prop.Name == "" || !validIdent(prop.Name) {
+		return false
+	}
+	exports, ok := prop.Obj.(*Var)
+	if !ok || exports.Name != "exports" {
+		return false
+	}
+	idx, ok := x.Value.(*Index)
+	if !ok || idx == nil || !modulePerfIndexConst(idx.Idx) {
+		return false
+	}
+	switch obj := idx.Obj.(type) {
+	case *Var:
+		arg, ok := argIndex(obj.Name, 64)
+		return ok && arg == 3
+	case *Index:
+		return perfTraceStatesArg3Expr(obj)
+	}
+	return false
+}
+
 // suppressModuleMainExtra reports whether func_main_0 rendering can be omitted
 // beyond the ArkUI page plan. It is true only when every statement is compiler
 // wiring whose effects are represented elsewhere: exports already rendered by
@@ -44,6 +142,9 @@ func suppressModuleMainExtra(f *abc.File, c *abc.Class, cache *methodCache) bool
 func skipScaffoldMethod(f *abc.File, c *abc.Class, m *abc.Method, cache *methodCache) bool {
 	if m == nil {
 		return false
+	}
+	if isPerfTraceStatesHelper(f, c, m, cache) {
+		return true
 	}
 	if isStaticInitializerMethod(m) {
 		return true
@@ -65,6 +166,9 @@ func skipScaffoldMethod(f *abc.File, c *abc.Class, m *abc.Method, cache *methodC
 func skipScaffoldMethodWithPlan(f *abc.File, c *abc.Class, m *abc.Method, cache *methodCache, plan *classFieldPlan) bool {
 	if m == nil {
 		return false
+	}
+	if isPerfTraceStatesHelper(f, c, m, cache) {
+		return true
 	}
 	if isStaticInitializerMethod(m) {
 		return true
