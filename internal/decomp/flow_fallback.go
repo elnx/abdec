@@ -739,8 +739,15 @@ func (d *dctx) materializeLinearJoin(i int) {
 		// shape that needs a phi variable. Plain variables, raws and constants
 		// already have a stable binding and materializing them here only
 		// obscures dead compiler guards.
-		switch prev.(type) {
-		case *Var, *Raw, *Const:
+		switch pv := prev.(type) {
+		case *Var:
+			// A canonical binding can receive the literal edge value with an
+			// assignment at this join; the other edge already reads the same
+			// variable.
+			if pv.Name != name {
+				continue
+			}
+		case *Raw, *Const:
 			continue
 		}
 		if regs == nil {

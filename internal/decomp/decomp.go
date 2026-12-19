@@ -688,13 +688,17 @@ func (d *dctx) emitRange(lo, hi int, lp *loop) {
 			break
 		}
 		if ti, ok := d.cfg.tryAt[i]; ok && !d.tryEmitted[ti] {
+			before := len(d.stmts)
 			next := d.emitTry(i, ti, hi, lp)
+			// A structured try whose body and handlers all terminate does not
+			// fall through to the next layout block; later blocks reached only
+			// by a separate edge must restore their own entry environment.
+			linearFlow = stmtsFallThrough(d.stmts[before:])
 			if next > i {
 				i = next
 			} else {
 				i++
 			}
-			linearFlow = true
 			continue
 		}
 		if hidx, ok := d.cfg.handlerAt[i]; ok && !d.handled[i] {
@@ -1097,6 +1101,39 @@ func isVar(e Expr, name string) bool {
 	return ok && v.Name == name
 }
 
+// stmtsFallThrough reports whether a statement list can complete normally.
+// It is conservative for constructs whose fallthrough is not obvious: only a
+// trailing terminal statement, or a try/if whose every exit terminates, is
+// known not to reach the following statement.
+func stmtsFallThrough(stmts []Stmt) bool {
+	if len(stmts) == 0 {
+		return true
+	}
+	switch x := stmts[len(stmts)-1].(type) {
+	case *Return, *Throw, *Break, *Continue, *labeledBreak, *labeledContinue, *Goto:
+		return false
+	case *Try:
+		if len(x.Finally) > 0 && !stmtsFallThrough(x.Finally) {
+			return false
+		}
+		if stmtsFallThrough(x.Body) {
+			return true
+		}
+		for _, c := range x.Catches {
+			if stmtsFallThrough(c.Body) {
+				return true
+			}
+		}
+		return false
+	case *If:
+		if len(x.Else) == 0 {
+			return true
+		}
+		return stmtsFallThrough(x.Then) || stmtsFallThrough(x.Else)
+	}
+	return true
+}
+
 func endsTerminal(stmts []Stmt) bool {
 	if len(stmts) == 0 {
 		return false
@@ -1296,7 +1333,11 @@ func (d *dctx) emitSharedTargetArm(cond Expr, i, t, f, join, hi int, lp *loop) (
 	if !d.armCrossesInto(f, t, join) {
 		return 0, false
 	}
-	regs := d.cfg.writtenRegs(f, t)
+	// Include writes in the shared continuation [t, join) so a register that
+	// one edge overwrites and the other jump edge preserves is materialized
+	// to its canonical name before the branch; otherwise the jump edge skips
+	// the assignment and the join loses its value.
+	regs := d.cfg.writtenRegs(f, join)
 	subst := d.materializeSubst(regs)
 	cond = replaceExprMap(cond, subst)
 	d.env.acc = replaceExprMap(d.env.acc, subst)
