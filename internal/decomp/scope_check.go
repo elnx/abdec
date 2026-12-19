@@ -91,8 +91,20 @@ func hoistEscapingLets(stmts []Stmt, predeclared map[string]bool) []Stmt {
 			names[l.Name] = true
 		}
 	})
+	// Repair reads of compiler temporaries whose declaration was removed
+	// earlier (for example a for-of setup binding dropped by recovery). A
+	// stale copy has no definition and cannot be resolved; a real definition
+	// without a declaration gets a method-level declaration.
+	declared := make(map[string]bool, len(names)+len(predeclared))
+	for name := range names {
+		declared[name] = true
+	}
+	for name := range predeclared {
+		declared[name] = true
+	}
+	stmts, extra := repairUndeclaredTemps(stmts, declared)
 	if len(names) == 0 {
-		return stmts
+		return prependTempDecls(stmts, extra)
 	}
 	// A direct method-level `let` already covers later reads; hoisting another
 	// declaration with the same name would declare it twice in one scope.
@@ -110,7 +122,7 @@ func hoistEscapingLets(stmts []Stmt, predeclared map[string]bool) []Stmt {
 	}
 	c.scanList(stmts, readSet{})
 	if len(c.esc) == 0 {
-		return stmts
+		return prependTempDecls(stmts, extra)
 	}
 	c.splitEscapingForInit(stmts)
 	var prefix []Stmt
@@ -145,10 +157,147 @@ func hoistEscapingLets(stmts []Stmt, predeclared map[string]bool) []Stmt {
 			l.Type = ""
 		}
 	})
+	if len(extra) > 0 {
+		decls := make([]Stmt, 0, len(extra))
+		for _, name := range extra {
+			decls = append(decls, &Let{Name: name, Decl: true})
+		}
+		prefix = append(decls, prefix...)
+	}
 	if len(prefix) == 0 {
 		return stmts
 	}
 	return append(prefix, stmts...)
+}
+
+// prependTempDecls prepends bare declarations for repaired temporaries.
+func prependTempDecls(stmts []Stmt, extra []string) []Stmt {
+	if len(extra) == 0 {
+		return stmts
+	}
+	decls := make([]Stmt, 0, len(extra)+len(stmts))
+	for _, name := range extra {
+		decls = append(decls, &Let{Name: name, Decl: true})
+	}
+	return append(decls, stmts...)
+}
+
+// repairUndeclaredTemps drops stale compiler-temporary writebacks whose name
+// has neither a declaration nor a definition anywhere in the method. For
+// remaining undefined temporaries it returns sorted names to declare at method
+// entry, so every emitted temporary read resolves in scope.
+func repairUndeclaredTemps(stmts []Stmt, declared map[string]bool) ([]Stmt, []string) {
+	if len(stmts) == 0 {
+		return stmts, nil
+	}
+	defined := map[string]bool{}
+	forEachStmt(stmts, func(s Stmt) {
+		switch x := s.(type) {
+		case *Let:
+			if tempName(x.Name) && !declared[x.Name] {
+				defined[x.Name] = true
+			}
+		case *Assign:
+			if v, ok := x.Target.(*Var); ok && tempName(v.Name) && !declared[v.Name] {
+				defined[v.Name] = true
+			}
+		}
+	})
+	uses := map[string]int{}
+	for _, s := range stmts {
+		collectUses(s, uses)
+	}
+	stale := map[string]bool{}
+	for name := range uses {
+		if tempName(name) && !declared[name] && !defined[name] {
+			stale[name] = true
+		}
+	}
+	if len(stale) > 0 {
+		stmts = pruneStaleTempStmts(stmts, stale, declared)
+	}
+	extra := map[string]bool{}
+	for name := range defined {
+		extra[name] = true
+	}
+	if len(stale) > 0 {
+		remaining := map[string]int{}
+		for _, s := range stmts {
+			collectUses(s, remaining)
+		}
+		for name := range stale {
+			if remaining[name] > 0 {
+				extra[name] = true
+			}
+		}
+		for _, tok := range identTokens(cleanupOpaqueText(stmts)) {
+			if stale[tok] {
+				extra[tok] = true
+			}
+		}
+	}
+	if len(extra) == 0 {
+		return stmts, nil
+	}
+	out := make([]string, 0, len(extra))
+	for name := range extra {
+		out = append(out, name)
+	}
+	slices.Sort(out)
+	return stmts, out
+}
+
+// pruneStaleTempStmts removes side-effect-free statements that only copy or
+// evaluate an undefined compiler temporary. Evaluation of a bare variable has
+// no effect, and the source program had no such user statement; the writes are
+// register materialization left over after the temporary was removed.
+func pruneStaleTempStmts(stmts []Stmt, stale, declared map[string]bool) []Stmt {
+	out := stmts[:0]
+	for _, s := range stmts {
+		switch x := s.(type) {
+		case *If:
+			x.Then = pruneStaleTempStmts(x.Then, stale, declared)
+			x.Else = pruneStaleTempStmts(x.Else, stale, declared)
+		case *While:
+			x.Body = pruneStaleTempStmts(x.Body, stale, declared)
+		case *DoWhile:
+			x.Body = pruneStaleTempStmts(x.Body, stale, declared)
+		case *For:
+			x.Init = pruneStaleTempStmts(x.Init, stale, declared)
+			x.Post = pruneStaleTempStmts(x.Post, stale, declared)
+			x.Body = pruneStaleTempStmts(x.Body, stale, declared)
+		case *ForOf:
+			x.Body = pruneStaleTempStmts(x.Body, stale, declared)
+		case *Switch:
+			for i := range x.Cases {
+				x.Cases[i].Body = pruneStaleTempStmts(x.Cases[i].Body, stale, declared)
+			}
+		case *Try:
+			x.Body = pruneStaleTempStmts(x.Body, stale, declared)
+			for i := range x.Catches {
+				x.Catches[i].Body = pruneStaleTempStmts(x.Catches[i].Body, stale, declared)
+			}
+			x.Finally = pruneStaleTempStmts(x.Finally, stale, declared)
+		}
+		drop := false
+		switch x := s.(type) {
+		case *Assign:
+			if tv, ok := x.Target.(*Var); ok {
+				if v, ok := x.Value.(*Var); ok && stale[v.Name] &&
+					(declared[tv.Name] || stale[tv.Name]) {
+					drop = true
+				}
+			}
+		case *ExprStmt:
+			if v, ok := x.Value.(*Var); ok && stale[v.Name] {
+				drop = true
+			}
+		}
+		if !drop {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // splitEscapingForInit handles a for header that mixes declarations with the

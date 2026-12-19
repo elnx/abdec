@@ -5,54 +5,66 @@ import "strings"
 // cleanup performs a conservative single-use inlining pass. Calls are only
 // moved into the immediately following statement, which preserves evaluation
 // order. Pure values can also be folded into later statements.
+//
+// Use counts and opaque raw text cover the whole method, not just the current
+// statement list: the emitter can leave a register writeback or loop update in
+// an enclosing list that still reads a declaration emitted inside a nested
+// block. Removing or inlining that declaration locally would leave the outer
+// read unresolved.
 func cleanup(stmts []Stmt) []Stmt {
+	if len(stmts) == 0 {
+		return stmts
+	}
+	uses := map[string]int{}
+	for _, s := range stmts {
+		collectUses(s, uses)
+	}
+	raw := cleanupOpaqueText(stmts)
+	return cleanupList(stmts, uses, raw)
+}
+
+// cleanupList performs the cleanup rewrites for one statement list while
+// updating the method-wide use counts for every removed or inlined binding.
+func cleanupList(stmts []Stmt, uses map[string]int, raw string) []Stmt {
 	for i := range stmts {
 		switch s := stmts[i].(type) {
 		case *If:
-			s.Then = cleanup(s.Then)
-			s.Else = cleanup(s.Else)
+			s.Then = cleanupList(s.Then, uses, raw)
+			s.Else = cleanupList(s.Else, uses, raw)
 		case *While:
-			s.Body = cleanup(s.Body)
+			s.Body = cleanupList(s.Body, uses, raw)
 		case *DoWhile:
-			s.Body = cleanup(s.Body)
+			s.Body = cleanupList(s.Body, uses, raw)
 		case *For:
-			s.Init = cleanup(s.Init)
-			s.Post = cleanup(s.Post)
-			s.Body = cleanup(s.Body)
+			s.Init = cleanupList(s.Init, uses, raw)
+			s.Post = cleanupList(s.Post, uses, raw)
+			s.Body = cleanupList(s.Body, uses, raw)
 		case *ForOf:
-			s.Body = cleanup(s.Body)
+			s.Body = cleanupList(s.Body, uses, raw)
 		case *Switch:
 			for i := range s.Cases {
-				s.Cases[i].Body = cleanup(s.Cases[i].Body)
+				s.Cases[i].Body = cleanupList(s.Cases[i].Body, uses, raw)
 			}
 		case *Try:
-			s.Body = cleanup(s.Body)
+			s.Body = cleanupList(s.Body, uses, raw)
 			for i := range s.Catches {
-				s.Catches[i].Body = cleanup(s.Catches[i].Body)
+				s.Catches[i].Body = cleanupList(s.Catches[i].Body, uses, raw)
 			}
-			s.Finally = cleanup(s.Finally)
+			s.Finally = cleanupList(s.Finally, uses, raw)
 		}
 	}
-	// Raw statements are emitted verbatim, so their operands cannot be
-	// rewritten. Treat every name mentioned there as used to stay sound.
-	raw := rawText(stmts)
 	for i := 0; i+1 < len(stmts); {
 		l, ok := stmts[i].(*Let)
 		if !ok || l.Value == nil || !strings.HasPrefix(l.Name, "$t") {
 			i++
 			continue
 		}
-		if strings.Contains(raw, l.Name) {
+		if strings.Contains(raw, l.Name) || countUsesInExpr(l.Value, l.Name) > 0 {
 			i++
 			continue
 		}
 		next := stmts[i+1]
-		total := 0
-		for j, s := range stmts {
-			if j != i {
-				total += countUses(s, l.Name)
-			}
-		}
+		total := uses[l.Name]
 		okInline := false
 		switch n := next.(type) {
 		case *Assign:
@@ -78,7 +90,12 @@ func cleanup(stmts []Stmt) []Stmt {
 			i++
 			continue
 		}
+		used := countUses(next, l.Name)
 		stmts[i+1] = substStmt(next, l.Name, l.Value)
+		uses[l.Name] -= used
+		if uses[l.Name] <= 0 {
+			delete(uses, l.Name)
+		}
 		stmts = append(stmts[:i], stmts[i+1:]...)
 		// Retry the same position: a chain let t0 = f(); let t1 = t0;
 		// return t1; should collapse completely.
@@ -87,19 +104,16 @@ func cleanup(stmts []Stmt) []Stmt {
 		}
 	}
 	// Drop unused locals introduced for branch/loop materialization.
-	usesAll := map[string]int{}
-	for _, s := range stmts {
-		collectUses(s, usesAll)
-	}
 	for i := 0; i < len(stmts); {
 		l, ok := stmts[i].(*Let)
 		if !ok || l.Name == "" || strings.HasPrefix(l.Name, "$") {
 			i++
 			continue
 		}
-		if usesAll[l.Name] == 0 && !strings.Contains(raw, l.Name) &&
+		if uses[l.Name] == 0 && !strings.Contains(raw, l.Name) &&
 			(l.Value == nil || pureExpr(l.Value)) {
-			delete(usesAll, l.Name)
+			removeExprUses(l.Value, uses)
+			delete(uses, l.Name)
 			stmts = append(stmts[:i], stmts[i+1:]...)
 			continue
 		}
@@ -112,19 +126,59 @@ func cleanup(stmts []Stmt) []Stmt {
 			i++
 			continue
 		}
-		uses := 0
-		for j, s := range stmts {
-			if j != i {
-				uses += countUses(s, l.Name)
-			}
-		}
-		if uses == 0 && !strings.Contains(raw, l.Name) {
+		if uses[l.Name] == 0 && !strings.Contains(raw, l.Name) {
+			removeExprUses(l.Value, uses)
+			delete(uses, l.Name)
 			stmts = append(stmts[:i], stmts[i+1:]...)
 			continue
 		}
 		i++
 	}
 	return stmts
+}
+
+// cleanupOpaqueText collects the text of opaque raw statements and raw
+// expressions. Their operands cannot be rewritten, so any name mentioned in
+// them must keep its declaration.
+func cleanupOpaqueText(stmts []Stmt) string {
+	var b strings.Builder
+	walkBody(stmts, func(e Expr) {
+		switch x := e.(type) {
+		case *Raw:
+			b.WriteString(x.Text)
+			b.WriteByte('\n')
+		case *ProtocolExpr:
+			b.WriteString(exprString(x))
+			b.WriteByte('\n')
+		}
+	}, func(text string) {
+		b.WriteString(text)
+		b.WriteByte('\n')
+	})
+	if raw := rawText(stmts); raw != "" {
+		// rawText covers RawStmt nested in lists that walkBody also reaches;
+		// writing it once more only makes the check more conservative.
+		b.WriteString(raw)
+	}
+	return b.String()
+}
+
+// removeExprUses subtracts the variable reads in e from the use counts. It is
+// used when a pure dead binding is dropped so declarations it referenced can
+// collapse in the same pass.
+func removeExprUses(e Expr, out map[string]int) {
+	if e == nil {
+		return
+	}
+	tmp := map[string]int{}
+	addUses(e, tmp)
+	for name, n := range tmp {
+		if v := out[name] - n; v > 0 {
+			out[name] = v
+		} else {
+			delete(out, name)
+		}
+	}
 }
 
 // rawText concatenates the verbatim text of every RawStmt in the list.
@@ -228,6 +282,10 @@ func conditionalUse(e Expr, name string) bool {
 		}
 	case *Await:
 		return conditionalUse(x.X, name)
+	case *Cast:
+		return conditionalUse(x.X, name)
+	case *ProtocolExpr:
+		return conditionalUse(x.Target, name)
 	case *Arrow:
 		// The arrow body runs later, so moving an effectful value into any
 		// reference there would delay evaluation.
@@ -308,6 +366,82 @@ func collectUses(s Stmt, out map[string]int) {
 	}
 }
 
+// collectReadUses records only variable reads in s, unlike collectUses which
+// also counts assignment targets as references. Compiler temporaries are
+// written by materialization assignments as well as read, so rewrite passes
+// need read counts to decide whether a declaration is still observable.
+func collectReadUses(s Stmt, out map[string]int) {
+	switch x := s.(type) {
+	case *Let:
+		addUses(x.Value, out)
+	case *Assign:
+		if _, bare := x.Target.(*Var); !bare {
+			addUses(x.Target, out)
+		}
+		addUses(x.Value, out)
+	case *ExprStmt:
+		addUses(x.Value, out)
+	case *Return:
+		addUses(x.Value, out)
+	case *If:
+		addUses(x.Cond, out)
+		for _, st := range x.Then {
+			collectReadUses(st, out)
+		}
+		for _, st := range x.Else {
+			collectReadUses(st, out)
+		}
+	case *While:
+		addUses(x.Cond, out)
+		for _, st := range x.Body {
+			collectReadUses(st, out)
+		}
+	case *DoWhile:
+		addUses(x.Cond, out)
+		for _, st := range x.Body {
+			collectReadUses(st, out)
+		}
+	case *For:
+		for _, st := range x.Init {
+			collectReadUses(st, out)
+		}
+		addUses(x.Cond, out)
+		for _, st := range x.Post {
+			collectReadUses(st, out)
+		}
+		for _, st := range x.Body {
+			collectReadUses(st, out)
+		}
+	case *ForOf:
+		addUses(x.Iterable, out)
+		for _, st := range x.Body {
+			collectReadUses(st, out)
+		}
+	case *Switch:
+		addUses(x.Discriminant, out)
+		for _, c := range x.Cases {
+			addUses(c.Value, out)
+			for _, st := range c.Body {
+				collectReadUses(st, out)
+			}
+		}
+	case *Throw:
+		addUses(x.Value, out)
+	case *Try:
+		for _, st := range x.Body {
+			collectReadUses(st, out)
+		}
+		for _, c := range x.Catches {
+			for _, st := range c.Body {
+				collectReadUses(st, out)
+			}
+		}
+		for _, st := range x.Finally {
+			collectReadUses(st, out)
+		}
+	}
+}
+
 func addUses(e Expr, out map[string]int) {
 	switch x := e.(type) {
 	case *Var:
@@ -346,6 +480,10 @@ func addUses(e Expr, out map[string]int) {
 		}
 	case *Await:
 		addUses(x.X, out)
+	case *Cast:
+		addUses(x.X, out)
+	case *ProtocolExpr:
+		addUses(x.Target, out)
 	case *Arrow:
 		arrowWalkExprs(x, func(inner Expr) {
 			if v, ok := inner.(*Var); ok {
@@ -479,6 +617,10 @@ func countUsesInExpr(e Expr, name string) int {
 		return n
 	case *Await:
 		return countUsesInExpr(x.X, name)
+	case *Cast:
+		return countUsesInExpr(x.X, name)
+	case *ProtocolExpr:
+		return countUsesInExpr(x.Target, name)
 	case *Arrow:
 		return arrowCountUses(x, name)
 	}
@@ -600,6 +742,10 @@ func substExpr(e Expr, name string, repl Expr) Expr {
 		}
 	case *Await:
 		x.X = substExpr(x.X, name, repl)
+	case *Cast:
+		x.X = substExpr(x.X, name, repl)
+	case *ProtocolExpr:
+		x.Target = substExpr(x.Target, name, repl)
 	case *Arrow:
 		if arrowBoundNames(x)[name] {
 			return e

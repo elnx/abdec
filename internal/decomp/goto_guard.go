@@ -316,6 +316,14 @@ func pruneUnreachableList(list []Stmt) []Stmt {
 			} else if guardStmtHasLabel(s) {
 				// A jump into a label inside the container can fall through.
 				dead = false
+			} else if l, ok := s.(*Let); ok && l.Decl && l.Name != "" {
+				// A lexical declaration still creates a binding for code
+				// reached by a later label jump, even though its initializer
+				// is unreachable. Keep the bare declaration so that code does
+				// not read an otherwise unresolved name.
+				out = append(out, &Let{Name: l.Name, Type: l.Type, Decl: true})
+				changed = true
+				continue
 			} else {
 				changed = true
 				continue

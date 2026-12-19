@@ -234,6 +234,8 @@ func tempCollectExpr(e Expr, stats map[string]*tempInfo, opaque *strings.Builder
 		}
 	case *Await:
 		tempCollectExpr(x.X, stats, opaque)
+	case *Cast:
+		tempCollectExpr(x.X, stats, opaque)
 	case *Arrow:
 		if x.Result != nil {
 			tempCollectExpr(x.Result, stats, opaque)
@@ -328,6 +330,10 @@ func tempWalkVars(e Expr, fn func(string)) {
 		}
 	case *Await:
 		tempWalkVars(x.X, fn)
+	case *Cast:
+		tempWalkVars(x.X, fn)
+	case *ProtocolExpr:
+		tempWalkVars(x.Target, fn)
 	case *Arrow:
 		arrowWalkExprs(x, func(inner Expr) {
 			if v, ok := inner.(*Var); ok {

@@ -22,7 +22,7 @@ func dropDeadLocalStores(stmts []Stmt, known map[string]bool) []Stmt {
 	}
 	for range 4 {
 		reads, stores := localUseCounts(stmts)
-		raw := rawText(stmts)
+		raw := cleanupOpaqueText(stmts)
 		next, changed := dropDeadLocalList(stmts, known, reads, stores, raw)
 		stmts = next
 		if !changed {

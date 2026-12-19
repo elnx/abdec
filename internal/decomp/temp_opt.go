@@ -24,31 +24,40 @@ func foldOrderedAccDiamonds(stmts []Stmt) []Stmt {
 	if len(stmts) == 0 {
 		return stmts
 	}
+	uses := map[string]int{}
+	for _, s := range stmts {
+		collectReadUses(s, uses)
+	}
+	raw := cleanupOpaqueText(stmts)
+	return foldOrderedAccList(stmts, uses, raw)
+}
+
+func foldOrderedAccList(stmts []Stmt, uses map[string]int, raw string) []Stmt {
 	for _, s := range stmts {
 		switch x := s.(type) {
 		case *If:
-			x.Then = foldOrderedAccDiamonds(x.Then)
-			x.Else = foldOrderedAccDiamonds(x.Else)
+			x.Then = foldOrderedAccList(x.Then, uses, raw)
+			x.Else = foldOrderedAccList(x.Else, uses, raw)
 		case *While:
-			x.Body = foldOrderedAccDiamonds(x.Body)
+			x.Body = foldOrderedAccList(x.Body, uses, raw)
 		case *DoWhile:
-			x.Body = foldOrderedAccDiamonds(x.Body)
+			x.Body = foldOrderedAccList(x.Body, uses, raw)
 		case *For:
-			x.Init = foldOrderedAccDiamonds(x.Init)
-			x.Post = foldOrderedAccDiamonds(x.Post)
-			x.Body = foldOrderedAccDiamonds(x.Body)
+			x.Init = foldOrderedAccList(x.Init, uses, raw)
+			x.Post = foldOrderedAccList(x.Post, uses, raw)
+			x.Body = foldOrderedAccList(x.Body, uses, raw)
 		case *ForOf:
-			x.Body = foldOrderedAccDiamonds(x.Body)
+			x.Body = foldOrderedAccList(x.Body, uses, raw)
 		case *Switch:
 			for i := range x.Cases {
-				x.Cases[i].Body = foldOrderedAccDiamonds(x.Cases[i].Body)
+				x.Cases[i].Body = foldOrderedAccList(x.Cases[i].Body, uses, raw)
 			}
 		case *Try:
-			x.Body = foldOrderedAccDiamonds(x.Body)
+			x.Body = foldOrderedAccList(x.Body, uses, raw)
 			for i := range x.Catches {
-				x.Catches[i].Body = foldOrderedAccDiamonds(x.Catches[i].Body)
+				x.Catches[i].Body = foldOrderedAccList(x.Catches[i].Body, uses, raw)
 			}
-			x.Finally = foldOrderedAccDiamonds(x.Finally)
+			x.Finally = foldOrderedAccList(x.Finally, uses, raw)
 		}
 	}
 	out := stmts[:0]
@@ -59,7 +68,12 @@ func foldOrderedAccDiamonds(stmts []Stmt) []Stmt {
 				optExprUses(l.Value, l.Name) == 0 {
 				if ifStmt, ok := stmts[i+1].(*If); ok && ifStmt.Cond != nil {
 					if tern, ok := orderedAccDiamondTernary(l, ifStmt); ok {
-						if countUsesInListExcept(stmts, l.Name, i, i+1) == 0 && tempSafe(tern) {
+						remaining := uses[l.Name]
+						if v, ok := ifStmt.Cond.(*Var); ok && v.Name == l.Name {
+							remaining--
+						}
+						uses[l.Name] = remaining
+						if remaining == 0 && tempSafe(tern) && !strings.Contains(raw, l.Name) {
 							i += 2
 							continue
 						}
@@ -73,7 +87,7 @@ func foldOrderedAccDiamonds(stmts []Stmt) []Stmt {
 		out = append(out, stmts[i])
 		i++
 	}
-	return foldAccBoolBranches(out)
+	return foldAccBoolList(out, uses, raw)
 }
 
 // foldAccBoolBranches folds a hoisted boolean accumulator whose only stores
@@ -92,18 +106,31 @@ func foldAccBoolBranches(stmts []Stmt) []Stmt {
 	if len(stmts) < 2 {
 		return stmts
 	}
-	raw := rawText(stmts)
+	uses := map[string]int{}
+	for _, s := range stmts {
+		collectReadUses(s, uses)
+	}
+	return foldAccBoolList(stmts, uses, cleanupOpaqueText(stmts))
+}
+
+func foldAccBoolList(stmts []Stmt, uses map[string]int, raw string) []Stmt {
+	if len(stmts) < 2 {
+		return stmts
+	}
 	out := make([]Stmt, 0, len(stmts))
 	for i := 0; i < len(stmts); {
 		if i+2 < len(stmts) {
 			if l, ok := stmts[i].(*Let); ok && l.Value == nil && strings.HasPrefix(l.Name, "$acc") {
 				if branch, ok := stmts[i+1].(*If); ok {
 					if nextIf, ok := stmts[i+2].(*If); ok {
-						if repl, ok := foldAccBoolBranch(l.Name, branch, nextIf, stmts, i, i+1, raw); ok &&
-							countTempLets(stmts, l.Name, l) == 0 {
-							out = append(out, repl)
-							i += 3
-							continue
+						if uses[l.Name] == 1 && !strings.Contains(raw, l.Name) {
+							if repl, ok := foldAccBoolBranch(l.Name, branch, nextIf, raw); ok &&
+								countTempLets(stmts, l.Name, l) == 0 {
+								uses[l.Name] = 0
+								out = append(out, repl)
+								i += 3
+								continue
+							}
 						}
 					}
 				}
@@ -112,9 +139,10 @@ func foldAccBoolBranches(stmts []Stmt) []Stmt {
 		if i+1 < len(stmts) {
 			if branch, ok := stmts[i].(*If); ok {
 				if nextIf, ok := stmts[i+1].(*If); ok {
-					if name, ok := accBoolBranchName(branch); ok &&
+					if name, ok := accBoolBranchName(branch); ok && uses[name] == 1 &&
 						countTempLets(stmts, name, nil) == 0 {
-						if repl, ok := foldAccBoolBranch(name, branch, nextIf, stmts, i, -1, raw); ok {
+						if repl, ok := foldAccBoolBranch(name, branch, nextIf, raw); ok {
+							uses[name] = 0
 							out = append(out, repl)
 							i += 2
 							continue
@@ -166,7 +194,7 @@ func countTempLets(stmts []Stmt, name string, skip *Let) int {
 	return n
 }
 
-func foldAccBoolBranch(name string, branch, nextIf *If, stmts []Stmt, i, skipB int, raw string) (Stmt, bool) {
+func foldAccBoolBranch(name string, branch, nextIf *If, raw string) (Stmt, bool) {
 	thenVal, ok := accBoolAssign(branch.Then, name)
 	if !ok {
 		return nil, false
@@ -176,6 +204,9 @@ func foldAccBoolBranch(name string, branch, nextIf *If, stmts []Stmt, i, skipB i
 		return nil, false
 	}
 	if branch.Cond == nil || nextIf.Cond == nil {
+		return nil, false
+	}
+	if optExprUses(branch.Cond, name) > 0 {
 		return nil, false
 	}
 	negated := false
@@ -192,9 +223,6 @@ func foldAccBoolBranch(name string, branch, nextIf *If, stmts []Stmt, i, skipB i
 		negated = true
 	}
 	if mentionsIdent(raw, name) {
-		return nil, false
-	}
-	if countUsesInListExcept(stmts, name, i, skipB) != 1 {
 		return nil, false
 	}
 	// acc is true when branch.Cond is truthy (thenVal true) or falsy
@@ -343,6 +371,8 @@ func optExprUses(e Expr, name string) int {
 		return n
 	case *Await:
 		return optExprUses(x.X, name)
+	case *ProtocolExpr:
+		return optExprUses(x.Target, name)
 	case *Arrow:
 		return arrowCountUses(x, name)
 	}
@@ -439,34 +469,45 @@ func inlineMovableTemps(stmts []Stmt) []Stmt {
 	if len(stmts) == 0 {
 		return stmts
 	}
+	uses := map[string]int{}
+	for _, s := range stmts {
+		collectReadUses(s, uses)
+	}
+	raw := cleanupOpaqueText(stmts)
+	return inlineMovableTempsList(stmts, uses, raw)
+}
+
+func inlineMovableTempsList(stmts []Stmt, uses map[string]int, raw string) []Stmt {
+	if len(stmts) == 0 {
+		return stmts
+	}
 	for _, s := range stmts {
 		switch x := s.(type) {
 		case *If:
-			x.Then = inlineMovableTemps(x.Then)
-			x.Else = inlineMovableTemps(x.Else)
+			x.Then = inlineMovableTempsList(x.Then, uses, raw)
+			x.Else = inlineMovableTempsList(x.Else, uses, raw)
 		case *While:
-			x.Body = inlineMovableTemps(x.Body)
+			x.Body = inlineMovableTempsList(x.Body, uses, raw)
 		case *DoWhile:
-			x.Body = inlineMovableTemps(x.Body)
+			x.Body = inlineMovableTempsList(x.Body, uses, raw)
 		case *For:
-			x.Init = inlineMovableTemps(x.Init)
-			x.Post = inlineMovableTemps(x.Post)
-			x.Body = inlineMovableTemps(x.Body)
+			x.Init = inlineMovableTempsList(x.Init, uses, raw)
+			x.Post = inlineMovableTempsList(x.Post, uses, raw)
+			x.Body = inlineMovableTempsList(x.Body, uses, raw)
 		case *ForOf:
-			x.Body = inlineMovableTemps(x.Body)
+			x.Body = inlineMovableTempsList(x.Body, uses, raw)
 		case *Switch:
 			for i := range x.Cases {
-				x.Cases[i].Body = inlineMovableTemps(x.Cases[i].Body)
+				x.Cases[i].Body = inlineMovableTempsList(x.Cases[i].Body, uses, raw)
 			}
 		case *Try:
-			x.Body = inlineMovableTemps(x.Body)
+			x.Body = inlineMovableTempsList(x.Body, uses, raw)
 			for i := range x.Catches {
-				x.Catches[i].Body = inlineMovableTemps(x.Catches[i].Body)
+				x.Catches[i].Body = inlineMovableTempsList(x.Catches[i].Body, uses, raw)
 			}
-			x.Finally = inlineMovableTemps(x.Finally)
+			x.Finally = inlineMovableTempsList(x.Finally, uses, raw)
 		}
 	}
-	raw := rawText(stmts)
 	out := stmts[:0]
 	for i := 0; i < len(stmts); {
 		if i+1 < len(stmts) {
@@ -475,11 +516,16 @@ func inlineMovableTemps(stmts []Stmt) []Stmt {
 				movableTempExpr(l.Value) {
 				next := stmts[i+1]
 				if optStmtUses(next, l.Name) == 1 && !conditionalUseStmt(next, l.Name) &&
-					!strings.Contains(rawText([]Stmt{next}), l.Name) &&
-					countUsesInListExcept(stmts, l.Name, i, -1) == 1 {
+					!strings.Contains(cleanupOpaqueText([]Stmt{next}), l.Name) &&
+					uses[l.Name] == 1 {
 					found, safe := optStmtUseSafe(next, l.Name)
 					if found && safe {
+						used := optStmtUses(next, l.Name)
 						out = append(out, substStmtOpt(next, l.Name, l.Value))
+						uses[l.Name] -= used
+						if uses[l.Name] <= 0 {
+							delete(uses, l.Name)
+						}
 						i += 2
 						continue
 					}
@@ -796,6 +842,8 @@ func substExprOpt(e Expr, name string, repl Expr) Expr {
 		}
 	case *Await:
 		x.X = substExprOpt(x.X, name, repl)
+	case *ProtocolExpr:
+		x.Target = substExprOpt(x.Target, name, repl)
 	case *Arrow:
 		if arrowBoundNames(x)[name] {
 			return e
