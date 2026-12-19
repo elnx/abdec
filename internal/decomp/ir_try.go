@@ -20,6 +20,42 @@ func irBuildRegionTree(c *cfg) *region {
 	return enforceRegionCoverage(c, irBuildRegionRange(c, 0, len(c.blocks), map[int]bool{}))
 }
 
+// irBuildShortRegionTree builds the IR region tree with short-circuit
+// condition regions enabled. It is tried only when the baseline tree contains
+// an opaque fallback, so methods the baseline backend already structures keep
+// their existing tree and output unchanged.
+func irBuildShortRegionTree(c *cfg) *region {
+	if c == nil || len(c.blocks) == 0 {
+		return &region{kind: regionSeq}
+	}
+	b := newIRRegionBuilder(c)
+	b.shortIf = true
+	return enforceRegionCoverage(c, b.parse(0, len(c.blocks)))
+}
+
+// irChooseRegions returns the baseline region tree when it is fully structured,
+// otherwise the short-circuit-aware tree when that one covers every block.
+func irChooseRegions(c *cfg, current *region) *region {
+	return irChooseRegionsMode(c, current, true)
+}
+
+func irChooseRegionsMode(c *cfg, current *region, allowShort bool) *region {
+	if c == nil {
+		return current
+	}
+	if len(c.tries) != 0 {
+		current = irBuildRegionTree(c)
+	} else if current == nil {
+		current = buildRegionTree(c)
+	}
+	if allowShort && regionUnsupportedReason(current) != "" {
+		if alt := irBuildShortRegionTree(c); alt != nil && regionUnsupportedReason(alt) == "" {
+			return alt
+		}
+	}
+	return current
+}
+
 func irBuildRegionRange(c *cfg, lo, hi int, active map[int]bool) *region {
 	if c == nil {
 		return &region{kind: regionSeq, lo: lo, hi: hi}
@@ -48,6 +84,7 @@ type irRegionBuilder struct {
 	activeTry  map[int]bool
 	activeLoop map[int]bool
 	claimed    []bool
+	shortIf    bool
 }
 
 func newIRRegionBuilder(c *cfg) *irRegionBuilder {
@@ -124,6 +161,11 @@ func (b *irRegionBuilder) parseOne(i, hi int) *region {
 	if len(blk.insts) > 0 {
 		last := blk.insts[len(blk.insts)-1]
 		if last.Insn != nil && last.Insn.Jump && last.Insn.Cond {
+			if b.shortIf {
+				if r := b.parseShortIf(i, hi); r != nil {
+					return r
+				}
+			}
 			return b.parseIf(i, hi)
 		}
 	}

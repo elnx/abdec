@@ -28,10 +28,8 @@ func decompileIR(f *abc.File, m *abc.Method) (*dctx, bool) {
 		return nil, false
 	}
 	d := newDctx(f, m)
-	if len(d.cfg.tries) != 0 {
-		d.regions = irBuildRegionTree(d.cfg)
-		d.regionByStart = indexRegionStarts(d.regions)
-	}
+	d.regions = irChooseRegionsMode(d.cfg, d.regions, !anonymousLambdaMethod(m))
+	d.regionByStart = indexRegionStarts(d.regions)
 	if _, ok := irCheckCFG(d.cfg, d.regions); !ok {
 		return nil, false
 	}

@@ -99,6 +99,8 @@ func (e *irEmitter) emitRegion(r *region, next int) bool {
 		return e.emitLoop(r, next)
 	case regionTry:
 		return e.emitTryRegion(r, next)
+	case regionShortIf:
+		return e.emitShortIf(r, next)
 	}
 	return false
 }

@@ -389,7 +389,11 @@ func (e *irEmitter) expr(v *irValue) Expr {
 		if len(in.args) < 2 {
 			return undefinedExpr()
 		}
-		return &Bin{Op: in.name, L: e.expr(in.args[0]), R: e.expr(in.args[1])}
+		bin := &Bin{Op: in.name, L: e.expr(in.args[0]), R: e.expr(in.args[1])}
+		if v, ok := evalConstExpr(bin); ok && v.kind == constBool {
+			return boolExpr(v.b)
+		}
+		return bin
 	case irOpUn:
 		if len(in.args) == 0 {
 			return undefinedExpr()

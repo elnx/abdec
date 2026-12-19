@@ -31,7 +31,7 @@ var irSupportedOps = func() map[string]bool {
 		"nop": true,
 
 		"lda": true, "sta": true, "mov": true,
-		"ldai": true, "fldai": true, "lda.str": true,
+		"ldai": true, "fldai": true, "lda.str": true, "ldbigint": true,
 		"ldnull": true, "ldundefined": true, "ldtrue": true, "ldfalse": true,
 		"ldhole": true, "ldnan": true, "ldinfinity": true,
 		"ldthis": true, "ldglobal": true, "ldglobalvar": true, "ldsymbol": true,
@@ -43,10 +43,14 @@ var irSupportedOps = func() map[string]bool {
 		"ldobjbyname": true, "ldobjbyvalue": true, "ldobjbyindex": true,
 		"stobjbyname": true, "stownbyname": true,
 		"stobjbyvalue": true, "stownbyvalue": true,
-		"stobjbyindex": true, "stownbyindex": true,
+		"stobjbyindex": true, "stownbyindex": true, "stownbyvaluewithnameset": true,
 		"definepropertybyname": true, "definefieldbyname": true,
 		"definepropertybyvalue": true, "definefieldbyvalue": true,
 		"ldsuperbyname": true, "stsuperbyname": true,
+		"definegettersetterbyvalue": true,
+		"delobjprop":                true, "setobjectwithproto": true, "copydataproperties": true,
+		"dynamicimport": true, "apply": true,
+		"copyrestargs": true, "supercallspread": true, "getunmappedargs": true,
 
 		"tryldglobalbyname": true, "trystglobalbyname": true, "stglobalvar": true,
 		"ldlocalmodulevar": true, "ldexternalmodulevar": true,
@@ -123,6 +127,18 @@ var irRejectedDeprecated = map[string]bool{
 	"stmodulevar":   true,
 }
 
+// irCaptureRiskOps lists the opcodes whose lifting on a method that also
+// manipulates lexical environments can expose unresolved capture cells to the
+// group-level lambda inliner. Those methods stay on the legacy backend so
+// capture names resolve exactly as before.
+var irCaptureRiskOps = map[string]bool{
+	"ldbigint": true, "definegettersetterbyvalue": true,
+	"delobjprop": true, "setobjectwithproto": true, "copydataproperties": true,
+	"dynamicimport": true, "apply": true,
+	"copyrestargs": true, "supercallspread": true, "getunmappedargs": true,
+	"stownbyvaluewithnameset": true,
+}
+
 // irSupportedMnemonic reports whether one decoded instruction belongs to the
 // structured-IR whitelist. throw.* guards are safe no-ops, matching the old emitter's
 // note-only handling.
@@ -161,6 +177,7 @@ func irPrecheck(m *abc.Method) (string, bool) {
 	for i := range insts {
 		offsets[insts[i].Offset] = true
 	}
+	hasLex, captureRisk := false, false
 	for i := range insts {
 		in := &insts[i]
 		if in.Insn == nil || in.Unknown {
@@ -169,6 +186,12 @@ func irPrecheck(m *abc.Method) (string, bool) {
 		mnemonic := baseMnemonic(in.Insn.Mnemonic)
 		if !irSupportedMnemonic(in.Insn.Mnemonic) {
 			return "opcode " + in.Insn.Mnemonic, false
+		}
+		if irLexOpcode(mnemonic) {
+			hasLex = true
+		}
+		if irCaptureRiskOps[mnemonic] {
+			captureRisk = true
 		}
 		if !in.Insn.Jump {
 			continue
@@ -183,6 +206,9 @@ func irPrecheck(m *abc.Method) (string, bool) {
 		} else if mnemonic != "jmp" {
 			return "jump " + in.Insn.Mnemonic, false
 		}
+	}
+	if hasLex && captureRisk {
+		return "lex capture opcode", false
 	}
 	return "", true
 }
@@ -264,11 +290,7 @@ func irCheckCFG(c *cfg, regions *region) (string, bool) {
 		return "loop shape", false
 	}
 	if regions == nil {
-		if len(c.tries) != 0 {
-			regions = irBuildRegionTree(c)
-		} else {
-			regions = buildRegionTree(c)
-		}
+		regions = irChooseRegions(c, nil)
 	}
 	if reason := regionUnsupportedReason(regions); reason != "" {
 		return reason, false
@@ -302,7 +324,8 @@ func irSupportReason(f *abc.File, m *abc.Method) (string, bool) {
 		return reason, false
 	}
 	c := buildCFGWithInsts(f, m.Code.Bytes, m.Code.TryBlocks, decodedInsts(m))
-	return irCheckCFG(c, nil)
+	regions := irChooseRegionsMode(c, nil, !anonymousLambdaMethod(m))
+	return irCheckCFG(c, regions)
 }
 
 // irSupports is the boolean form of the support check.
@@ -998,6 +1021,19 @@ func (l *irLifter) lift(in *isa.Inst) bool {
 		l.acc = l.constValue(floatExpr(imms[0].F))
 	case "lda.str":
 		l.acc = l.constValue(stringExpr(l.d.stringID(in)))
+	case "ldbigint":
+		text := l.d.stringID(in)
+		if text == "" {
+			// Unresolvable operand: keep a named placeholder instead of
+			// inventing a numeric value, matching the legacy emitter.
+			l.d.need["$bigint"] = true
+			l.acc = l.constValue(varExpr("$bigint"))
+		} else {
+			if !strings.HasSuffix(text, "n") {
+				text += "n"
+			}
+			l.acc = l.constValue(&Const{Text: text})
+		}
 	case "ldnull":
 		l.acc = l.constValue(nullExpr())
 	case "ldundefined", "ldhole":
@@ -1100,6 +1136,11 @@ func (l *irLifter) lift(in *isa.Inst) bool {
 			return false
 		}
 		l.storeIndex(l.readReg(regs[0]), l.constValue(intExpr(lastImm(in))), l.acc)
+	case "stownbyvaluewithnameset":
+		if len(regs) < 2 || l.acc == nil {
+			return false
+		}
+		l.storeIndex(l.readReg(regs[0]), l.readReg(regs[1]), l.acc)
 
 	case "tryldglobalbyname":
 		l.acc = l.constValue(globalName(l.d.stringID(in)))
@@ -1221,6 +1262,10 @@ func (l *irLifter) lift(in *isa.Inst) bool {
 
 	case "definefunc", "definemethod":
 		l.acc = l.methodValue(in)
+	case "definegettersetterbyvalue":
+		// Accessor definitions are emitted by the class model; keep the
+		// accumulator value and record a note for transparency.
+		l.d.notes = append(l.d.notes, "definegettersetterbyvalue")
 	case "defineclasswithbuffer":
 		// Keep a class entity only when the constructor operand proves the
 		// class; otherwise fall back to the constructor/method entity exactly
@@ -1251,6 +1296,90 @@ func (l *irLifter) lift(in *isa.Inst) bool {
 			return false
 		}
 		l.acc = l.binary("in", l.readReg(regs[0]), l.acc)
+	case "delobjprop":
+		var obj, key *irValue
+		switch {
+		case len(regs) >= 2:
+			// deprecated.delobjprop: v1 object, v2 key.
+			obj, key = l.readReg(regs[0]), l.readReg(regs[1])
+		case len(regs) == 1:
+			// Current form: acc is the key, v is the object.
+			obj, key = l.readReg(regs[0]), l.acc
+		default:
+			return false
+		}
+		if obj == nil || key == nil {
+			return false
+		}
+		l.acc = l.unary("delete", l.indexValue(obj, key))
+	case "setobjectwithproto":
+		dest, proto := l.acc, (*irValue)(nil)
+		switch {
+		case len(regs) >= 2:
+			// deprecated.setobjectwithproto: v1 destination, v2 prototype.
+			dest, proto = l.readReg(regs[0]), l.readReg(regs[1])
+		case len(regs) == 1:
+			proto = l.readReg(regs[0])
+		default:
+			return false
+		}
+		if dest == nil || proto == nil {
+			return false
+		}
+		callee := l.propValue(l.constValue(varExpr("Object")), "setPrototypeOf")
+		l.call(callee, []*irValue{dest, proto}, nil, "")
+		l.acc = dest
+	case "copydataproperties":
+		dest, src := (*irValue)(nil), l.acc
+		switch {
+		case len(regs) >= 2:
+			// deprecated.copydataproperties: v1 destination, v2 source.
+			dest, src = l.readReg(regs[0]), l.readReg(regs[1])
+		case len(regs) == 1:
+			dest = l.readReg(regs[0])
+		default:
+			return false
+		}
+		if dest == nil || src == nil {
+			return false
+		}
+		callee := l.propValue(l.constValue(varExpr("Object")), "assign")
+		l.call(callee, []*irValue{dest, src}, nil, "")
+		l.acc = dest
+	case "dynamicimport":
+		arg := l.acc
+		if len(regs) > 0 {
+			// deprecated.dynamicimport carries the module operand in a
+			// register and writes the accumulator.
+			arg = l.readReg(regs[0])
+		}
+		if arg == nil {
+			return false
+		}
+		callee := l.constValue(&Raw{Text: "import"})
+		l.acc = l.call(callee, []*irValue{arg}, nil, "")
+	case "apply":
+		// acc is the function, v1 the this argument and v2 the argument array.
+		if len(regs) < 2 || l.acc == nil {
+			return false
+		}
+		callee := l.propValue(l.acc, "apply")
+		l.acc = l.call(callee, []*irValue{l.readReg(regs[0]), l.readReg(regs[1])}, nil, "")
+	case "copyrestargs":
+		// The renderer binds the method's arguments to its variadic args
+		// parameter, so the rest slice starts at imm.
+		callee := l.propValue(l.constValue(varExpr("args")), "slice")
+		l.acc = l.call(callee, []*irValue{l.constValue(uintExpr(firstImm(in)))}, nil, "")
+	case "supercallspread":
+		if len(regs) == 0 {
+			return false
+		}
+		callee := l.constValue(varExpr("super"))
+		l.call(callee, []*irValue{l.unary("...", l.readReg(regs[0]))}, nil, "")
+		l.acc = l.constValue(varExpr("this"))
+	case "getunmappedargs":
+		// The rendered method receives every argument through args.
+		l.acc = l.constValue(varExpr("args"))
 	case "tonumber", "tonumeric":
 		operand := l.unaryOperand(in)
 		if operand == nil {
