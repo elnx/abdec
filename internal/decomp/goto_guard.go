@@ -39,6 +39,7 @@ func simplifyGotoGuards(stmts []Stmt) []Stmt {
 	if len(stmts) == 0 {
 		return stmts
 	}
+	stmts = simplifyLoopGotos(stmts)
 	stmts = pruneUnreachableStmts(stmts)
 	p := &gotoGuardPass{info: collectGotoGuardInfo(stmts)}
 	p.blocked = map[string]bool{}
@@ -213,7 +214,8 @@ func (p *gotoGuardPass) rewriteAt(list []Stmt, i int) ([]Stmt, int, bool) {
 	}
 	fallback := list[i+1 : j]
 	rest := list[j+1:]
-	if !guardFallbackSafe(fallback, rest, conds) {
+	hoist, fallback, ok := guardPrepareFallback(fallback, list[:i], rest, conds)
+	if !ok {
 		return nil, 0, false
 	}
 	consumed := j - i + 1
@@ -222,11 +224,14 @@ func (p *gotoGuardPass) rewriteAt(list []Stmt, i int) ([]Stmt, int, bool) {
 			return nil, 0, false
 		}
 		p.consumeLabel(label)
-		return nil, consumed, true
+		return hoist, consumed, true
 	}
 	cond := guardFallbackCond(conds)
 	p.consumeLabel(label)
-	return []Stmt{&If{Cond: cond, Then: fallback}}, consumed, true
+	repl := make([]Stmt, 0, len(hoist)+1)
+	repl = append(repl, hoist...)
+	repl = append(repl, &If{Cond: cond, Then: fallback})
+	return repl, consumed, true
 }
 
 func (p *gotoGuardPass) consumeLabel(label string) {
@@ -410,6 +415,472 @@ func guardStmtHasLabel(s Stmt) bool {
 		}
 	}
 	return false
+}
+
+// guardPrepareFallback validates the fallback statements and, when direct
+// declarations in the fallback are read after the guard label, hoists a bare
+// declaration before the guard and leaves the initializer as an assignment
+// inside the guarded block. That keeps the value's conditional evaluation
+// and effect order while making the binding visible after the label.
+func guardPrepareFallback(fallback, prior, rest []Stmt, conds []Expr) (hoist, out []Stmt, ok bool) {
+	if guardListHasLabel(fallback) {
+		return nil, nil, false
+	}
+	for _, raw := range guardListRawTexts(fallback) {
+		if strings.Contains(raw, "goto") || strings.Contains(raw, ":") {
+			return nil, nil, false
+		}
+	}
+	decls := map[string]bool{}
+	var order []string
+	for _, s := range fallback {
+		l, ok := s.(*Let)
+		if !ok || !l.Decl || l.Name == "" {
+			continue
+		}
+		if decls[l.Name] {
+			return nil, nil, false
+		}
+		decls[l.Name] = true
+		order = append(order, l.Name)
+	}
+	if len(decls) == 0 {
+		if !guardFallbackSafe(fallback, rest, conds) {
+			return nil, nil, false
+		}
+		return nil, fallback, true
+	}
+	for _, c := range conds {
+		if guardExprMentions(c, decls) {
+			return nil, nil, false
+		}
+	}
+	if guardStmtsMention(prior, decls) || guardRawMentions(prior, decls) ||
+		guardDirectDeclares(prior, decls) {
+		return nil, nil, false
+	}
+	if guardDirectDeclares(rest, decls) || guardRawMentions(rest, decls) {
+		return nil, nil, false
+	}
+	// A fallback statement before the original declaration must not mention
+	// the name: moving the declaration earlier would change its TDZ behavior.
+	for idx, s := range fallback {
+		l, ok := s.(*Let)
+		if !ok || !l.Decl || !decls[l.Name] {
+			continue
+		}
+		if guardStmtsMention(fallback[:idx], map[string]bool{l.Name: true}) {
+			return nil, nil, false
+		}
+	}
+	for _, name := range order {
+		for _, s := range fallback {
+			l, ok := s.(*Let)
+			if !ok || !l.Decl || l.Name != name {
+				continue
+			}
+			hoist = append(hoist, &Let{Name: l.Name, Type: l.Type, Decl: true})
+			break
+		}
+	}
+	out = make([]Stmt, 0, len(fallback))
+	for _, s := range fallback {
+		if l, ok := s.(*Let); ok && l.Decl && decls[l.Name] {
+			if l.Value != nil {
+				out = append(out, &Assign{Target: varExpr(l.Name), Value: l.Value})
+			}
+			continue
+		}
+		out = append(out, s)
+	}
+	if !guardFallbackSafe(out, rest, conds) {
+		return nil, nil, false
+	}
+	return hoist, out, true
+}
+
+// guardDirectDeclares reports whether any direct statement in stmts declares
+// one of names in the same lexical list.
+func guardDirectDeclares(stmts []Stmt, names map[string]bool) bool {
+	for _, s := range stmts {
+		if l, ok := s.(*Let); ok && l.Decl && names[l.Name] {
+			return true
+		}
+	}
+	return false
+}
+
+// guardRawMentions reports whether opaque raw text in stmts names any of names.
+func guardRawMentions(stmts []Stmt, names map[string]bool) bool {
+	for _, raw := range guardListRawTexts(stmts) {
+		for name := range names {
+			if mentionsIdent(raw, name) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// simplifyLoopGotos rewrites a goto to an enclosing loop's synthetic header
+// label or continue-stub label as continue, then drops header labels that no
+// longer have any reference. The transform is fail-closed: the label must be
+// defined exactly once, not named by opaque raw text or labeled break/continue,
+// the target loop must be a while/for-of whose continue semantics match the
+// header edge, and the goto must be lexically inside that same loop (not inside
+// a nested loop, a finally clause, or a loop header expression).
+func simplifyLoopGotos(stmts []Stmt) []Stmt {
+	if len(stmts) == 0 {
+		return stmts
+	}
+	r := &loopGotoRewriter{
+		labels:    map[string]loopGotoCandidate{},
+		defs:      map[string]int{},
+		blocked:   map[string]bool{},
+		ambiguous: map[string]bool{},
+	}
+	r.collectList(stmts, nil, false)
+	if len(r.labels) == 0 {
+		return stmts
+	}
+	for name, n := range r.defs {
+		if n != 1 {
+			r.ambiguous[name] = true
+		}
+	}
+	info := collectGotoGuardInfo(stmts)
+	for name := range r.labels {
+		if r.ambiguous[name] || info.defs[name] != 1 {
+			r.blocked[name] = true
+			continue
+		}
+		for _, raw := range info.raw {
+			if mentionsIdent(raw, name) {
+				r.blocked[name] = true
+				break
+			}
+		}
+	}
+	forEachStmt(stmts, func(s Stmt) {
+		switch x := s.(type) {
+		case *labeledBreak:
+			r.blocked[x.Label] = true
+		case *labeledContinue:
+			r.blocked[x.Label] = true
+		}
+	})
+	walkBody(stmts, func(e Expr) {
+		a, ok := e.(*Arrow)
+		if !ok {
+			return
+		}
+		forEachStmt(a.Body, func(s Stmt) {
+			switch x := s.(type) {
+			case *labeledBreak:
+				r.blocked[x.Label] = true
+			case *labeledContinue:
+				r.blocked[x.Label] = true
+			}
+		})
+	}, nil)
+	out := r.rewriteList(stmts, nil, false)
+	if !r.changed {
+		return stmts
+	}
+	refs := loopGotoRefs(out)
+	return r.dropHeaderLabels(out, refs)
+}
+
+type loopGotoCandidateKind uint8
+
+const (
+	loopGotoHeader loopGotoCandidateKind = iota + 1
+	loopGotoContinueStub
+	loopGotoReturnUndefined
+)
+
+type loopGotoCandidate struct {
+	kind        loopGotoCandidateKind
+	loop        Stmt
+	explicitUnd bool
+}
+
+type loopGotoRewriter struct {
+	labels    map[string]loopGotoCandidate
+	defs      map[string]int
+	blocked   map[string]bool
+	ambiguous map[string]bool
+	changed   bool
+}
+
+func loopSupportsContinue(st Stmt) bool {
+	switch st.(type) {
+	case *While, *ForOf:
+		return true
+	}
+	return false
+}
+
+func (r *loopGotoRewriter) add(name string, cand loopGotoCandidate) {
+	if _, exists := r.labels[name]; exists {
+		r.ambiguous[name] = true
+		return
+	}
+	r.labels[name] = cand
+}
+
+func (r *loopGotoRewriter) collectList(list []Stmt, curLoop Stmt, inFinally bool) {
+	for i, s := range list {
+		switch x := s.(type) {
+		case *Label:
+			r.defs[x.Name]++
+			n := i + 1
+			for n < len(list) {
+				if _, ok := list[n].(*Comment); ok {
+					n++
+					continue
+				}
+				break
+			}
+			if n >= len(list) {
+				continue
+			}
+			switch target := list[n].(type) {
+			case *While, *ForOf:
+				if !inFinally && loopSupportsContinue(target) {
+					r.add(x.Name, loopGotoCandidate{kind: loopGotoHeader, loop: target})
+				}
+			case *For:
+				// A for header re-runs its initializer on a label jump while
+				// continue runs the post expression; leave that shape alone.
+			case *DoWhile:
+				// continue checks the condition before the next body run.
+			case *Continue:
+				if !inFinally && curLoop != nil && loopSupportsContinue(curLoop) {
+					r.add(x.Name, loopGotoCandidate{kind: loopGotoContinueStub, loop: curLoop})
+				}
+			case *Return:
+				if !inFinally && returnUndefinedValue(target.Value) != (returnUndefinedNone) {
+					r.add(x.Name, loopGotoCandidate{
+						kind:        loopGotoReturnUndefined,
+						explicitUnd: returnUndefinedValue(target.Value) == returnUndefinedExplicit,
+					})
+				}
+			}
+		case *If:
+			r.collectList(x.Then, curLoop, inFinally)
+			r.collectList(x.Else, curLoop, inFinally)
+		case *While:
+			r.collectList(x.Body, x, inFinally)
+		case *DoWhile:
+			r.collectList(x.Body, x, inFinally)
+		case *For:
+			r.collectList(x.Init, curLoop, inFinally)
+			r.collectList(x.Post, curLoop, inFinally)
+			r.collectList(x.Body, x, inFinally)
+		case *ForOf:
+			r.collectList(x.Body, x, inFinally)
+		case *Switch:
+			for _, c := range x.Cases {
+				r.collectList(c.Body, curLoop, inFinally)
+			}
+		case *Try:
+			r.collectList(x.Body, curLoop, inFinally)
+			for _, h := range x.Catches {
+				r.collectList(h.Body, curLoop, inFinally)
+			}
+			r.collectList(x.Finally, curLoop, true)
+		}
+	}
+}
+
+type returnUndefinedKind uint8
+
+const (
+	returnUndefinedNone returnUndefinedKind = iota
+	returnUndefinedEmpty
+	returnUndefinedExplicit
+)
+
+func returnUndefinedValue(v Expr) returnUndefinedKind {
+	switch {
+	case v == nil:
+		return returnUndefinedEmpty
+	case exprString(v) == "undefined":
+		if _, ok := v.(*Const); ok {
+			return returnUndefinedExplicit
+		}
+	}
+	return returnUndefinedNone
+}
+
+func (r *loopGotoRewriter) replacement(g *Goto, curLoop Stmt, inFinally bool) (Stmt, bool) {
+	if g == nil || inFinally || r.blocked[g.Name] {
+		return nil, false
+	}
+	cand, ok := r.labels[g.Name]
+	if !ok {
+		return nil, false
+	}
+	switch cand.kind {
+	case loopGotoReturnUndefined:
+		if cand.explicitUnd {
+			return &Return{Value: undefinedExpr()}, true
+		}
+		return &Return{}, true
+	case loopGotoHeader, loopGotoContinueStub:
+		if curLoop == nil || cand.loop != curLoop || !loopSupportsContinue(curLoop) {
+			return nil, false
+		}
+		return &Continue{}, true
+	}
+	return nil, false
+}
+
+func (r *loopGotoRewriter) rewriteList(list []Stmt, curLoop Stmt, inFinally bool) []Stmt {
+	if len(list) == 0 {
+		return list
+	}
+	out := make([]Stmt, 0, len(list))
+	for i := range len(list) {
+		s := list[i]
+		if c, ok := s.(*Comment); ok && strings.HasPrefix(c.Text, "unstructured jump to block ") && i+1 < len(list) {
+			if g, ok := list[i+1].(*Goto); ok {
+				if _, ok := r.replacement(g, curLoop, inFinally); ok {
+					continue
+				}
+			}
+		}
+		switch x := s.(type) {
+		case *Goto:
+			if repl, ok := r.replacement(x, curLoop, inFinally); ok {
+				r.changed = true
+				out = append(out, repl)
+				continue
+			}
+			out = append(out, s)
+		case *If:
+			cp := *x
+			cp.Then = r.rewriteList(x.Then, curLoop, inFinally)
+			cp.Else = r.rewriteList(x.Else, curLoop, inFinally)
+			out = append(out, &cp)
+		case *While:
+			cp := *x
+			cp.Body = r.rewriteList(x.Body, x, inFinally)
+			out = append(out, &cp)
+		case *DoWhile:
+			cp := *x
+			cp.Body = r.rewriteList(x.Body, x, inFinally)
+			out = append(out, &cp)
+		case *ForOf:
+			cp := *x
+			cp.Body = r.rewriteList(x.Body, x, inFinally)
+			out = append(out, &cp)
+		case *For:
+			cp := *x
+			cp.Body = r.rewriteList(x.Body, x, inFinally)
+			out = append(out, &cp)
+		case *Switch:
+			cp := *x
+			cp.Cases = make([]SwitchCase, len(x.Cases))
+			for k, c := range x.Cases {
+				cp.Cases[k] = SwitchCase{Value: c.Value, Body: r.rewriteList(c.Body, curLoop, inFinally)}
+			}
+			out = append(out, &cp)
+		case *Try:
+			cp := *x
+			cp.Body = r.rewriteList(x.Body, curLoop, inFinally)
+			cp.Catches = make([]Catch, len(x.Catches))
+			for k, h := range x.Catches {
+				cp.Catches[k] = Catch{Type: h.Type, Param: h.Param, Body: r.rewriteList(h.Body, curLoop, inFinally)}
+			}
+			cp.Finally = r.rewriteList(x.Finally, curLoop, true)
+			out = append(out, &cp)
+		default:
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func loopGotoRefs(stmts []Stmt) map[string]bool {
+	refs := map[string]bool{}
+	mark := func(list []Stmt) {
+		forEachStmt(list, func(s Stmt) {
+			switch x := s.(type) {
+			case *Goto:
+				refs[x.Name] = true
+			case *labeledBreak:
+				refs[x.Label] = true
+			case *labeledContinue:
+				refs[x.Label] = true
+			}
+		})
+	}
+	mark(stmts)
+	walkBody(stmts, func(e Expr) {
+		if a, ok := e.(*Arrow); ok {
+			mark(a.Body)
+		}
+	}, nil)
+	return refs
+}
+
+func (r *loopGotoRewriter) dropHeaderLabels(list []Stmt, refs map[string]bool) []Stmt {
+	out := make([]Stmt, 0, len(list))
+	for _, s := range list {
+		switch x := s.(type) {
+		case *Label:
+			if cand, ok := r.labels[x.Name]; ok &&
+				(cand.kind == loopGotoHeader || cand.kind == loopGotoReturnUndefined) &&
+				!r.blocked[x.Name] && !refs[x.Name] {
+				continue
+			}
+			out = append(out, s)
+		case *If:
+			cp := *x
+			cp.Then = r.dropHeaderLabels(x.Then, refs)
+			cp.Else = r.dropHeaderLabels(x.Else, refs)
+			out = append(out, &cp)
+		case *While:
+			cp := *x
+			cp.Body = r.dropHeaderLabels(x.Body, refs)
+			out = append(out, &cp)
+		case *DoWhile:
+			cp := *x
+			cp.Body = r.dropHeaderLabels(x.Body, refs)
+			out = append(out, &cp)
+		case *For:
+			cp := *x
+			cp.Init = r.dropHeaderLabels(x.Init, refs)
+			cp.Post = r.dropHeaderLabels(x.Post, refs)
+			cp.Body = r.dropHeaderLabels(x.Body, refs)
+			out = append(out, &cp)
+		case *ForOf:
+			cp := *x
+			cp.Body = r.dropHeaderLabels(x.Body, refs)
+			out = append(out, &cp)
+		case *Switch:
+			cp := *x
+			cp.Cases = make([]SwitchCase, len(x.Cases))
+			for k, c := range x.Cases {
+				cp.Cases[k] = SwitchCase{Value: c.Value, Body: r.dropHeaderLabels(c.Body, refs)}
+			}
+			out = append(out, &cp)
+		case *Try:
+			cp := *x
+			cp.Body = r.dropHeaderLabels(x.Body, refs)
+			cp.Catches = make([]Catch, len(x.Catches))
+			for k, h := range x.Catches {
+				cp.Catches[k] = Catch{Type: h.Type, Param: h.Param, Body: r.dropHeaderLabels(h.Body, refs)}
+			}
+			cp.Finally = r.dropHeaderLabels(x.Finally, refs)
+			out = append(out, &cp)
+		default:
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // guardFallbackSafe checks the constraints that make moving fallback into an

@@ -1401,3 +1401,60 @@ func TestFlushPathStructuresPureReturnUndefinedGuard(t *testing.T) {
 		t.Fatalf("iterator-close guard lost diagnostic:\n%s", got)
 	}
 }
+
+// TestFlushPathStructuresPureReturnValueGuard covers a forward guard whose
+// target block computes and returns a value. The branch becomes an early
+// return and the shared target stays unclaimed for other incoming paths.
+func TestFlushPathStructuresPureReturnValueGuard(t *testing.T) {
+	jnez := flowInsn("jnez")
+	jmp := flowInsn("jmp")
+	lda := flowInsn("lda")
+	ret := flowInsn("return")
+	blocks := []*block{
+		{index: 0, start: 0, insts: []isa.Inst{{Offset: 0, Insn: jnez, Target: 2}}, succ: []int{2, 1}},
+		{index: 1, start: 1, insts: []isa.Inst{{Offset: 1, Insn: jmp, Target: 2}}, pred: []int{0}, succ: []int{2}},
+		{index: 2, start: 2, insts: []isa.Inst{
+			{Offset: 2, Insn: lda, Values: []isa.Value{regOperand(0)}},
+			{Offset: 3, Insn: ret},
+		}, pred: []int{0, 1}},
+	}
+	d := loopTestCtx(blocks)
+	d.env.reg[0] = varExpr("x")
+	if next := d.flushPath(varExpr("c"), 2, 1, 1, nil); next != 1 {
+		t.Fatalf("flushPath returned %d, want fallthrough 1", next)
+	}
+	if got, want := StmtsToString(d.stmts), "if (c) {\n  return x;\n}\n"; got != want {
+		t.Fatalf("guard output:\n%s\nwant:\n%s", got, want)
+	}
+	if len(d.jumpLabels) != 0 {
+		t.Fatalf("early return recorded jump targets: %v", d.jumpLabels)
+	}
+	if d.emitted[2] {
+		t.Fatal("shared return target was claimed by the guard")
+	}
+}
+
+// TestFlushPathStructuresCrossTryAtomReturn permits crossing a try boundary
+// only for a single pure atom return, which cannot throw or observe handlers.
+func TestFlushPathStructuresCrossTryAtomReturn(t *testing.T) {
+	jnez := flowInsn("jnez")
+	jmp := flowInsn("jmp")
+	ldundef := flowInsn("ldundefined")
+	ret := flowInsn("return")
+	blocks := []*block{
+		{index: 0, start: 0, insts: []isa.Inst{{Offset: 0, Insn: jnez, Target: 2}}, succ: []int{2, 1}},
+		{index: 1, start: 1, insts: []isa.Inst{{Offset: 1, Insn: jmp, Target: 2}}, pred: []int{0}, succ: []int{2}},
+		{index: 2, start: 2, insts: []isa.Inst{
+			{Offset: 2, Insn: ldundef},
+			{Offset: 3, Insn: ret},
+		}, pred: []int{0, 1}},
+	}
+	d := loopTestCtx(blocks)
+	d.cfg.tries = []tryRegion{{blockStart: 1, blockEnd: 3}}
+	if next := d.flushPath(varExpr("c"), 2, 1, 1, nil); next != 1 {
+		t.Fatalf("flushPath returned %d, want fallthrough 1", next)
+	}
+	if got, want := StmtsToString(d.stmts), "if (c) {\n  return undefined;\n}\n"; got != want {
+		t.Fatalf("cross-try atom return output:\n%s\nwant:\n%s", got, want)
+	}
+}

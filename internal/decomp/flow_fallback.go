@@ -405,6 +405,12 @@ func (d *dctx) flushPath(cond Expr, t, f, hi int, lp *loop) int {
 			d.emit(&If{Cond: cond, Then: []Stmt{&Return{}}})
 			return f
 		}
+		if !isIteratorCloseGuard(cond) && !deadCloseFlag(cond) {
+			if body, ok := d.capturePureReturnValueTarget(t, f); ok {
+				d.emit(&If{Cond: cond, Then: body})
+				return f
+			}
+		}
 		d.emit(&Comment{Text: fmt.Sprintf("unstructured conditional jump: if (%s) goto block %d", exprString(cond), t)})
 		return -1
 	}
@@ -432,6 +438,122 @@ func (d *dctx) pureReturnUndefinedTarget(t int) bool {
 		return false
 	}
 	return b.insts[0].Insn.Mnemonic == "returnundefined"
+}
+
+// capturePureReturnValueTarget returns a structured early-exit branch for a
+// guard whose target block computes a single return value and returns it. The
+// target stays unclaimed and is emitted again by the normal walk for the other
+// paths into the shared block, so every edge stays visible. The guard may not
+// sit in protected code or target protected code: moving the return across a
+// try boundary would change which catch handles a throw. Anything with control
+// flow, a non-return terminal, or extra non-trivial statements fails closed and
+// keeps the diagnostic fallback.
+func (d *dctx) capturePureReturnValueTarget(t, f int) ([]Stmt, bool) {
+	if d == nil || d.cfg == nil || t < 0 || t >= len(d.cfg.blocks) || !d.cfg.reachable[t] {
+		return nil, false
+	}
+	if t <= f || d.emitted[t] {
+		return nil, false
+	}
+	if !d.normalOuterTarget(t) || d.cfg.blockEndsTerminal(f) {
+		return nil, false
+	}
+	if _, ok := d.cfg.handlerAt[t]; ok {
+		return nil, false
+	}
+	if _, ok := d.cfg.tryAt[t]; ok {
+		return nil, false
+	}
+	i := f - 1
+	for _, h := range d.cfg.handlers {
+		if h.start >= 0 && i >= h.start && i < h.end {
+			return nil, false
+		}
+	}
+	crossTry := false
+	for ti := range d.cfg.tries {
+		tr := &d.cfg.tries[ti]
+		inI := tr.blockStart >= 0 && i >= tr.blockStart && i < tr.blockEnd
+		inT := tr.blockStart >= 0 && t >= tr.blockStart && t < tr.blockEnd
+		if inI != inT {
+			crossTry = true
+		}
+	}
+	for _, h := range d.cfg.handlers {
+		if t < h.start || t >= h.end {
+			continue
+		}
+		// A handler-span target is only a shared continuation when a normal
+		// predecessor comes from outside the handler. A handler-only block
+		// keeps the diagnostic path so its exception ownership stays visible.
+		shared := false
+		for _, p := range d.cfg.blocks[t].pred {
+			if p < h.start || p >= h.end {
+				shared = true
+				break
+			}
+		}
+		if !shared {
+			return nil, false
+		}
+	}
+	b := d.cfg.blocks[t]
+	if b == nil || len(b.succ) != 0 || len(b.insts) < 2 {
+		return nil, false
+	}
+	last := b.insts[len(b.insts)-1]
+	if last.Insn == nil || last.Unknown || !last.Insn.Return ||
+		baseMnemonic(last.Insn.Mnemonic) != "return" {
+		return nil, false
+	}
+	savedEnv := d.env
+	savedPC := d.pc
+	savedTemp := d.tempN
+	d.env = d.env.clone()
+	body := d.capture(func() { d.emitBlock(b, false) })
+	d.env = savedEnv
+	d.pc = savedPC
+	if len(body) == 0 {
+		d.tempN = savedTemp
+		return nil, false
+	}
+	for _, s := range body[:len(body)-1] {
+		switch s.(type) {
+		case *Let, *Assign, *ExprStmt, *Comment:
+		default:
+			d.tempN = savedTemp
+			return nil, false
+		}
+	}
+	ret, ok := body[len(body)-1].(*Return)
+	if !ok || ret.Value == nil {
+		d.tempN = savedTemp
+		return nil, false
+	}
+	if crossTry {
+		if len(body) != 1 || !pureReturnAtom(ret.Value) {
+			d.tempN = savedTemp
+			return nil, false
+		}
+	}
+	return body, true
+}
+
+// pureReturnAtom reports a return expression that cannot throw or have side
+// effects, so moving it across a try-protected boundary changes no handler.
+func pureReturnAtom(e Expr) bool {
+	switch x := e.(type) {
+	case *Const, *Var:
+		return true
+	case *Un:
+		return (x.Op == "!" || x.Op == "!!") && pureReturnAtom(x.X)
+	case *Bin:
+		switch x.Op {
+		case "==", "!=", "===", "!==":
+			return pureReturnAtom(x.L) && pureReturnAtom(x.R)
+		}
+	}
+	return false
 }
 
 // deadCloseFlag reports the compiler's always-false iterator-close flag. The

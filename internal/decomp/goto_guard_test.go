@@ -146,16 +146,16 @@ func TestSimplifyGotoGuardConditionalSideEffects(t *testing.T) {
 	})
 }
 
-func TestSimplifyGotoGuardEscapingFallbackDecl(t *testing.T) {
+func TestSimplifyGotoGuardHoistsEscapingFallbackDecl(t *testing.T) {
 	stmts := []Stmt{
 		&If{Cond: varExpr("flag"), Then: []Stmt{&Goto{Name: "$L"}}},
 		&Let{Name: "x", Decl: true, Value: intExpr(1)},
 		&Label{Name: "$L"},
 		&Return{Value: varExpr("x")},
 	}
-	want := "if (flag) {\n  goto $L;\n}\nlet x = 1;\n$L:\nreturn x;\n"
+	want := "let x;\nif (!flag) {\n  x = 1;\n}\nreturn x;\n"
 	if got := StmtsToString(simplifyGotoGuards(stmts)); got != want {
-		t.Fatalf("escaping fallback declaration was rewritten:\n%s", got)
+		t.Fatalf("escaping fallback declaration was not hoisted:\n%s\nwant:\n%s", got, want)
 	}
 }
 
@@ -267,5 +267,145 @@ func TestPruneUnreachableDropsGuardAfterReturn(t *testing.T) {
 	want := "return 0;\n$L:\nreturn 1;\n"
 	if got := StmtsToString(simplifyGotoGuards(stmts)); got != want {
 		t.Fatalf("unreachable guard pruning output:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestSimplifyGotoGuardHoistSafety(t *testing.T) {
+	t.Run("condition mentions hoisted name", func(t *testing.T) {
+		stmts := []Stmt{
+			&If{Cond: varExpr("x"), Then: []Stmt{&Goto{Name: "$L"}}},
+			&Let{Name: "x", Decl: true, Value: intExpr(1)},
+			&Label{Name: "$L"},
+			&Return{Value: varExpr("x")},
+		}
+		want := "if (x) {\n  goto $L;\n}\nlet x = 1;\n$L:\nreturn x;\n"
+		if got := StmtsToString(simplifyGotoGuards(stmts)); got != want {
+			t.Fatalf("unsafe hoist output:\n%s\nwant:\n%s", got, want)
+		}
+	})
+	t.Run("prior statement mentions hoisted name", func(t *testing.T) {
+		stmts := []Stmt{
+			&ExprStmt{Value: varExpr("x")},
+			&If{Cond: varExpr("flag"), Then: []Stmt{&Goto{Name: "$L"}}},
+			&Let{Name: "x", Decl: true, Value: intExpr(1)},
+			&Label{Name: "$L"},
+			&Return{Value: varExpr("x")},
+		}
+		want := "x;\nif (flag) {\n  goto $L;\n}\nlet x = 1;\n$L:\nreturn x;\n"
+		if got := StmtsToString(simplifyGotoGuards(stmts)); got != want {
+			t.Fatalf("unsafe prior hoist output:\n%s\nwant:\n%s", got, want)
+		}
+	})
+	t.Run("rest declares hoisted name", func(t *testing.T) {
+		stmts := []Stmt{
+			&If{Cond: varExpr("flag"), Then: []Stmt{&Goto{Name: "$L"}}},
+			&Let{Name: "x", Decl: true, Value: intExpr(1)},
+			&Label{Name: "$L"},
+			&Let{Name: "x", Decl: true, Value: intExpr(2)},
+			&Return{Value: varExpr("x")},
+		}
+		want := "if (flag) {\n  goto $L;\n}\nlet x = 1;\n$L:\nlet x = 2;\nreturn x;\n"
+		if got := StmtsToString(simplifyGotoGuards(stmts)); got != want {
+			t.Fatalf("conflicting rest hoist output:\n%s\nwant:\n%s", got, want)
+		}
+	})
+	t.Run("multiple hoisted declarations keep order", func(t *testing.T) {
+		stmts := []Stmt{
+			&If{Cond: varExpr("flag"), Then: []Stmt{&Goto{Name: "$L"}}},
+			&Let{Name: "x", Decl: true},
+			&Let{Name: "y", Decl: true, Value: intExpr(1)},
+			&Label{Name: "$L"},
+			&Return{Value: varExpr("y")},
+		}
+		want := "let x;\nlet y;\nif (!flag) {\n  y = 1;\n}\nreturn y;\n"
+		if got := StmtsToString(simplifyGotoGuards(stmts)); got != want {
+			t.Fatalf("multiple hoist output:\n%s\nwant:\n%s", got, want)
+		}
+	})
+}
+
+func TestSimplifyLoopGotosContinue(t *testing.T) {
+	stmts := []Stmt{
+		&Label{Name: "$L"},
+		&While{
+			Cond: varExpr("cond"),
+			Body: []Stmt{
+				&If{Cond: varExpr("flag"), Then: []Stmt{&Goto{Name: "$L"}}},
+				&ExprStmt{Value: callExpr("work")},
+			},
+		},
+	}
+	want := "while (cond) {\n  if (flag) {\n    continue;\n  }\n  work();\n}\n"
+	if got := StmtsToString(simplifyGotoGuards(stmts)); got != want {
+		t.Fatalf("loop header goto output:\n%s\nwant:\n%s", got, want)
+	}
+
+	stub := []Stmt{
+		&While{
+			Cond: varExpr("cond"),
+			Body: []Stmt{
+				&If{Cond: varExpr("flag"), Then: []Stmt{
+					&Comment{Text: "unstructured jump to block 4"},
+					&Goto{Name: "$M"},
+				}},
+				&Label{Name: "$M"},
+				&Continue{},
+			},
+		},
+	}
+	want = "while (cond) {\n  if (flag) {\n    continue;\n  }\n  $M:\n  continue;\n}\n"
+	if got := StmtsToString(simplifyGotoGuards(stub)); got != want {
+		t.Fatalf("continue stub goto output:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestSimplifyLoopGotosFailClosed(t *testing.T) {
+	// A goto inside a nested loop targets the outer header, so a plain
+	// continue would bind to the inner loop and must not be emitted.
+	stmts := []Stmt{
+		&Label{Name: "$L"},
+		&While{
+			Cond: varExpr("outer"),
+			Body: []Stmt{
+				&While{
+					Cond: varExpr("inner"),
+					Body: []Stmt{
+						&If{Cond: varExpr("flag"), Then: []Stmt{&Goto{Name: "$L"}}},
+					},
+				},
+			},
+		},
+	}
+	want := "$L:\nwhile (outer) {\n  while (inner) {\n    if (flag) {\n      goto $L;\n    }\n  }\n}\n"
+	if got := StmtsToString(simplifyGotoGuards(stmts)); got != want {
+		t.Fatalf("nested loop goto output:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestSimplifyReturnGotos(t *testing.T) {
+	stmts := []Stmt{
+		&If{Cond: varExpr("flag"), Then: []Stmt{&Goto{Name: "$L"}}},
+		&ExprStmt{Value: callExpr("after")},
+		&Label{Name: "$L"},
+		&Return{Value: undefinedExpr()},
+	}
+	want := "if (flag) {\n  return undefined;\n}\nafter();\nreturn undefined;\n"
+	if got := StmtsToString(simplifyGotoGuards(stmts)); got != want {
+		t.Fatalf("return goto output:\n%s\nwant:\n%s", got, want)
+	}
+
+	// A goto from a finally clause keeps its explicit form because converting
+	// it to return would change finally completion semantics.
+	finally := []Stmt{
+		&Try{
+			Body:    []Stmt{&ExprStmt{Value: callExpr("work")}},
+			Finally: []Stmt{&If{Cond: varExpr("flag"), Then: []Stmt{&Goto{Name: "$L"}}}},
+		},
+		&Label{Name: "$L"},
+		&Return{},
+	}
+	want = "try {\n  work();\n} finally {\n  if (flag) {\n    goto $L;\n  }\n}\n$L:\nreturn;\n"
+	if got := StmtsToString(simplifyGotoGuards(finally)); got != want {
+		t.Fatalf("finally goto output:\n%s\nwant:\n%s", got, want)
 	}
 }
