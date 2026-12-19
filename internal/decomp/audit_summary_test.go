@@ -66,6 +66,71 @@ func TestAuditSummaryKeepsCompleteCountsBeyondSampleQuota(t *testing.T) {
 	}
 }
 
+func TestAuditSummaryIgnoredAmbientSeparateFromTotal(t *testing.T) {
+	fileA := newAuditSession("entry/src/main/ets/A.ets", nil)
+	fileA.addAt("probe", 1, AuditFreeIdentifier, `unresolved identifier "real"`)
+	fileA.addAmbientProbe("probe", "AmbientZ")
+	fileA.addAmbientProbe("probe", "AmbientZ")
+	fileA.addAmbientProbe("other", "AmbientA")
+
+	fileB := newAuditSession("entry/src/main/ets/B.ets", nil)
+	fileB.addAmbientProbe("probe", "AmbientZ")
+
+	warningsA, countsA := fileA.result()
+	warningsB, countsB := fileB.result()
+	if len(warningsA) != 1 || len(warningsB) != 0 {
+		t.Fatalf("warnings A=%+v B=%+v", warningsA, warningsB)
+	}
+	builder := newAuditSummaryBuilder()
+	builder.addFile("entry/src/main/ets/A.ets", 4, 3, countsA, fileA.summarySnapshot())
+	builder.addFile("entry/src/main/ets/B.ets", 2, 2, countsB, fileB.summarySnapshot())
+	summary := builder.build()
+	if summary == nil {
+		t.Fatal("missing summary")
+	}
+	if summary.Total != countsA.Total()+countsB.Total() || summary.Total != 1 {
+		t.Fatalf("summary total = %d, counts = %d", summary.Total, countsA.Total()+countsB.Total())
+	}
+	if summary.IgnoredAmbient == nil || summary.IgnoredAmbient.Total != 4 ||
+		summary.IgnoredAmbient.GlobalProbe != 4 {
+		t.Fatalf("ignored ambient = %+v", summary.IgnoredAmbient)
+	}
+	if len(summary.IgnoredAmbient.TopNames) != 2 ||
+		summary.IgnoredAmbient.TopNames[0].Name != "AmbientZ" || summary.IgnoredAmbient.TopNames[0].Count != 3 ||
+		summary.IgnoredAmbient.TopNames[1].Name != "AmbientA" || summary.IgnoredAmbient.TopNames[1].Count != 1 {
+		t.Fatalf("ignored ambient names = %+v", summary.IgnoredAmbient.TopNames)
+	}
+	if len(summary.IgnoredAmbient.TopFiles) != 2 ||
+		summary.IgnoredAmbient.TopFiles[0].Name != "entry/src/main/ets/A.ets" ||
+		summary.IgnoredAmbient.TopFiles[0].Count != 3 ||
+		summary.IgnoredAmbient.TopFiles[1].Name != "entry/src/main/ets/B.ets" ||
+		summary.IgnoredAmbient.TopFiles[1].Count != 1 {
+		t.Fatalf("ignored ambient files = %+v", summary.IgnoredAmbient.TopFiles)
+	}
+	if len(summary.IgnoredAmbient.TopMethods) != 3 ||
+		summary.IgnoredAmbient.TopMethods[0].File != "entry/src/main/ets/A.ets" ||
+		summary.IgnoredAmbient.TopMethods[0].Method != "probe" ||
+		summary.IgnoredAmbient.TopMethods[0].Count != 2 ||
+		summary.IgnoredAmbient.TopMethods[1].File != "entry/src/main/ets/A.ets" ||
+		summary.IgnoredAmbient.TopMethods[1].Method != "other" ||
+		summary.IgnoredAmbient.TopMethods[1].Count != 1 ||
+		summary.IgnoredAmbient.TopMethods[2].File != "entry/src/main/ets/B.ets" ||
+		summary.IgnoredAmbient.TopMethods[2].Method != "probe" ||
+		summary.IgnoredAmbient.TopMethods[2].Count != 1 {
+		t.Fatalf("ignored ambient methods = %+v", summary.IgnoredAmbient.TopMethods)
+	}
+	// A file with only ignored-ambient accounting still produces a report
+	// summary whose warning total stays zero.
+	ambientOnly := newAuditSummaryBuilder()
+	_, ambientCounts := fileB.result()
+	ambientOnly.addFile("entry/src/main/ets/B.ets", 1, 1, ambientCounts, fileB.summarySnapshot())
+	ambientSummary := ambientOnly.build()
+	if ambientSummary == nil || ambientSummary.Total != 0 ||
+		ambientSummary.IgnoredAmbient == nil || ambientSummary.IgnoredAmbient.Total != 1 {
+		t.Fatalf("ambient-only summary = %+v", ambientSummary)
+	}
+}
+
 func TestAuditSummaryNameExtraction(t *testing.T) {
 	cases := []struct {
 		kind, detail, want string

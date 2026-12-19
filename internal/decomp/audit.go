@@ -308,6 +308,17 @@ func (s *auditSession) addAtOrigin(method string, line int, kind, detail string,
 	})
 }
 
+// addAmbientProbe records one unresolved identifier that was proven to be an
+// ambient runtime global by its try/catch probe assignment. It is informational
+// and deliberately excluded from AuditWarningCounts, AuditWarning samples and
+// AuditSummary.Total.
+func (s *auditSession) addAmbientProbe(method, name string) {
+	if s == nil || name == "" {
+		return
+	}
+	s.summary.recordAmbientProbe(method, name)
+}
+
 func (s *auditSession) result() ([]AuditWarning, AuditWarningCounts) {
 	if s == nil {
 		return nil, AuditWarningCounts{}
@@ -991,6 +1002,9 @@ func (a *auditAnalyzer) walkStmt(s Stmt, state map[string]bool) map[string]bool 
 		}
 		return out
 	case *Try:
+		if isAmbientProbeTry(x) {
+			return a.walkAmbientProbeTry(x, state)
+		}
 		pre := cloneInit(state)
 		tryOut := a.walkStmts(x.Body, cloneInit(pre))
 		may := unionInit(pre, tryOut)
@@ -1010,6 +1024,97 @@ func (a *auditAnalyzer) walkStmt(s Stmt, state map[string]bool) map[string]bool 
 		a.scanRaw(x.Text, state)
 	}
 	return state
+}
+
+// isAmbientProbeTry reports whether a try statement is a generated global
+// probe: one or more assignments of the form `obj.prop = prop` inside a try
+// whose catch handlers are all empty, with no finally block. Runtime wrappers
+// use this shape to probe optional host/ArkUI globals (for example
+// `try { $t0.setTimeout = setTimeout; } catch {}`). Requiring the same name on
+// both sides and empty handlers keeps the classification conservative: any
+// other try/catch body still runs the normal validator.
+func isAmbientProbeTry(t *Try) bool {
+	if t == nil || len(t.Body) == 0 || len(t.Finally) != 0 || len(t.Catches) == 0 {
+		return false
+	}
+	for _, c := range t.Catches {
+		for _, s := range c.Body {
+			if _, ok := s.(*Comment); !ok {
+				return false
+			}
+		}
+	}
+	for _, s := range t.Body {
+		if _, _, ok := ambientProbeAssign(s); ok {
+			continue
+		}
+		if _, ok := s.(*Comment); ok {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// ambientProbeAssign matches `obj.prop = prop` where obj is any expression and
+// prop is a non-capture plain identifier. The probe wrapper uses the same name
+// on both sides, which distinguishes optional global lookups from ordinary
+// unresolved assignments.
+func ambientProbeAssign(s Stmt) (*Prop, string, bool) {
+	assign, ok := s.(*Assign)
+	if !ok || assign == nil {
+		return nil, "", false
+	}
+	prop, ok := assign.Target.(*Prop)
+	if !ok || prop == nil || prop.Obj == nil || prop.Name == "" || !validIdent(prop.Name) {
+		return nil, "", false
+	}
+	v, ok := assign.Value.(*Var)
+	if !ok || v == nil || v.Name != prop.Name {
+		return nil, "", false
+	}
+	if isCaptureName(v.Name) || isReservedWord(v.Name) {
+		return nil, "", false
+	}
+	return prop, v.Name, true
+}
+
+func (a *auditAnalyzer) walkAmbientProbeTry(x *Try, state map[string]bool) map[string]bool {
+	pre := cloneInit(state)
+	tryOut := a.walkAmbientProbeBody(x.Body, cloneInit(pre))
+	// isAmbientProbeTry guarantees every catch handler is empty, so only the
+	// ordinary path contributes state.
+	return unionInit(pre, tryOut)
+}
+
+func (a *auditAnalyzer) walkAmbientProbeBody(stmts []Stmt, state map[string]bool) map[string]bool {
+	for _, s := range stmts {
+		if prop, name, ok := ambientProbeAssign(s); ok {
+			if isUndefinedReceiver(prop.Obj) {
+				a.add(AuditUndefinedPropertyAccess, "property access on undefined: "+exprString(prop))
+			}
+			a.visitExpr(prop.Obj, state)
+			a.readAmbientProbeIdentifier(name)
+			continue
+		}
+		state = a.walkStmt(s, state)
+	}
+	return state
+}
+
+func (a *auditAnalyzer) readAmbientProbeIdentifier(name string) {
+	if name == "" || !validIdent(name) || isCaptureName(name) {
+		return
+	}
+	if a.bound[name] || a.scope.has(name) || knownGlobalNames[name] || isReservedWord(name) {
+		return
+	}
+	key := "ambient:" + name
+	if a.warned[key] {
+		return
+	}
+	a.warned[key] = true
+	a.session.addAmbientProbe(a.method, name)
 }
 
 func (a *auditAnalyzer) reportEmptyIfBranch(x *If) {

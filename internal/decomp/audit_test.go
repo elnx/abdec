@@ -235,6 +235,142 @@ func TestAuditFreeIdentifiersAndGlobals(t *testing.T) {
 	})
 }
 
+func TestAuditAmbientGlobalProbes(t *testing.T) {
+	probe := func(name string) Stmt {
+		return &Assign{
+			Target: &Prop{Obj: varExpr("$t0"), Name: name},
+			Value:  varExpr(name),
+		}
+	}
+	probeTry := func(stmts ...Stmt) *Try {
+		return &Try{Body: stmts, Catches: []Catch{{Param: "$exception"}}}
+	}
+	baseStmts := func(extra ...Stmt) []Stmt {
+		return append([]Stmt{
+			&Let{Name: "$t0", Decl: true, Value: &ObjectLit{}},
+		}, extra...)
+	}
+
+	t.Run("try catch global probes are counted as ignored ambient", func(t *testing.T) {
+		s := newAuditSession("entry/src/main/ets/Test.ets", nil)
+		s.auditMethod(&abc.Method{Name: "probe"}, auditMethodInput{
+			stmts: baseStmts(
+				probeTry(probe("AmbientGlobalA"), probe("AmbientGlobalB")),
+				probeTry(probe("AmbientGlobalA")),
+				&Return{Value: varExpr("$t0")},
+			),
+			line: 1,
+		})
+		warnings, counts := s.result()
+		if counts.Total() != 0 || len(warnings) != 0 {
+			t.Fatalf("probe names leaked into warnings: counts=%+v warnings=%+v", counts, warnings)
+		}
+		builder := newAuditSummaryBuilder()
+		builder.addFile("entry/src/main/ets/Test.ets", 1, 1, counts, s.summarySnapshot())
+		summary := builder.build()
+		if summary == nil || summary.Total != 0 || summary.IgnoredAmbient == nil {
+			t.Fatalf("summary = %+v", summary)
+		}
+		ambient := summary.IgnoredAmbient
+		if ambient.Total != 2 || ambient.GlobalProbe != 2 {
+			t.Fatalf("ignored ambient = %+v", ambient)
+		}
+		if len(ambient.TopNames) != 2 || ambient.TopNames[0].Name != "AmbientGlobalA" ||
+			ambient.TopNames[0].Count != 1 || ambient.TopNames[1].Name != "AmbientGlobalB" {
+			t.Fatalf("ambient top names = %+v", ambient.TopNames)
+		}
+		if len(ambient.TopFiles) != 1 || ambient.TopFiles[0].Name != "entry/src/main/ets/Test.ets" ||
+			ambient.TopFiles[0].Count != 2 {
+			t.Fatalf("ambient top files = %+v", ambient.TopFiles)
+		}
+		if len(ambient.TopMethods) != 1 || ambient.TopMethods[0].Method != "probe" ||
+			ambient.TopMethods[0].Count != 2 {
+			t.Fatalf("ambient top methods = %+v", ambient.TopMethods)
+		}
+	})
+
+	t.Run("genuine unresolved try assignments still warn", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			stmts      []Stmt
+			wantDetail string
+		}{
+			{
+				name: "mismatched property and rhs",
+				stmts: []Stmt{&Try{
+					Body: []Stmt{&Assign{
+						Target: &Prop{Obj: varExpr("this"), Name: "prop"},
+						Value:  varExpr("other"),
+					}},
+					Catches: []Catch{{Param: "$exception"}},
+				}},
+				wantDetail: `unresolved identifier "other"`,
+			},
+			{
+				name: "non-empty catch handler",
+				stmts: []Stmt{&Try{
+					Body: []Stmt{&Assign{
+						Target: &Prop{Obj: varExpr("this"), Name: "missingGlobal"},
+						Value:  varExpr("missingGlobal"),
+					}},
+					Catches: []Catch{{Param: "$exception", Body: []Stmt{
+						&ExprStmt{Value: varExpr("$exception")},
+					}}},
+				}},
+				wantDetail: `unresolved identifier "missingGlobal"`,
+			},
+			{
+				name: "try body has non-probe statement",
+				stmts: []Stmt{&Try{
+					Body: []Stmt{
+						&Assign{Target: &Prop{Obj: varExpr("this"), Name: "missingGlobal"}, Value: varExpr("missingGlobal")},
+						&Return{Value: varExpr("missing")},
+					},
+					Catches: []Catch{{Param: "$exception"}},
+				}},
+				wantDetail: `unresolved identifier "missingGlobal"`,
+			},
+			{
+				name: "probe name read outside try still warns",
+				stmts: baseStmts(
+					probeTry(probe("laterUsed")),
+					&Return{Value: varExpr("laterUsed")},
+				),
+				wantDetail: `unresolved identifier "laterUsed"`,
+			},
+			{
+				name: "capture name in probe shape stays capture warning",
+				stmts: []Stmt{&Try{
+					Body: []Stmt{&Assign{
+						Target: &Prop{Obj: varExpr("this"), Name: "$capture_x"},
+						Value:  varExpr("$capture_x"),
+					}},
+					Catches: []Catch{{Param: "$exception"}},
+				}},
+				wantDetail: "$capture_x is read without a declaration or assignment",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				res := &Result{Stmts: tc.stmts}
+				_, warnings, _ := renderAuditTest(t, auditTestMethod("probe"), res, nil)
+				found := false
+				for _, w := range warnings {
+					if w.Kind != AuditFreeIdentifier && w.Kind != AuditUnboundCapture {
+						continue
+					}
+					if strings.Contains(w.Detail, tc.wantDetail) {
+						found = true
+					}
+				}
+				if !found {
+					t.Fatalf("missing %q in warnings: %+v", tc.wantDetail, warnings)
+				}
+			})
+		}
+	})
+}
+
 func TestAuditSuspiciousConditions(t *testing.T) {
 	cases := []struct {
 		name       string

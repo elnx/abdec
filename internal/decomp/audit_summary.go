@@ -55,18 +55,31 @@ type AuditFileSummary struct {
 	Counts           *AuditWarningCounts `json:"counts,omitempty"`
 }
 
+// AuditAmbientSummary accounts for unresolved identifiers proven to be ambient
+// runtime probes (`try { obj.prop = prop; } catch {}`) instead of decompiler
+// defects. It is informational: its counts are never included in
+// AuditWarningCounts.Total or AuditSummary.Total.
+type AuditAmbientSummary struct {
+	Total       int                `json:"total"`
+	GlobalProbe int                `json:"global_probe,omitempty"`
+	TopNames    []AuditNameCount   `json:"top_names,omitempty"`
+	TopFiles    []AuditNameCount   `json:"top_files,omitempty"`
+	TopMethods  []AuditMethodCount `json:"top_methods,omitempty"`
+}
+
 // AuditSummary is the complete, bounded top-offender summary for one ABC or
 // HAP report entry.
 type AuditSummary struct {
-	Total            int                `json:"total"`
-	Methods          int                `json:"methods,omitempty"`
-	IRMethods        int                `json:"ir_methods,omitempty"`
-	FallbackMethods  int                `json:"fallback_methods,omitempty"`
-	RawWarnings      int                `json:"raw_warnings,omitempty"`
-	RenderedWarnings int                `json:"rendered_warnings,omitempty"`
-	Kinds            []AuditKindSummary `json:"kinds,omitempty"`
-	TopFiles         []AuditFileSummary `json:"top_files,omitempty"`
-	TopMethods       []AuditMethodCount `json:"top_methods,omitempty"`
+	Total            int                  `json:"total"`
+	Methods          int                  `json:"methods,omitempty"`
+	IRMethods        int                  `json:"ir_methods,omitempty"`
+	FallbackMethods  int                  `json:"fallback_methods,omitempty"`
+	RawWarnings      int                  `json:"raw_warnings,omitempty"`
+	RenderedWarnings int                  `json:"rendered_warnings,omitempty"`
+	Kinds            []AuditKindSummary   `json:"kinds,omitempty"`
+	TopFiles         []AuditFileSummary   `json:"top_files,omitempty"`
+	TopMethods       []AuditMethodCount   `json:"top_methods,omitempty"`
+	IgnoredAmbient   *AuditAmbientSummary `json:"ignored_ambient,omitempty"`
 }
 
 type auditMethodKey struct {
@@ -83,6 +96,10 @@ type auditSummaryState struct {
 	methodTotals     map[string]int
 	rawWarnings      int
 	renderedWarnings int
+
+	ambientGlobalProbe int
+	ambientNames       map[string]int
+	ambientMethods     map[string]int
 }
 
 func (s *auditSummaryState) record(method, kind, detail string, origin auditWarningOrigin) {
@@ -116,6 +133,20 @@ func (s *auditSummaryState) record(method, kind, detail string, origin auditWarn
 		s.methodTotals = map[string]int{}
 	}
 	s.methodTotals[method]++
+}
+
+func (s *auditSummaryState) recordAmbientProbe(method, name string) {
+	s.ambientGlobalProbe++
+	if name != "" {
+		if s.ambientNames == nil {
+			s.ambientNames = map[string]int{}
+		}
+		s.ambientNames[truncateAuditSummaryName(name)]++
+	}
+	if s.ambientMethods == nil {
+		s.ambientMethods = map[string]int{}
+	}
+	s.ambientMethods[method]++
 }
 
 func auditSummaryName(kind, detail string) string {
@@ -227,6 +258,12 @@ type auditSummaryBuilder struct {
 	kindMethods      map[string]map[auditMethodKey]int
 	methodTotals     map[auditMethodKey]int
 	files            []AuditFileSummary
+
+	ambientTotal       int
+	ambientGlobalProbe int
+	ambientNames       map[string]int
+	ambientFiles       map[string]int
+	ambientMethods     map[auditMethodKey]int
 }
 
 func newAuditSummaryBuilder() *auditSummaryBuilder {
@@ -303,11 +340,31 @@ func (b *auditSummaryBuilder) addFile(file string, methods, irMethods int, count
 				b.methodTotals[auditMethodKey{file: file, method: method}] += n
 			}
 		}
+		if state.ambientGlobalProbe > 0 {
+			b.ambientTotal += state.ambientGlobalProbe
+			b.ambientGlobalProbe += state.ambientGlobalProbe
+			if b.ambientFiles == nil {
+				b.ambientFiles = map[string]int{}
+			}
+			b.ambientFiles[file] += state.ambientGlobalProbe
+			if b.ambientNames == nil {
+				b.ambientNames = map[string]int{}
+			}
+			for name, n := range state.ambientNames {
+				b.ambientNames[name] += n
+			}
+			if b.ambientMethods == nil {
+				b.ambientMethods = map[auditMethodKey]int{}
+			}
+			for method, n := range state.ambientMethods {
+				b.ambientMethods[auditMethodKey{file: file, method: method}] += n
+			}
+		}
 	}
 }
 
 func (b *auditSummaryBuilder) build() *AuditSummary {
-	if b == nil || b.total == 0 {
+	if b == nil || (b.total == 0 && b.ambientTotal == 0) {
 		return nil
 	}
 	out := &AuditSummary{
@@ -333,6 +390,15 @@ func (b *auditSummaryBuilder) build() *AuditSummary {
 			TopMethods: topAuditMethods(b.kindMethods[kind], maxAuditSummaryKindMethods),
 		}
 		out.Kinds = append(out.Kinds, ks)
+	}
+	if b.ambientTotal > 0 {
+		out.IgnoredAmbient = &AuditAmbientSummary{
+			Total:       b.ambientTotal,
+			GlobalProbe: b.ambientGlobalProbe,
+			TopNames:    topAuditNames(b.ambientNames, maxAuditSummaryNames),
+			TopFiles:    topAuditNames(b.ambientFiles, maxAuditSummaryKindFiles),
+			TopMethods:  topAuditMethods(b.ambientMethods, maxAuditSummaryKindMethods),
+		}
 	}
 	return out
 }

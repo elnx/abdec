@@ -73,6 +73,11 @@ func TestAuditSummaryAndReportFields(t *testing.T) {
 		Total:    3,
 		Kinds:    []decomp.AuditKindSummary{{Kind: decomp.AuditFreeIdentifier, Count: 1, TopNames: []decomp.AuditNameCount{{Name: "$t0", Count: 1}}}},
 		TopFiles: []decomp.AuditFileSummary{{File: "entry/src/main/ets/Index.ets", Warnings: 3, Methods: 2, IRMethods: 1, FallbackMethods: 1}},
+		IgnoredAmbient: &decomp.AuditAmbientSummary{
+			Total:       2,
+			GlobalProbe: 2,
+			TopNames:    []decomp.AuditNameCount{{Name: "Ambient", Count: 2}},
+		},
 	}
 	rep := report{
 		Tool: "abdec",
@@ -119,6 +124,10 @@ func TestAuditSummaryAndReportFields(t *testing.T) {
 	if doc.ABC[0].Summary == nil || doc.ABC[0].Summary.Total != 3 ||
 		len(doc.ABC[0].Summary.TopFiles) != 1 || doc.ABC[0].Summary.TopFiles[0].FallbackMethods != 1 {
 		t.Fatalf("report summary = %+v", doc.ABC[0].Summary)
+	}
+	if got := doc.ABC[0].Summary.IgnoredAmbient; got == nil || got.Total != 2 || got.GlobalProbe != 2 ||
+		len(got.TopNames) != 1 || got.TopNames[0].Name != "Ambient" {
+		t.Fatalf("report ignored ambient = %+v", got)
 	}
 
 	empty := report{Tool: "abdec", ABC: []abcReport{{Source: "y.abc"}}}
