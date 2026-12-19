@@ -1,6 +1,7 @@
 package decomp
 
 import (
+	"sort"
 	"strings"
 
 	"github.com/elnx/abdec/internal/abc"
@@ -251,11 +252,18 @@ func prepareLocalArrowsBeforeInlining(f *abc.File, classes []*abc.Class, cache *
 		if !methodHasUninitializedCaptureAlias(f, m, cache) {
 			continue
 		}
+		if lambdaInlinesAtCallSite(f, defs[0], m, methodInfo[m].name, cache) {
+			continue
+		}
 		targets = append(targets, m)
 	}
 	if len(targets) == 0 {
 		return
 	}
+	// Inline call-site callbacks inside a pre-reconstructed parent before its
+	// statements are copied into the parent method; otherwise replacing the
+	// parent AST later cannot reach the already-copied arrow body.
+	inlineChildLambdasForTargets(f, records, methodInfo, allMethods, targets, cache, globals, graph, arkuiRec, arkuiBuilder)
 	reconstructLocalArrowsInGroup(f, records, methodInfo, targets, cache, globals, graph, arkuiRec, arkuiBuilder, false)
 	// Drop any target already suppressed by the named pass before the
 	// synthetic pass, which skips cache.inlined methods itself.
@@ -306,4 +314,84 @@ func methodHasUninitializedCaptureAlias(f *abc.File, m *abc.Method, cache *metho
 		}
 	}
 	return false
+}
+
+// lambdaInlinesAtCallSite reports whether the normal call-site inliner will
+// consume m directly as a callback argument of parent. Those lambdas must not
+// be hoisted into local arrow declarations first, or their call sites keep the
+// local name instead of the reconstructed arrow.
+func lambdaInlinesAtCallSite(f *abc.File, parent, child *abc.Method, name string, cache *methodCache) bool {
+	if f == nil || parent == nil || child == nil || cache == nil || name == "" {
+		return false
+	}
+	if !anonymousLambdaMethod(child) {
+		return false
+	}
+	pe := cache.get(f, parent)
+	if pe == nil || pe.err != nil || pe.res == nil {
+		return false
+	}
+	w := cachedBodyRewrite(parent, pe)
+	st := &lambdaScanState{target: name, w: w}
+	scanCallerStmtsTargets(pe.res.Stmts, map[string]string{}, w, map[string]*lambdaScanState{name: st})
+	return len(st.occ) == 1 && !st.occ[0].unsafe && st.occ[0].directArg
+}
+
+func inlineChildLambdasForTargets(f *abc.File, records []*abc.Class, methodInfo map[*abc.Method]lambdaMethodInfo,
+	allMethods, targets []*abc.Method, cache *methodCache, globals map[string]bool,
+	graph *lambdaCodeGraph, arkuiRec map[*abc.Class]bool, arkuiBuilder map[*abc.Method]bool) {
+	if len(targets) == 0 || graph == nil {
+		return
+	}
+	targetSet := make(map[uint32]bool, len(targets))
+	for _, t := range targets {
+		if t != nil {
+			targetSet[t.ID] = true
+		}
+	}
+	nameCount := map[string]int{}
+	for _, m := range allMethods {
+		if info, ok := methodInfo[m]; ok && info.name != "" {
+			nameCount[info.name]++
+		}
+	}
+	var cands []lambdaCandidate
+	for _, m := range allMethods {
+		if m == nil || cache.inlined[m] || !anonymousLambdaMethod(m) {
+			continue
+		}
+		defs := graph.definers[m.ID]
+		if len(defs) != 1 || defs[0] == nil || !targetSet[defs[0].ID] {
+			continue
+		}
+		info, ok := methodInfo[m]
+		if !ok || info.name == "" {
+			continue
+		}
+		cands = append(cands, lambdaCandidate{m: m, rec: info.rec, name: info.name})
+	}
+	if len(cands) == 0 {
+		return
+	}
+	depthMemo := map[*abc.Method]int{}
+	depthOf := func(m *abc.Method) int {
+		return lambdaNestingDepth(graph, m, depthMemo, map[*abc.Method]bool{})
+	}
+	sort.SliceStable(cands, func(i, j int) bool {
+		di, dj := depthOf(cands[i].m), depthOf(cands[j].m)
+		if di != dj {
+			return di > dj
+		}
+		if cands[i].m.ID != cands[j].m.ID {
+			return cands[i].m.ID > cands[j].m.ID
+		}
+		return cands[i].name < cands[j].name
+	})
+	refsCache := map[*abc.Method]map[string]bool{}
+	for _, cand := range cands {
+		if cache.inlined[cand.m] {
+			continue
+		}
+		tryInlineLambda(f, cand, records, methodInfo, allMethods, cache, globals, graph, nameCount, arkuiRec, refsCache, nil)
+	}
 }

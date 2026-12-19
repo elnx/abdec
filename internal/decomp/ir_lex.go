@@ -296,6 +296,16 @@ func prepareIRLex(d *dctx, c *cfg) (*irLexInfo, bool) {
 		name    string
 		declare bool
 	}
+	// A captured slot from an ancestor frame can share the defining method's
+	// own-cell spelling with a cell of this method (for example both are
+	// "$capture_a3_e0s0"). Captured aliases must stay decodable, so fall back
+	// to their level/slot spelling instead of receiving a "_2" suffix.
+	prefCount := map[string]int{}
+	for _, key := range keys {
+		if pref := prefs[key]; pref.name != "" {
+			prefCount[pref.name]++
+		}
+	}
 	assigns := make([]irLexAssign, len(keys))
 	taken := map[string]bool{}
 	// Reserve undeclared source captures before choosing declared cell names,
@@ -303,6 +313,17 @@ func prepareIRLex(d *dctx, c *cfg) (*irLexInfo, bool) {
 	// turning the captured source binding into an uninitialized placeholder.
 	for i, key := range keys {
 		pref := prefs[key]
+		if !key.own && pref.declare && pref.name != "" && prefCount[pref.name] > 1 {
+			if graph != nil && d.m != nil {
+				if chain := graph.captures[d.m.ID]; chain != nil && key.id >= 0 && key.id < len(chain.levels) {
+					raw := chain.levels[key.id][key.slot]
+					if lexSourceName(raw) && !strings.HasPrefix(raw, "$") {
+						pref.name = lexAliasBase(raw, lexAliasKey{captured: true, level: key.id, slot: key.slot})
+						pref.rank = 60
+					}
+				}
+			}
+		}
 		name := pref.name
 		declare := pref.declare
 		if name == "this" && !declare {

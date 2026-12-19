@@ -64,3 +64,47 @@ func TestModuleRecordClassViewIsNotModuleRecord(t *testing.T) {
 		t.Fatal("class-group view was misclassified as a module record")
 	}
 }
+
+// TestCapturedOriginAliasCollisionFallsBackToLevelKey covers an executor that
+// stores its own generic argument cell and also reads an outer frame's slot
+// with the same raw name. The captured alias must stay decodable instead of
+// receiving a "_2" suffix that the inliner cannot resolve.
+func TestCapturedOriginAliasCollisionFallsBackToLevelKey(t *testing.T) {
+	outer := lexConcat(
+		lexNewEnv(1),
+		lexLda(8),
+		lexStLexVar(0, 0),
+		lexDefineFunc(4), // entry 2+2 -> executor method
+		lexRet(),
+	)
+	exec := lexConcat(
+		lexNewEnv(1),
+		lexLda(8),
+		lexStLexVar(0, 0),
+		lexDefineFunc(5), // entry 2+3 -> child method
+		lexSta(0),
+		lexLdLexVar(1, 0),
+		lexRet(),
+	)
+	child := lexConcat(lexLdLexVar(0, 0), lexRet())
+	f, c := lexSlotFixtureFile(t,
+		lexSlotFixtureMethod{name: "#*#dummy", code: lexRet(), numVRegs: 1},
+		lexSlotFixtureMethod{name: "#~@1>#outer", code: outer, numVRegs: 5, numArgs: 5},
+		lexSlotFixtureMethod{name: "#~@1>@2*#", code: exec, numVRegs: 5, numArgs: 4},
+		lexSlotFixtureMethod{name: "#~@1>@2**#child", code: child, numVRegs: 2, numArgs: 4},
+	)
+	res, err := Method(f, c.Methods[2])
+	if err != nil {
+		t.Fatalf("executor: %v", err)
+	}
+	if !res.IR {
+		t.Fatal("executor did not use the IR backend")
+	}
+	out := StmtsToString(res.Stmts)
+	if strings.Contains(out, "_2") {
+		t.Fatalf("captured alias received undecodable suffix:\n%s", out)
+	}
+	if !strings.Contains(out, "$capture_a3_e0s0 = a3;") || !strings.Contains(out, "return $capture_a3;") {
+		t.Fatalf("colliding own/captured cells not preserved distinctly:\n%s", out)
+	}
+}
