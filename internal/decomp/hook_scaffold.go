@@ -46,14 +46,18 @@ func isPerfTraceStatesHelper(f *abc.File, c *abc.Class, m *abc.Method, cache *me
 	if cache == nil {
 		return false
 	}
-	stmts, _, ok := normalizedMethodStmts(f, m, cache)
+	stmts, rewrite, ok := normalizedMethodStmts(f, m, cache)
 	if !ok {
 		return false
 	}
-	return perfTraceStatesHelperStmts(stmts)
+	arg3Names := map[string]bool{"a3": true}
+	if name := rewrite.renames["a3"]; name != "" && name != "this" {
+		arg3Names[name] = true
+	}
+	return perfTraceStatesHelperStmts(stmts, arg3Names)
 }
 
-func perfTraceStatesHelperStmts(stmts []Stmt) bool {
+func perfTraceStatesHelperStmts(stmts []Stmt, arg3Names map[string]bool) bool {
 	sawAssign := false
 	sawReturn := false
 	for _, s := range stmts {
@@ -64,14 +68,16 @@ func perfTraceStatesHelperStmts(stmts []Stmt) bool {
 			if sawAssign || sawReturn || x == nil || x.Value == nil {
 				return false
 			}
-			if idx, ok := argIndex(x.Name, 64); !ok || idx != 3 {
-				return false
+			if !arg3Names[x.Name] {
+				if idx, ok := argIndex(x.Name, 64); !ok || idx != 3 {
+					return false
+				}
 			}
 			if !perfTraceStatesArg3Expr(x.Value) {
 				return false
 			}
 		case *Assign:
-			if sawReturn || !perfTraceStatesExportAssign(x) {
+			if sawReturn || !perfTraceStatesExportAssign(x, arg3Names) {
 				return false
 			}
 			sawAssign = true
@@ -100,7 +106,7 @@ func perfTraceStatesArg3Expr(e Expr) bool {
 	return ok && c != nil && strings.TrimSpace(c.Text) == "3"
 }
 
-func perfTraceStatesExportAssign(x *Assign) bool {
+func perfTraceStatesExportAssign(x *Assign, arg3Names map[string]bool) bool {
 	if x == nil || x.Value == nil {
 		return false
 	}
@@ -118,6 +124,9 @@ func perfTraceStatesExportAssign(x *Assign) bool {
 	}
 	switch obj := idx.Obj.(type) {
 	case *Var:
+		if arg3Names[obj.Name] {
+			return true
+		}
 		arg, ok := argIndex(obj.Name, 64)
 		return ok && arg == 3
 	case *Index:
