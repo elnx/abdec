@@ -19,6 +19,13 @@ import (
 //	#~@<idx>=#<ClassName>  constructor of class group <idx>
 //	#~@<idx>...#name       method/lambda of class group <idx>
 //
+// Newer compiler versions wrap declarations in nested scope segments:
+//
+//	#&@0&@3f~@43=#Name     class group nested in scope segments
+//	#&@0&@264&@265~Icon=#Icon  named class group
+//	#&@0&@12c%#Enum        enum nested in a scope
+//	#&@0&#Name, #&#Name    named function/namespace in a scope
+//
 // A record that looks like an ordinary class (plain method names, or a group
 // whose constructor cannot be named) fails safe to the historical one-class
 // rendering so no method is dropped.
@@ -83,48 +90,152 @@ func moduleConstructorClassName(raw string) string {
 	return name
 }
 
-// validModuleGroupPrefix reports whether the text before a class-group "~@"
-// marker is a compiler-generated group prefix: a direct "#~@" group, the
-// older "#*~@" form, or a group nested in a top-level lambda ("#*@<n>...~@")
-// or generator helper ("#&@<n>...~@").
+// validModuleGroupPrefix reports whether the text before a class-group or
+// other declaration marker is a compiler-generated scope prefix: the module
+// root ("#"), the older "#*"/"#&" forms, a direct "@<hex>" scope, or a chain
+// of nested "&@<hex>" / "*@<hex>" scope segments with optional compiler
+// "^<hex>" counters. Non-hex or empty segments are rejected so malformed
+// names fail back to the ordinary class renderer.
 func validModuleGroupPrefix(prefix string) bool {
 	if prefix == "#" || prefix == "#*" || prefix == "#&" {
 		return true
 	}
-	if len(prefix) < 4 || prefix[0] != '#' || (prefix[1] != '*' && prefix[1] != '&') || prefix[2] != '@' {
+	if len(prefix) < 4 || prefix[0] != '#' {
 		return false
 	}
-	for _, r := range prefix[3:] {
-		if r >= '0' && r <= '9' || r == '*' || r == '^' {
+	i := 1
+	if prefix[i] != '*' && prefix[i] != '&' {
+		return false
+	}
+	i++
+	if i >= len(prefix) || prefix[i] != '@' {
+		return false
+	}
+	i++
+	if !consumeModuleHex(prefix, &i) {
+		return false
+	}
+	for i < len(prefix) {
+		c := prefix[i]
+		if (c == '&' || c == '*') && i+1 < len(prefix) && prefix[i+1] == '@' {
+			i += 2
+			if !consumeModuleHex(prefix, &i) {
+				return false
+			}
 			continue
 		}
-		return false
+		switch c {
+		case '*':
+			i++
+		case '^':
+			i++
+			if !consumeModuleHex(prefix, &i) {
+				return false
+			}
+		default:
+			return false
+		}
 	}
 	return true
 }
 
-// moduleGroupMarker parses a class-group marker "~@" out of a method name. key
-// is a stable group identity including its enclosing marker prefix so nested
-// groups in different lambdas never merge; tail is the text after the numeric
-// group index.
+func isModuleHex(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F'
+}
+
+func consumeModuleHex(s string, i *int) bool {
+	start := *i
+	for *i < len(s) && isModuleHex(s[*i]) {
+		*i++
+	}
+	return *i > start
+}
+
+// moduleGroupMarker parses a class-group marker out of a method name. Numeric
+// groups use "~@<hex>"; named groups use "~<Ident>". key is a stable group
+// identity including its full enclosing scope prefix and marker form, so
+// nested groups with the same index or name in different scopes never merge;
+// tail is the text after the group key.
 func moduleGroupMarker(n string) (key, tail string, ok bool) {
-	before, after, ok := strings.Cut(n, "~@")
-	if !ok {
+	i := strings.IndexByte(n, '~')
+	if i <= 0 {
 		return "", "", false
 	}
-	prefix := before
+	prefix := n[:i]
 	if !validModuleGroupPrefix(prefix) {
 		return "", "", false
 	}
-	rest := after
+	rest := n[i+1:]
+	if strings.HasPrefix(rest, "@") {
+		rest = rest[1:]
+		j := 0
+		for j < len(rest) && isModuleHex(rest[j]) {
+			j++
+		}
+		if j == 0 || (j < len(rest) && !strings.ContainsRune("=><#*", rune(rest[j]))) {
+			return "", "", false
+		}
+		return prefix + "~@" + rest[:j], rest[j:], true
+	}
 	j := 0
-	for j < len(rest) && !strings.ContainsRune("=><#*", rune(rest[j])) {
+	for j < len(rest) && isModuleIdentByte(rest[j]) {
 		j++
 	}
-	if j == 0 {
+	if j == 0 || !validIdent(rest[:j]) {
 		return "", "", false
 	}
-	return prefix + "~@" + rest[:j], rest[j:], true
+	if j < len(rest) && !strings.ContainsRune("=><#*", rune(rest[j])) {
+		return "", "", false
+	}
+	return prefix + "~" + rest[:j], rest[j:], true
+}
+
+func isModuleIdentByte(c byte) bool {
+	return c == '_' || c == '$' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+}
+
+func moduleEnumName(n string) (string, bool) {
+	i := strings.Index(n, "%#")
+	if i <= 0 || !validModuleGroupPrefix(n[:i]) {
+		return "", false
+	}
+	raw := n[i+2:]
+	if raw == "" || !validIdent(raw) || isReservedWord(raw) {
+		return "", false
+	}
+	return raw, true
+}
+
+func validModuleFunctionName(tail string) bool {
+	if tail == "" || !hasIdentRune(tail) {
+		return false
+	}
+	return validIdent(strings.ReplaceAll(tail, "^", ""))
+}
+
+// moduleNamedFunction classifies named function forms including scope-prefixed
+// ones: "#*#name", "#&#name", and nested "#&@<hex>&#name" or "#&@<hex>*#name".
+// Anonymous "#*@..." lambdas are handled by the caller before this check.
+func moduleNamedFunction(n string) moduleMethodInfo {
+	i := strings.LastIndexByte(n, '#')
+	if i <= 0 {
+		return moduleMethodInfo{kind: moduleMethodOrdinary}
+	}
+	marker := n[i-1]
+	if marker != '&' && marker != '*' {
+		return moduleMethodInfo{kind: moduleMethodOrdinary}
+	}
+	if !validModuleGroupPrefix(n[:i-1]) {
+		return moduleMethodInfo{kind: moduleMethodOrdinary}
+	}
+	tail := n[i+1:]
+	if validModuleFunctionName(tail) {
+		return moduleMethodInfo{kind: moduleMethodTopNamed}
+	}
+	if marker == '*' && !hasIdentRune(strings.TrimLeft(tail, "^")) {
+		return moduleMethodInfo{kind: moduleMethodTopAnon}
+	}
+	return moduleMethodInfo{kind: moduleMethodOrdinary}
 }
 
 func parseModuleMethod(m *abc.Method) moduleMethodInfo {
@@ -150,26 +261,13 @@ func parseModuleMethod(m *abc.Method) moduleMethodInfo {
 		}
 		return moduleMethodInfo{kind: moduleMethodGroupMethod, groupKey: key}
 	}
-	switch {
-	case strings.HasPrefix(n, "#%#"):
-		raw := strings.TrimPrefix(n, "#%#")
-		if raw == "" || !validIdent(raw) || isReservedWord(raw) {
-			return moduleMethodInfo{kind: moduleMethodOrdinary}
-		}
-		return moduleMethodInfo{kind: moduleMethodEnum, ctorName: raw}
-	case strings.HasPrefix(n, "#*@"):
-		return moduleMethodInfo{kind: moduleMethodTopAnon}
-	case strings.HasPrefix(n, "#*#"):
-		if i := strings.LastIndexByte(n, '#'); i >= 0 {
-			suffix := strings.TrimLeft(n[i+1:], "^")
-			if !hasIdentRune(suffix) {
-				return moduleMethodInfo{kind: moduleMethodTopAnon}
-			}
-		}
-		return moduleMethodInfo{kind: moduleMethodTopNamed}
-	default:
-		return moduleMethodInfo{kind: moduleMethodOrdinary}
+	if name, ok := moduleEnumName(n); ok {
+		return moduleMethodInfo{kind: moduleMethodEnum, ctorName: name}
 	}
+	if strings.HasPrefix(n, "#*@") {
+		return moduleMethodInfo{kind: moduleMethodTopAnon}
+	}
+	return moduleNamedFunction(n)
 }
 
 // recordHasUserFields reports whether a record carries any non-compiler field.
