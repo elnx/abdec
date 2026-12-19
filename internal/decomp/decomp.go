@@ -1242,6 +1242,17 @@ func (d *dctx) materializeSubst(regs map[uint32]bool) map[Expr]Expr {
 		list = append(list, int(r))
 	}
 	sort.Ints(list)
+	assigned := map[string]bool{}
+	for _, rr := range list {
+		r := uint32(rr)
+		name := d.activeRegName(r)
+		if cur, ok := d.env.reg[r]; ok {
+			if v, isVar := cur.(*Var); isVar && v.Name == name {
+				continue
+			}
+		}
+		assigned[name] = true
+	}
 	var subst map[Expr]Expr
 	for _, rr := range list {
 		r := uint32(rr)
@@ -1257,11 +1268,25 @@ func (d *dctx) materializeSubst(regs map[uint32]bool) map[Expr]Expr {
 				continue
 			}
 			d.setLet(name, cur)
+			// Only rewrite a condition when leaving this expression in place
+			// could observe one of the variables these materializations assign.
+			// Self-aliasing expressions such as `v0 = v0.pageParams` need the
+			// canonical variable; ordinary reads like `want.parameters` keep the
+			// cleaner original expression and let dead copies collapse.
 			if cur != nil {
-				if subst == nil {
-					subst = map[Expr]Expr{}
+				aliases := false
+				for target := range assigned {
+					if exprMentionsIdent(cur, target) {
+						aliases = true
+						break
+					}
 				}
-				subst[cur] = varExpr(name)
+				if aliases {
+					if subst == nil {
+						subst = map[Expr]Expr{}
+					}
+					subst[cur] = varExpr(name)
+				}
 			}
 		} else {
 			if !d.decls[name] {

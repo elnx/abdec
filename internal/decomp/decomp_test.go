@@ -820,3 +820,28 @@ func TestConditionBackendEquivalence(t *testing.T) {
 		})
 	}
 }
+
+func TestMaterializeSubstOnlyRewritesAliasingExpressions(t *testing.T) {
+	// A self-referential write such as v0 = v0.pageParams aliases the
+	// canonical register name; conditions must switch to v0 after it.
+	d := newTestDctx()
+	old := &Prop{Obj: varExpr("v0"), Name: "pageParams"}
+	d.env.reg[0] = old
+	subst := d.materializeSubst(map[uint32]bool{0: true})
+	if got := replaceExprMap(&Bin{Op: "!==", L: old, R: nullExpr()}, subst); exprString(got) != "v0 !== null" {
+		t.Fatalf("aliasing expression was not rewritten: %s", exprString(got))
+	}
+
+	// An ordinary property read into an alias register does not alias any
+	// assigned variable; rewriting it would keep dead materializations live.
+	d = newTestDctx()
+	prop := &Prop{Obj: varExpr("want"), Name: "parameters"}
+	d.env.reg[0] = prop
+	subst = d.materializeSubst(map[uint32]bool{0: true})
+	if len(subst) != 0 {
+		t.Fatalf("unrelated expression was rewritten: %v", subst)
+	}
+	if got := exprString(replaceExprMap(prop, subst)); got != "want.parameters" {
+		t.Fatalf("clean receiver expression changed: %s", got)
+	}
+}
