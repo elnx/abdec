@@ -301,14 +301,40 @@ func anonymousLambdaMethod(m *abc.Method) bool {
 		// not to a method lambda of the current group.
 		return !strings.Contains(tail, "~@")
 	}
+	if hashedAnonymousLambdaName(raw) {
+		return true
+	}
 	return strings.HasPrefix(raw, "#*@") || strings.HasPrefix(raw, "#*#")
+}
+
+// hashedAnonymousLambdaName recognizes compiler-hashed anonymous method names
+// such as #14146176222598767573# (and the _N duplicate suffix form). They are
+// emitted for anonymous callbacks in module records whose methods use
+// ECMAScript class/static syntax.
+func hashedAnonymousLambdaName(raw string) bool {
+	if len(raw) < 3 || raw[0] != '#' || raw[len(raw)-1] != '#' {
+		return false
+	}
+	inner := raw[1 : len(raw)-1]
+	digit := false
+	for i := range len(inner) {
+		c := inner[i]
+		switch {
+		case c >= '0' && c <= '9':
+			digit = true
+		case c == '_' && i > 0 && i < len(inner)-1 && inner[i-1] != '_' && inner[i+1] != '_':
+		default:
+			return false
+		}
+	}
+	return digit
 }
 
 // lambdaNestingDepth counts how many lambda methods define m through the
 // definition graph. Methods defined by ordinary class/function methods have
 // depth one, so deeper nested callbacks are inlined first.
 func lambdaLikeMethod(m *abc.Method) bool {
-	return methodIsLambda(m) || (m != nil && strings.Contains(m.Name, "=@"))
+	return methodIsLambda(m) || (m != nil && (strings.Contains(m.Name, "=@") || hashedAnonymousLambdaName(m.Name)))
 }
 
 func lambdaNestingDepth(graph *lambdaCodeGraph, m *abc.Method, memo map[*abc.Method]int, visiting map[*abc.Method]bool) int {
@@ -1317,9 +1343,12 @@ func lambdaHasUnsupported(stmts []Stmt) bool {
 		return true
 	}
 	walkBody(stmts, func(e Expr) {
-		switch e.(type) {
-		case *Raw, *ProtocolExpr:
-			bad = true
+		switch x := e.(type) {
+		case *Raw:
+			text := strings.TrimSpace(x.Text)
+			if text != x.Text || !validIdent(text) {
+				bad = true
+			}
 		}
 	}, nil)
 	return bad
@@ -1419,7 +1448,7 @@ func dropCaptureDecls(stmts []Stmt, aliases map[string]bool) []Stmt {
 	return out
 }
 
-func decodeCaptureAlias(name string) (string, bool) {
+func decodeCaptureAliasRaw(name string) (string, bool) {
 	const prefix = "$capture_"
 	if !strings.HasPrefix(name, prefix) {
 		return "", false
@@ -1469,10 +1498,70 @@ func decodeCaptureAlias(name string) (string, bool) {
 	}
 	out := b.String()
 	if !validIdent(out) || isReservedWord(out) || out == "this" ||
-		strings.HasPrefix(out, "$") || out == "args" || out == "arguments" {
+		strings.HasPrefix(out, "$") {
 		return "", false
 	}
 	return out, true
+}
+
+func decodeCaptureAlias(name string) (string, bool) {
+	out, ok := decodeCaptureAliasRaw(name)
+	if !ok || out == "args" || out == "arguments" {
+		return "", false
+	}
+	return out, true
+}
+
+// ownCaptureAliasName maps a captured-slot alias to the parent method's own
+// environment alias for the same level and slot (for example
+// $capture_a2_l0s2 -> $capture_a2_e0s2). Sharing the parent cell keeps default
+// writes and uninitialized-capture checks intact while still inlining the
+// nested callback.
+func ownCaptureAliasName(name string) string {
+	captured, _, _, ok := parseCaptureAliasKey(name)
+	if !ok || !captured {
+		return ""
+	}
+	const prefix = "$capture_"
+	rest := name[len(prefix):]
+	i := strings.IndexByte(rest, '_')
+	if i < 0 {
+		return ""
+	}
+	pos := len(prefix) + i
+	if pos+1 >= len(name) || name[pos] != '_' || name[pos+1] != 'l' {
+		return ""
+	}
+	return name[:pos+1] + "e" + name[pos+2:]
+}
+
+// uniqueOwnCaptureAlias finds the parent method's own capture cell for a
+// legacy unsuffixed alias such as $capture_a3. Only a single unambiguous own
+// cell matches; otherwise callers fall back to their other capture rules.
+func uniqueOwnCaptureAlias(callerEnv map[string]string, name string) (string, bool) {
+	const prefix = "$capture_"
+	if !strings.HasPrefix(name, prefix) {
+		return "", false
+	}
+	rest := name[len(prefix):]
+	if rest == "" || strings.IndexByte(rest, '_') >= 0 {
+		return "", false
+	}
+	ownPrefix := prefix + rest + "_e"
+	found := ""
+	for k, raw := range callerEnv {
+		if !strings.HasPrefix(k, ownPrefix) {
+			continue
+		}
+		if !validCaptureSlotSuffix("_e"+k[len(ownPrefix):]) || raw == "" {
+			continue
+		}
+		if found != "" && found != raw {
+			return "", false
+		}
+		found = raw
+	}
+	return found, found != ""
 }
 
 func validCaptureSlotSuffix(s string) bool {
@@ -1494,7 +1583,7 @@ func validCaptureSlotSuffix(s string) bool {
 	return true
 }
 
-func resolveCaptureAliasTarget(name string, caller *abc.Method, callerEnv map[string]string, callerHasThis bool) (string, bool) {
+func resolveCaptureAliasTarget(name string, caller *abc.Method, callerEnv map[string]string, callerHasThis bool, w bodyRewrite) (string, bool) {
 	if raw, ok := callerEnv[name]; ok {
 		if raw == "this" {
 			if !callerHasThis {
@@ -1503,15 +1592,44 @@ func resolveCaptureAliasTarget(name string, caller *abc.Method, callerEnv map[st
 		}
 		return raw, true
 	}
-	if name == "$capture_this" || strings.HasPrefix(name, "$capture_this_") || captureArgToken(name) == "a2" {
+	if name == "$capture_this" || strings.HasPrefix(name, "$capture_this_") {
 		if !callerHasThis {
 			return "", false
 		}
 		return "this", true
 	}
-	src, ok := decodeCaptureAlias(name)
+	if own := ownCaptureAliasName(name); own != "" && own != name {
+		if raw, ok := callerEnv[own]; ok {
+			if raw == "this" {
+				if !callerHasThis {
+					return "", false
+				}
+				return "this", true
+			}
+			return raw, true
+		}
+	}
+	if raw, ok := uniqueOwnCaptureAlias(callerEnv, name); ok {
+		if raw == "this" {
+			if !callerHasThis {
+				return "", false
+			}
+			return "this", true
+		}
+		return raw, true
+	}
+	if captureArgToken(name) == "a2" && callerHasThis {
+		return "this", true
+	}
+	src, ok := decodeCaptureAliasRaw(name)
 	if !ok {
 		return "", false
+	}
+	if src == "args" || src == "arguments" {
+		if caller == nil || caller.Code == nil || w.realParams {
+			return "", false
+		}
+		return "args", true
 	}
 	if raw, ok := callerEnv[src]; ok {
 		if raw == "this" {
@@ -1523,7 +1641,13 @@ func resolveCaptureAliasTarget(name string, caller *abc.Method, callerEnv map[st
 		return raw, true
 	}
 	if isArgVarName(src) && caller != nil && caller.Code != nil {
-		if _, ok := argIndex(src, int(caller.Code.NumArgs)); ok {
+		n := int(caller.Code.NumArgs)
+		if i, ok := argIndex(src, n); ok {
+			if i < hiddenArgCount(caller, n) && w.realParams {
+				// Hidden arguments have no rendered binding when the caller
+				// uses a recovered parameter list instead of `...args`.
+				return "", false
+			}
 			return src, true
 		}
 	}
@@ -1676,6 +1800,11 @@ func analyzeLambdaFreeNames(stmts []Stmt, params, declNames []string) (map[strin
 			visitExpr(x.X)
 		case *ProtocolExpr:
 			visitExpr(x.Target)
+		case *Raw:
+			text := strings.TrimSpace(x.Text)
+			if text == x.Text && validIdent(text) {
+				record(text)
+			}
 		case *Arrow:
 			push()
 			for _, p := range x.Params {
@@ -1966,7 +2095,7 @@ func buildInlinedArrow(f *abc.File, caller *abc.Method, ce *methodEntry, w bodyR
 			return nil, false
 		}
 		if strings.HasPrefix(name, "$capture_") {
-			raw, pok := resolveCaptureAliasTarget(name, caller, callerEnv, callerHasThis)
+			raw, pok := resolveCaptureAliasTarget(name, caller, callerEnv, callerHasThis, w)
 			if !pok {
 				if src, ok := decodeCaptureAlias(name); ok &&
 					callerAllowsCapturePassThrough(f, caller, ce, src) {

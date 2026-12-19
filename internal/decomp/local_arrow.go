@@ -954,7 +954,7 @@ func buildLocalArrowPlan(f *abc.File, parent *abc.Method, pe *methodEntry, pw bo
 			return nil, false
 		}
 		if strings.HasPrefix(fname, "$capture_") {
-			raw, pok := resolveCaptureAliasTarget(fname, parent, env.target, parentHasThis)
+			raw, pok := resolveCaptureAliasTarget(fname, parent, env.target, parentHasThis, pw)
 			if !pok {
 				return nil, false
 			}
@@ -967,6 +967,30 @@ func buildLocalArrowPlan(f *abc.File, parent *abc.Method, pe *methodEntry, pw bo
 				}
 				hasLocalRef = true
 				continue
+			}
+			if raw == "args" {
+				if pw.realParams {
+					return nil, false
+				}
+				if boundFlat[fname] || boundFlat[raw] {
+					return nil, false
+				}
+				sub[fname] = raw
+				hasLocalRef = true
+				continue
+			}
+			if isArgVarName(raw) && parent != nil && parent.Code != nil {
+				if i, ok := argIndex(raw, int(parent.Code.NumArgs)); ok && i < hiddenArgCount(parent, int(parent.Code.NumArgs)) {
+					if pw.realParams {
+						return nil, false
+					}
+					if boundFlat[fname] || boundFlat[raw] {
+						return nil, false
+					}
+					sub[fname] = raw
+					hasLocalRef = true
+					continue
+				}
 			}
 			if raw == "" || len(analysis.bindingScopes[raw]) == 0 {
 				return nil, false

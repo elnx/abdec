@@ -1007,3 +1007,67 @@ func TestLambdaInlineGotoStaysLocal(t *testing.T) {
 		t.Fatalf("inlined goto lambda definition leaked:\n%s", out)
 	}
 }
+
+func TestLambdaInlineCaptureOwnCellAndRestArgs(t *testing.T) {
+	fx := newLambdaFixture(t, "#~@0>#run", "$lambda", 5, 4,
+		[]Stmt{
+			&Let{Name: "$capture_a3_e0s1", Decl: true},
+			&ExprStmt{Value: &Call{Callee: varExpr("consume"), Args: []Expr{varExpr("args")}}},
+			&Return{Value: &New{Callee: varExpr("Promise"), Args: []Expr{varExpr("$lambda")}}},
+		},
+		[]Stmt{
+			methodCallStmt("console", "log", varExpr("$capture_a3_l0s1"), varExpr("$capture_args_l0s1")),
+			&Return{},
+		},
+		nil,
+	)
+	prepareGroupRendering(fx.f, []*abc.Class{fx.c}, fx.cache)
+	if !fx.cache.inlined[fx.c.Methods[1]] {
+		t.Fatalf("capture-cell lambda was not inlined:\n%s", renderLambdaFixture(fx))
+	}
+	out := renderLambdaFixture(fx)
+	if !strings.Contains(out, "console.log($capture_a3_e0s1, args);") {
+		t.Fatalf("parent capture cell or rest args were not shared:\n%s", out)
+	}
+	if strings.Contains(out, "$lambda(") {
+		t.Fatalf("inlined capture lambda definition leaked:\n%s", out)
+	}
+}
+
+func TestLambdaInlineSimpleRawAndProtocolTargets(t *testing.T) {
+	fx := newLambdaFixture(t, "#~@0>#run", "$lambda", 0, 4,
+		[]Stmt{callStmt("runTask", varExpr("$lambda")), &Return{}},
+		[]Stmt{
+			&ForOf{Decl: "v", Iterable: &Raw{Text: "a3"}},
+			&ExprStmt{Value: &ProtocolExpr{Kind: ProtocolIterator, Target: varExpr("a3"), Variant: 1}},
+			&Return{},
+		},
+		argDebug("x"),
+	)
+	prepareGroupRendering(fx.f, []*abc.Class{fx.c}, fx.cache)
+	if !fx.cache.inlined[fx.c.Methods[1]] {
+		t.Fatalf("for-of/protocol lambda was not inlined:\n%s", renderLambdaFixture(fx))
+	}
+	out := renderLambdaFixture(fx)
+	for _, want := range []string{"for (const v of p0)", "getIterator(p0);"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing inline fragment %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "$lambda(") {
+		t.Fatalf("inlined protocol lambda definition leaked:\n%s", out)
+	}
+}
+
+func TestHashedAnonymousLambdaName(t *testing.T) {
+	for _, name := range []string{"#14146176222598767573#", "#14695981039346656037_1#"} {
+		if !anonymousLambdaMethod(&abc.Method{Name: name, Code: &abc.Code{}}) {
+			t.Fatalf("hashed anonymous lambda %q was not recognized", name)
+		}
+	}
+	for _, name := range []string{"#123#abc#", "#~@0=#Runner", "d4416"} {
+		if anonymousLambdaMethod(&abc.Method{Name: name, Code: &abc.Code{}}) {
+			t.Fatalf("named method %q was misclassified as anonymous lambda", name)
+		}
+	}
+}

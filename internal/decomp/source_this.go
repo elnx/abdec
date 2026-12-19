@@ -1403,6 +1403,22 @@ func renameExpr(e Expr, renames map[string]string) Expr {
 			return x
 		}
 		return &Cast{X: inner, Type: x.Type}
+	case *Raw:
+		text := strings.TrimSpace(x.Text)
+		if text == x.Text && validIdent(text) {
+			if n, ok := renames[text]; ok {
+				return &Raw{Text: n}
+			}
+		}
+		return x
+	case *ProtocolExpr:
+		target := renameExpr(x.Target, renames)
+		if target == x.Target {
+			return x
+		}
+		cp := *x
+		cp.Target = target
+		return &cp
 	case *Arrow:
 		if arrowHasBoundName(x, renames) {
 			return x
