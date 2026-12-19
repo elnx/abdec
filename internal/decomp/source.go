@@ -279,6 +279,12 @@ type methodCache struct {
 	// audit is attached to one group build after prewarming. Rendering for a
 	// group is single-threaded, so the session needs no lock.
 	audit *auditSession
+	// Enum recovery scans bytecode and is shared by every class-group view of
+	// a module record. The locks cover concurrent post-pass use during
+	// prewarming and rendering.
+	enumMu      sync.Mutex
+	enumDecls   map[*abc.Method]moduleEnumResult
+	enumMembers map[*abc.Class]map[string]map[string]bool
 }
 
 func newMethodCache() *methodCache {

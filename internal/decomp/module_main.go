@@ -75,7 +75,7 @@ func newModuleMainContext(f *abc.File, c *abc.Class, m *abc.Method, cache *metho
 		for _, e := range ctx.layout.enums {
 			if name, ok := names.byPtr[e.method]; ok && name != "" {
 				ctx.decls[name] = true
-				if _, isEnum := extractModuleEnum(f, e.method); isEnum {
+				if _, isEnum := extractModuleEnumCached(f, cache, e.method); isEnum {
 					ctx.enums[name] = true
 				}
 			}
@@ -964,7 +964,7 @@ func moduleMainStaticInitCall(f *abc.File, c *abc.Class, e Expr, cache *methodCa
 		return false
 	}
 	names := classMethodNamesCached(f, c)
-	res := analyzeStaticInitializer(f, c, sim, cache, names, className, moduleEnumMembersForClass(f, c))
+	res := analyzeStaticInitializer(f, c, sim, cache, names, className, moduleEnumMembersForClass(f, cache, c))
 	return res.pure
 }
 

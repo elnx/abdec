@@ -240,6 +240,55 @@ func TestNestedClassCapturesFailClosed(t *testing.T) {
 			t.Fatalf("converted written capture:\n%s", out)
 		}
 	})
+	t.Run("raw capture mention", func(t *testing.T) {
+		body := []Stmt{&Return{Value: &Raw{Text: "saId"}}}
+		outerBody := []Stmt{&ExprStmt{Value: &New{Callee: varExpr("LoadSACallbackStub")}}, &Return{}}
+		n := newNestedClassFixture(t, []Stmt{&Return{Value: varExpr("this")}}, body, outerBody, nil, true)
+		out := renderNestedFixture(n)
+		if strings.Contains(out, "private saId") || strings.Contains(out, "this.saId") || strings.Contains(out, "new LoadSACallbackStub(saId)") {
+			t.Fatalf("converted raw-mentioned capture:\n%s", out)
+		}
+	})
+	t.Run("global name on chain", func(t *testing.T) {
+		body := []Stmt{&Return{Value: varExpr("Object")}}
+		outerBody := []Stmt{&ExprStmt{Value: &New{Callee: varExpr("LoadSACallbackStub")}}, &Return{}}
+		n := newNestedClassFixture(t, []Stmt{&Return{Value: varExpr("this")}}, body, outerBody, nil, true)
+		chain := n.cache.m[n.ctor].closure.captures[n.ctor.ID]
+		chain.levels[0][9] = "Object"
+		out := renderNestedFixture(n)
+		if strings.Contains(out, "private Object") || strings.Contains(out, "this.Object") {
+			t.Fatalf("converted global binding:\n%s", out)
+		}
+		if !strings.Contains(out, "return Object;") {
+			t.Fatalf("global read lost:\n%s", out)
+		}
+	})
+}
+
+func TestNestedClassCapturesIgnoresNonFreeChainSlots(t *testing.T) {
+	body := []Stmt{&Return{Value: varExpr("saId")}}
+	outerBody := []Stmt{&ExprStmt{Value: &New{Callee: varExpr("LoadSACallbackStub")}}, &Return{}}
+	n := newNestedClassFixture(t, []Stmt{&Return{Value: varExpr("this")}}, body, outerBody, nil, true)
+	// A visible chain slot that no class method reads must not create a field
+	// or cause validation failures.
+	chain := n.cache.m[n.ctor].closure.captures[n.ctor.ID]
+	chain.levels = append(chain.levels, map[int]string{0: "unusedName"})
+	chain.origins = append(chain.origins, lexFrameOrigin{})
+	chain.flags = append(chain.flags, nil)
+	chain.seen = append(chain.seen, nil)
+	out := renderNestedFixture(n)
+	for _, want := range []string{
+		"  private saId: any;",
+		"constructor(saId: any)",
+		"new LoadSACallbackStub(saId);",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %q in:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "unusedName") {
+		t.Fatalf("non-free chain slot was converted:\n%s", out)
+	}
 }
 
 func TestNestedClassCapturesPassthroughOuterLambda(t *testing.T) {

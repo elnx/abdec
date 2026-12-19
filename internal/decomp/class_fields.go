@@ -221,7 +221,7 @@ func buildClassFieldPlan(f *abc.File, c *abc.Class, cache *methodCache, names me
 		}
 	}
 	// Static initializers provide static field declarations and initializers.
-	enumMembers := moduleEnumMembersForClass(f, c)
+	enumMembers := moduleEnumMembersForClass(f, cache, c)
 	for _, m := range c.Methods {
 		if !isStaticInitializerMethod(m) {
 			continue
@@ -933,7 +933,7 @@ func isConsumedFieldLambda(f *abc.File, c *abc.Class, m *abc.Method, cache *meth
 		if sim == nil || !isStaticInitializerMethod(sim) || !sameMethodGroup(sim, m) {
 			continue
 		}
-		res := analyzeStaticInitializer(f, c, sim, cache, names, c.Name, moduleEnumMembersForClass(f, c))
+		res := analyzeStaticInitializer(f, c, sim, cache, names, c.Name, moduleEnumMembersForClass(f, cache, c))
 		if !res.pure {
 			continue
 		}

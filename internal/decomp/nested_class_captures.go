@@ -354,63 +354,10 @@ func nestedApplyClassCapturePlan(f *abc.File, c *abc.Class, g *moduleClassGroup,
 		return graph, chain, true
 	}
 
-	type chainRef struct {
-		name   string
-		origin nestedCaptureOrigin
-		flags  lexNameFlag
-		order  int
-	}
-	refsByName := map[string][]chainRef{}
-	orderNames := []string{}
-	orderSeen := map[string]bool{}
-	totalOrder := 0
-	for _, m := range groupMethods {
-		if cache.inlined[m] {
-			continue
-		}
-		e := nestedMethodEntry(f, m, cache)
-		if e == nil || e.err != nil || e.res == nil {
-			continue
-		}
-		_, chain, ok := isClassMethod(m, e)
-		if !ok {
-			continue
-		}
-		for level := range chain.levels {
-			slots := make([]int, 0, len(chain.levels[level]))
-			for slot := range chain.levels[level] {
-				slots = append(slots, slot)
-			}
-			sort.Ints(slots)
-			var origin lexFrameOrigin
-			if level < len(chain.origins) {
-				origin = chain.origins[level]
-			}
-			for _, slot := range slots {
-				name := chain.levels[level][slot]
-				if name == "" || !nestedCaptureSourceName(name) {
-					continue
-				}
-				ref := chainRef{
-					name:   name,
-					origin: nestedCaptureOrigin{method: origin.method, off: origin.off, slot: slot, valid: origin.valid},
-					flags:  chain.flagsAt(level, slot),
-					order:  totalOrder,
-				}
-				totalOrder++
-				refsByName[name] = append(refsByName[name], ref)
-				if !orderSeen[name] {
-					orderSeen[name] = true
-					orderNames = append(orderNames, name)
-				}
-			}
-		}
-	}
-	if len(refsByName) == 0 {
-		return false
-	}
-
 	// Collect free reads/writes/raw tokens from the same class-env methods.
+	// Only names that are both free here and visible in a capture chain can
+	// become capture fields, so the chain scan below only records those names
+	// instead of materializing a reference for every visible lexical slot.
 	free := nestedFreeInfo{reads: map[string]bool{}, writes: map[string]bool{}, raw: map[string]bool{}}
 	for _, m := range groupMethods {
 		if cache.inlined[m] {
@@ -427,24 +374,94 @@ func nestedApplyClassCapturePlan(f *abc.File, c *abc.Class, g *moduleClassGroup,
 		bound := nestedRawInitialBound(m, e, cache)
 		nestedCollectFreeStmts(e.res.Stmts, bound, &free)
 	}
+	needed := map[string]bool{}
+	for _, set := range []map[string]bool{free.reads, free.writes, free.raw} {
+		for name := range set {
+			if name == "" || globals[name] || !nestedCaptureSourceName(name) {
+				continue
+			}
+			needed[name] = true
+		}
+	}
+	if len(needed) == 0 {
+		return false
+	}
+
+	type chainRef struct {
+		name   string
+		origin nestedCaptureOrigin
+		flags  lexNameFlag
+		order  int
+	}
+	type slotHit struct {
+		slot int
+		name string
+	}
+	var refsByName map[string][]chainRef
+	var orderNames []string
+	var orderSeen map[string]bool
+	totalOrder := 0
+	for _, m := range groupMethods {
+		if cache.inlined[m] {
+			continue
+		}
+		e := nestedMethodEntry(f, m, cache)
+		if e == nil || e.err != nil || e.res == nil {
+			continue
+		}
+		_, chain, ok := isClassMethod(m, e)
+		if !ok {
+			continue
+		}
+		for level := range chain.levels {
+			var origin lexFrameOrigin
+			if level < len(chain.origins) {
+				origin = chain.origins[level]
+			}
+			var hits []slotHit
+			for slot, name := range chain.levels[level] {
+				if !needed[name] {
+					continue
+				}
+				if free.writes[name] || free.raw[name] {
+					// A direct binding write cannot be represented by a snapshot field
+					// without a shared cell; raw text cannot be safely rewritten.
+					return false
+				}
+				hits = append(hits, slotHit{slot: slot, name: name})
+			}
+			if len(hits) == 0 {
+				continue
+			}
+			sort.Slice(hits, func(i, j int) bool { return hits[i].slot < hits[j].slot })
+			for _, h := range hits {
+				name := h.name
+				ref := chainRef{
+					name:   name,
+					origin: nestedCaptureOrigin{method: origin.method, off: origin.off, slot: h.slot, valid: origin.valid},
+					flags:  chain.flagsAt(level, h.slot),
+					order:  totalOrder,
+				}
+				totalOrder++
+				if refsByName == nil {
+					refsByName = map[string][]chainRef{}
+					orderSeen = map[string]bool{}
+				}
+				refsByName[name] = append(refsByName[name], ref)
+				if !orderSeen[name] {
+					orderSeen[name] = true
+					orderNames = append(orderNames, name)
+				}
+			}
+		}
+	}
+	if len(refsByName) == 0 {
+		return false
+	}
 
 	var candidates []string
 	for _, name := range orderNames {
-		if !free.reads[name] && !free.writes[name] && !free.raw[name] {
-			continue
-		}
-		if globals[name] {
-			continue
-		}
-		if free.writes[name] || free.raw[name] {
-			// A direct binding write cannot be represented by a snapshot field
-			// without a shared cell; raw text cannot be safely rewritten.
-			return false
-		}
 		refs := refsByName[name]
-		if len(refs) == 0 {
-			continue
-		}
 		var origin nestedCaptureOrigin
 		originSet := false
 		bad := false
@@ -465,7 +482,6 @@ func nestedApplyClassCapturePlan(f *abc.File, c *abc.Class, g *moduleClassGroup,
 			return false
 		}
 		candidates = append(candidates, name)
-		// Stash the origin on a local map via lookup below.
 	}
 	if len(candidates) == 0 {
 		return false

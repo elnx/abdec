@@ -696,6 +696,38 @@ func moduleEnumConst(vk moduleEnumValKind, e Expr, str string) moduleEnumSym {
 	return moduleEnumSym{kind: moduleEnumSymConst, valKind: vk, expr: e, str: str}
 }
 
+type moduleEnumResult struct {
+	decl moduleEnumDecl
+	ok   bool
+}
+
+// extractModuleEnumCached memoizes enum recovery for m within one source
+// group. Enum bytecode is immutable, so the cached result stays valid across
+// class-group views and AST rewrites.
+func extractModuleEnumCached(f *abc.File, cache *methodCache, m *abc.Method) (moduleEnumDecl, bool) {
+	if cache == nil || m == nil {
+		return extractModuleEnum(f, m)
+	}
+	cache.enumMu.Lock()
+	if r, ok := cache.enumDecls[m]; ok {
+		cache.enumMu.Unlock()
+		return r.decl, r.ok
+	}
+	cache.enumMu.Unlock()
+	decl, ok := extractModuleEnum(f, m)
+	cache.enumMu.Lock()
+	if cache.enumDecls == nil {
+		cache.enumDecls = map[*abc.Method]moduleEnumResult{}
+	}
+	if r, exists := cache.enumDecls[m]; exists {
+		cache.enumMu.Unlock()
+		return r.decl, r.ok
+	}
+	cache.enumDecls[m] = moduleEnumResult{decl: decl, ok: ok}
+	cache.enumMu.Unlock()
+	return decl, ok
+}
+
 // extractModuleEnum recovers a top-level enum declaration from a "#%#Name"
 // module method. The compiler lowers "enum Name { A = 1, ... }" to a static
 // initializer taking the enum object as its argument and assigning constant
@@ -917,18 +949,28 @@ func moduleRecordClass(f *abc.File, c *abc.Class) *abc.Class {
 
 // moduleEnumMembersForClass recovers the member sets of all top-level enums
 // declared by the module record that owns c. Unrecognized "#%#" methods are
-// skipped so callers never treat an ambiguous initializer as an enum.
-func moduleEnumMembersForClass(f *abc.File, c *abc.Class) map[string]map[string]bool {
+// skipped so callers never treat an ambiguous initializer as an enum. Results
+// are memoized per canonical record because every class-group view of a module
+// record shares the same enums.
+func moduleEnumMembersForClass(f *abc.File, cache *methodCache, c *abc.Class) map[string]map[string]bool {
 	rec := moduleRecordClass(f, c)
 	if rec == nil {
 		return nil
+	}
+	if cache != nil {
+		cache.enumMu.Lock()
+		if out, ok := cache.enumMembers[rec]; ok {
+			cache.enumMu.Unlock()
+			return out
+		}
+		cache.enumMu.Unlock()
 	}
 	var out map[string]map[string]bool
 	for _, m := range rec.Methods {
 		if m == nil || parseModuleMethod(m).kind != moduleMethodEnum {
 			continue
 		}
-		decl, ok := extractModuleEnum(f, m)
+		decl, ok := extractModuleEnumCached(f, cache, m)
 		if !ok {
 			continue
 		}
@@ -941,22 +983,34 @@ func moduleEnumMembersForClass(f *abc.File, c *abc.Class) map[string]map[string]
 		}
 		out[decl.name] = members
 	}
+	if cache != nil {
+		cache.enumMu.Lock()
+		if cache.enumMembers == nil {
+			cache.enumMembers = map[*abc.Class]map[string]map[string]bool{}
+		}
+		if existing, ok := cache.enumMembers[rec]; ok {
+			cache.enumMu.Unlock()
+			return existing
+		}
+		cache.enumMembers[rec] = out
+		cache.enumMu.Unlock()
+	}
 	return out
 }
 
-func moduleEnumMembersForMethod(f *abc.File, m *abc.Method) map[string]map[string]bool {
+func moduleEnumMembersForMethod(f *abc.File, cache *methodCache, m *abc.Method) map[string]map[string]bool {
 	if f == nil || m == nil {
 		return nil
 	}
 	if rec := f.ClassAt(m.ClassID); rec != nil {
-		return moduleEnumMembersForClass(f, rec)
+		return moduleEnumMembersForClass(f, cache, rec)
 	}
 	for _, c := range f.Classes {
 		if c == nil {
 			continue
 		}
 		if slices.Contains(c.Methods, m) {
-			return moduleEnumMembersForClass(f, c)
+			return moduleEnumMembersForClass(f, cache, c)
 		}
 	}
 	return nil
@@ -1020,7 +1074,7 @@ func renderModuleLayout(b *strings.Builder, f *abc.File, c *abc.Class, layout mo
 			continue
 		}
 		exported := exportedLocals != nil && exportedLocals[name]
-		decl, isEnum := extractModuleEnum(f, e.method)
+		decl, isEnum := extractModuleEnumCached(f, cache, e.method)
 		if !isEnum {
 			if skipScaffoldMethod(f, c, e.method, cache) || skipInlinedMethod(e.method, cache) {
 				continue

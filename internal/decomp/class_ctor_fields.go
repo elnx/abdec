@@ -195,7 +195,7 @@ func constructorFieldInitExpr(f *abc.File, c *abc.Class, m *abc.Method, cache *m
 	if text, ok := literalInitializer(value); ok {
 		return text, fieldTypeForValue(value), nil, true
 	}
-	if typ, ok := moduleEnumMemberType(moduleEnumMembersForMethod(f, m), value); ok {
+	if typ, ok := moduleEnumMemberType(moduleEnumMembersForMethod(f, cache, m), value); ok {
 		return exprString(value), typ, nil, true
 	}
 	if v, ok := value.(*Var); ok {

@@ -3,7 +3,9 @@ package decomp
 import (
 	"bytes"
 	"encoding/binary"
+	"reflect"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/elnx/abdec/internal/abc"
@@ -169,6 +171,107 @@ func TestModuleEnumRenderingWithFunctionsClassAndExports(t *testing.T) {
 	fresh := &abc.Method{ID: c.Methods[0].ID, ClassID: c.ID, Name: "#%#ProbeState"}
 	if got := methodRefName(f, fresh); got != "ProbeState" {
 		t.Fatalf("enum reference = %q, want ProbeState", got)
+	}
+}
+
+func TestModuleEnumMembersCacheSharedAcrossViews(t *testing.T) {
+	b, f, c := newModVarFixture(t,
+		lexSlotFixtureMethod{name: "#%#ProbeState", numVRegs: 2, numArgs: 4},
+		lexSlotFixtureMethod{name: "#~@0=#ProbeStore", numVRegs: 0, numArgs: 3},
+		lexSlotFixtureMethod{name: "#~@0>#run", numVRegs: 0, numArgs: 3},
+	)
+	setModuleRecordIdentity(c, f, 0x1a0, "probe", "L&entry/src/main/ets/util/probe&;")
+	code := testEnumInitCode(b, 5, []struct {
+		name string
+		val  int32
+		str  string
+	}{
+		{name: "IDLE", val: 3},
+		{name: "ERROR", str: "err"},
+	})
+	c.Methods[0].Code.Bytes = code
+	c.Methods[0].Code.CodeSize = uint32(len(code))
+	cache := newMethodCache()
+	for _, m := range c.Methods {
+		cache.m[m] = &methodEntry{res: &Result{}}
+	}
+	if cache.enumDecls != nil || cache.enumMembers != nil {
+		t.Fatal("enum caches should be lazily allocated")
+	}
+	// Class-group rendering uses a shallow record copy with the same ID and a
+	// method subset; enum recovery must hit the canonical record's cache.
+	view := *c
+	view.Name = "ProbeStore"
+	view.Methods = []*abc.Method{c.Methods[1], c.Methods[2]}
+	want := map[string]map[string]bool{
+		"ProbeState": {"IDLE": true, "ERROR": true},
+	}
+	gotView := moduleEnumMembersForClass(f, cache, &view)
+	if !reflect.DeepEqual(gotView, want) {
+		t.Fatalf("enum members for view = %v, want %v", gotView, want)
+	}
+	if len(cache.enumMembers) != 1 || len(cache.enumDecls) != 1 {
+		t.Fatalf("cache entries after view = members:%d decls:%d, want 1/1", len(cache.enumMembers), len(cache.enumDecls))
+	}
+	gotRecord := moduleEnumMembersForClass(f, cache, c)
+	if !reflect.DeepEqual(gotRecord, want) {
+		t.Fatalf("enum members for record = %v, want %v", gotRecord, want)
+	}
+	if len(cache.enumMembers) != 1 {
+		t.Fatalf("canonical record created a second member cache entry: %d", len(cache.enumMembers))
+	}
+	gotMethod := moduleEnumMembersForMethod(f, cache, c.Methods[1])
+	if !reflect.DeepEqual(gotMethod, want) {
+		t.Fatalf("enum members for method = %v, want %v", gotMethod, want)
+	}
+	// Enum recovery reads bytecode only, so mutating the cached AST entry must
+	// not invalidate or change the result.
+	cache.m[c.Methods[0]].res.Stmts = []Stmt{&Return{}}
+	if got := moduleEnumMembersForClass(f, cache, &view); !reflect.DeepEqual(got, want) {
+		t.Fatalf("enum members changed after AST mutation = %v, want %v", got, want)
+	}
+	// Concurrent lookups for views of the same record share the cached map.
+	var wg sync.WaitGroup
+	results := make([]map[string]map[string]bool, 8)
+	for i := range results {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			results[i] = moduleEnumMembersForClass(f, cache, &view)
+		}(i)
+	}
+	wg.Wait()
+	for i, got := range results {
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("concurrent enum members[%d] = %v, want %v", i, got, want)
+		}
+	}
+	// A fresh method cache must recompute independently.
+	fresh := newMethodCache()
+	if got := moduleEnumMembersForClass(f, fresh, &view); !reflect.DeepEqual(got, want) {
+		t.Fatalf("fresh cache enum members = %v, want %v", got, want)
+	}
+	if len(fresh.enumDecls) != 1 || len(fresh.enumMembers) != 1 {
+		t.Fatalf("fresh cache entries = decls:%d members:%d, want 1/1", len(fresh.enumDecls), len(fresh.enumMembers))
+	}
+}
+
+func TestExtractModuleEnumCacheCachesNegativeResult(t *testing.T) {
+	_, f, c := newModVarFixture(t,
+		lexSlotFixtureMethod{name: "#%#Weird", numVRegs: 2},
+	)
+	setModuleRecordIdentity(c, f, 0x1b0, "probe", "L&entry/src/main/ets/util/probe&;")
+	code := modConcat(modLdai(1), modRet())
+	c.Methods[0].Code.Bytes = code
+	c.Methods[0].Code.CodeSize = uint32(len(code))
+	cache := newMethodCache()
+	for i := range 2 {
+		if _, ok := extractModuleEnumCached(f, cache, c.Methods[0]); ok {
+			t.Fatalf("call %d: ambiguous enum unexpectedly recovered", i)
+		}
+		if len(cache.enumDecls) != 1 {
+			t.Fatalf("call %d: cached decls = %d, want 1", i, len(cache.enumDecls))
+		}
 	}
 }
 

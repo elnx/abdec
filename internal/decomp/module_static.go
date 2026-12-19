@@ -58,7 +58,7 @@ func moduleStaticInitReplacement(f *abc.File, c *abc.Class, className string, ca
 		return nil, false
 	}
 	names := classMethodNamesCached(f, c)
-	res := analyzeStaticInitializer(f, c, sim, cache, names, className, moduleEnumMembersForClass(f, c))
+	res := analyzeStaticInitializer(f, c, sim, cache, names, className, moduleEnumMembersForClass(f, cache, c))
 	if res.pure {
 		// Every assignment is already rendered as a class field initializer.
 		return nil, true
