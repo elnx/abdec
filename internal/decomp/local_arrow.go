@@ -1204,7 +1204,10 @@ func buildLocalArrowPlan(f *abc.File, parent *abc.Method, pe *methodEntry, pw bo
 			return nil, false
 		}
 		if strings.HasPrefix(fname, "$capture_") {
-			raw, pok := resolveCaptureAliasTarget(fname, parent, env.target, parentHasThis, pw)
+			raw, pok := translateCapturedAliasForCaller(f, lm, parent, fname, env.target, parentHasThis, pw)
+			if !pok {
+				raw, pok = resolveCaptureAliasTarget(fname, parent, env.target, parentHasThis, pw)
+			}
 			if !pok {
 				return nil, false
 			}
@@ -1242,7 +1245,28 @@ func buildLocalArrowPlan(f *abc.File, parent *abc.Method, pe *methodEntry, pw bo
 					continue
 				}
 			}
-			if raw == "" || len(analysis.bindingScopes[raw]) == 0 {
+			if raw == "" {
+				return nil, false
+			}
+			if strings.HasPrefix(raw, "$capture_") {
+				if boundFlat[fname] || boundFlat[raw] || containsString(params, raw) {
+					return nil, false
+				}
+				if raw != fname {
+					sub[fname] = raw
+				}
+				if ensureCaptureAliasDeclared(pe, raw) {
+					pe.rewrite = nil
+					pe.types = nil
+					pe.invalidateDerived()
+				}
+				if analysis != nil && len(analysis.bindingScopes[raw]) == 0 {
+					analysis.bindScope(analysis.root, raw)
+				}
+				hasLocalRef = true
+				continue
+			}
+			if len(analysis.bindingScopes[raw]) == 0 {
 				return nil, false
 			}
 			if raw != fname {

@@ -3,6 +3,7 @@ package decomp
 import (
 	"fmt"
 	"slices"
+	"sort"
 	"strings"
 )
 
@@ -386,13 +387,102 @@ func prepareIRLex(d *dctx, c *cfg) (*irLexInfo, bool) {
 		declare bool
 	}
 	// A captured slot from an ancestor frame can share the defining method's
-	// own-cell spelling with a cell of this method (for example both are
-	// "$capture_a3_e0s0"). Captured aliases must stay decodable, so fall back
-	// to their level/slot spelling instead of receiving a "_2" suffix.
+	// own-cell spelling or generic register name with another cell (for
+	// example both a parent's a3 and a grandparent's a3). Distinct cells must
+	// keep distinct names: a bare arg-like name binds the nearest frame, so
+	// every other colliding cell gets an explicit level/slot alias that the
+	// lambda inliner can translate through intermediate callers.
 	prefCount := map[string]int{}
+	byName := map[string][]irLexCellKey{}
 	for _, key := range keys {
 		if pref := prefs[key]; pref.name != "" {
 			prefCount[pref.name]++
+			byName[pref.name] = append(byName[pref.name], key)
+		}
+	}
+	cellPriority := func(k irLexCellKey) (int, int, int) {
+		if k.own {
+			return 0, -1, k.slot
+		}
+		return 1, k.id, k.slot
+	}
+	cellAlias := func(key irLexCellKey, pref irLexPref) string {
+		var raw string
+		if !key.own {
+			if graph != nil {
+				if chain := graph.captures[d.m.ID]; chain != nil && key.id >= 0 && key.id < len(chain.levels) {
+					raw = chain.levels[key.id][key.slot]
+				}
+			}
+		} else if graph != nil {
+			if info, ok := graph.ownSlotInfo(d.m.ID, key.id, key.slot); ok && !info.bad {
+				raw = info.name
+			}
+		}
+		if raw == "" && lexSourceName(pref.name) && pref.name != "this" {
+			raw = pref.name
+		}
+		if raw != "" && raw != "this" && !strings.HasPrefix(raw, "$") && lexSourceName(raw) {
+			if key.own {
+				if envIdx, ok := keyEnvIndex[key.id]; ok {
+					return lexAliasBase(raw, lexAliasKey{env: envIdx, slot: key.slot})
+				}
+			} else {
+				return lexAliasBase(raw, lexAliasKey{captured: true, level: key.id, slot: key.slot})
+			}
+		}
+		if !key.own && graph != nil {
+			if chain := graph.captures[d.m.ID]; chain != nil && key.id >= 0 && key.id < len(chain.levels) && chain.seenAt(key.id, key.slot) {
+				return fmt.Sprintf("$capture_value_l%ds%d", key.id, key.slot)
+			}
+		}
+		return irLexFallbackName(key)
+	}
+	for _, group := range byName {
+		if len(group) < 2 {
+			continue
+		}
+		// Direct source captures (undeclared names) keep their bare spelling;
+		// declared own/alias cells with the same spelling are alpha-renamed or
+		// aliased by the independent assignment pass below. Distinct direct
+		// captures sharing a generic name (for example two a3 cells from
+		// different frames) must be separated here: keep the nearest frame's
+		// bare name and give the others explicit level/slot aliases.
+		var direct []irLexCellKey
+		for _, key := range group {
+			if !prefs[key].declare {
+				direct = append(direct, key)
+			}
+		}
+		if len(direct) < 2 {
+			continue
+		}
+		sort.Slice(direct, func(i, j int) bool {
+			ai, bi, ci := cellPriority(direct[i])
+			aj, bj, cj := cellPriority(direct[j])
+			if ai != aj {
+				return ai < aj
+			}
+			if bi != bj {
+				return bi < bj
+			}
+			return ci < cj
+		})
+		for _, key := range direct[1:] {
+			pref := prefs[key]
+			if pref.name == "this" {
+				continue
+			}
+			alias := cellAlias(key, pref)
+			if alias == "" || alias == pref.name {
+				alias = irLexFallbackName(key)
+			}
+			pref.name = alias
+			pref.declare = true
+			if pref.rank < 60 {
+				pref.rank = 60
+			}
+			prefs[key] = pref
 		}
 	}
 	assigns := make([]irLexAssign, len(keys))

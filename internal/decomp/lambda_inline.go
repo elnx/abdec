@@ -847,6 +847,17 @@ func tryInlineLambda(f *abc.File, cand lambdaCandidate, records []*abc.Class,
 	if !replaced {
 		return
 	}
+	declsChanged := false
+	for _, alias := range arrowFreeCaptureAliases(arrows) {
+		if ensureCaptureAliasDeclared(ce, alias) {
+			declsChanged = true
+		}
+	}
+	if declsChanged {
+		ce.rewrite = nil
+		ce.types = nil
+		ce.invalidateDerived()
+	}
 	if batch != nil && batch.active && len(batch.states) > 0 {
 		for _, arrow := range arrows {
 			for n := range referencedNames([]Stmt{&ExprStmt{Value: arrow}}) {
@@ -1906,6 +1917,184 @@ func validCaptureSlotSuffix(s string) bool {
 	return true
 }
 
+// translateCapturedAliasForCaller rewrites a level-keyed capture alias in a
+// lambda body to the corresponding binding or alias in its immediate caller.
+// The alias level addresses the lambda's captured environment chain; when the
+// origin frame belongs to the caller itself the slot maps to the caller's own
+// binding, and when it belongs to an ancestor the alias advances to the
+// caller's chain level so later inlining can continue resolving it without
+// collapsing two same-named argument cells into the intermediate frame.
+func translateCapturedAliasForCaller(f *abc.File, lm, caller *abc.Method, name string,
+	callerEnv map[string]string, callerHasThis bool, w bodyRewrite) (string, bool) {
+	captured, level, slot, ok := parseCaptureAliasKey(name)
+	if !ok || !captured || f == nil || lm == nil || caller == nil || lm.ClassID != caller.ClassID {
+		return "", false
+	}
+	if f.ClassAt(lm.ClassID) == nil {
+		return "", false
+	}
+	g := methodClosureGraph(f, lm)
+	if g == nil {
+		return "", false
+	}
+	chain := g.captures[lm.ID]
+	if chain == nil || level < 0 || level >= len(chain.levels) || level >= len(chain.origins) {
+		return "", false
+	}
+	origin := chain.origins[level]
+	if !origin.valid {
+		return "", false
+	}
+	raw := ""
+	if level < len(chain.levels) {
+		raw = chain.levels[level][slot]
+	}
+	if origin.method == caller.ID {
+		if raw == "" || raw == "this" || strings.HasPrefix(raw, "$") {
+			return "", false
+		}
+		if !lexSourceName(raw) {
+			return "", false
+		}
+		if raw == "args" || raw == "arguments" {
+			if w.realParams {
+				return "", false
+			}
+			return "args", true
+		}
+		if isArgVarName(raw) && caller.Code != nil {
+			n := int(caller.Code.NumArgs)
+			if i, ok := argIndex(raw, n); ok {
+				if i < hiddenArgCount(caller, n) && w.realParams {
+					return "", false
+				}
+				return raw, true
+			}
+		}
+		if !methodStaticNameCollides(caller, raw) {
+			return raw, true
+		}
+		return "", false
+	}
+	cg := methodClosureGraph(f, caller)
+	if cg == nil {
+		return "", false
+	}
+	cchain := cg.captures[caller.ID]
+	if cchain == nil {
+		return "", false
+	}
+	l2 := -1
+	for i := range cchain.origins {
+		o := cchain.origins[i]
+		if o.valid && o.method == origin.method && o.off == origin.off {
+			l2 = i
+			break
+		}
+	}
+	if l2 < 0 {
+		return "", false
+	}
+	craw := ""
+	if l2 < len(cchain.levels) {
+		craw = cchain.levels[l2][slot]
+	}
+	if craw == "" {
+		craw = raw
+	}
+	if craw == "" || craw == "this" || strings.HasPrefix(craw, "$") {
+		return "", false
+	}
+	if !lexSourceName(craw) {
+		return "", false
+	}
+	generic := cchain.isGeneric(l2, slot)
+	weak := cchain.isWeak(l2, slot)
+	if craw == "a2" && generic && callerHasThis {
+		return "this", true
+	}
+	if !generic && !weak && craw != "args" && craw != "arguments" {
+		if !methodStaticNameCollides(caller, craw) {
+			return craw, true
+		}
+	}
+	if craw == "args" || craw == "arguments" {
+		if w.realParams {
+			return "", false
+		}
+		return lexAliasBase(craw, lexAliasKey{captured: true, level: l2, slot: slot}), true
+	}
+	return lexAliasBase(craw, lexAliasKey{captured: true, level: l2, slot: slot}), true
+}
+
+// arrowFreeCaptureAliases lists free capture-cell aliases referenced by an
+// inlined arrow body. Such aliases represent captures of the caller's own
+// lexical chain and need a declaration at the caller method root unless the
+// caller already binds them.
+func arrowFreeCaptureAliases(arrows []Expr) []string {
+	seen := map[string]bool{}
+	for _, a := range arrows {
+		if a == nil {
+			continue
+		}
+		for name := range referencedNames([]Stmt{&ExprStmt{Value: a}}) {
+			if strings.HasPrefix(name, "$capture_") {
+				seen[name] = true
+			}
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(seen))
+	for name := range seen {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// ensureCaptureAliasDeclared adds a function-root declaration for a free
+// capture alias introduced by inlining, unless the caller already declares or
+// binds that name. The declaration keeps standalone rendering from leaving an
+// unbound identifier; when the caller is itself inlined later the alias is
+// resolved and the declaration is dropped again.
+func ensureCaptureAliasDeclared(e *methodEntry, name string) bool {
+	if e == nil || e.res == nil || name == "" || !strings.HasPrefix(name, "$capture_") {
+		return false
+	}
+	if slices.Contains(e.res.Decls, name) {
+		return false
+	}
+	declared := false
+	forEachStmt(e.res.Stmts, func(s Stmt) {
+		if declared {
+			return
+		}
+		switch x := s.(type) {
+		case *Let:
+			if x.Name == name {
+				declared = true
+			}
+		case *ForOf:
+			if x.Decl == name {
+				declared = true
+			}
+		case *Try:
+			for _, c := range x.Catches {
+				if c.Param == name {
+					declared = true
+				}
+			}
+		}
+	})
+	if declared {
+		return false
+	}
+	e.res.Decls = append(e.res.Decls, name)
+	return true
+}
+
 func resolveCaptureAliasTarget(name string, caller *abc.Method, callerEnv map[string]string, callerHasThis bool, w bodyRewrite) (string, bool) {
 	if raw, ok := callerEnv[name]; ok {
 		if raw == "this" {
@@ -2424,7 +2613,10 @@ func buildInlinedArrow(f *abc.File, caller *abc.Method, ce *methodEntry, w bodyR
 			return nil, false
 		}
 		if strings.HasPrefix(name, "$capture_") {
-			raw, pok := resolveCaptureAliasTarget(name, caller, callerEnv, callerHasThis, w)
+			raw, pok := translateCapturedAliasForCaller(f, lm, caller, name, callerEnv, callerHasThis, w)
+			if !pok {
+				raw, pok = resolveCaptureAliasTarget(name, caller, callerEnv, callerHasThis, w)
+			}
 			if !pok {
 				if src, ok := decodeCaptureAlias(name); ok &&
 					callerAllowsCapturePassThrough(f, caller, ce, src) {

@@ -26,7 +26,10 @@ package decomp
 // for loop bindings (`for (const x of ...)`), which cannot be hoisted without
 // rewriting the loop.
 
-import "slices"
+import (
+	"slices"
+	"strings"
+)
 
 // escapedLet collects the hoist metadata for one escaping name.
 type escapedLet struct {
@@ -149,7 +152,14 @@ func hoistEscapingLets(stmts []Stmt, predeclared map[string]bool) []Stmt {
 			// recovered type; a bare declaration is the only safe common one.
 			typ = ""
 		}
-		prefix = append(prefix, &Let{Name: name, Type: typ, Decl: true})
+		var val Expr
+		if strings.HasPrefix(name, "$lex") {
+			// Hoisted lexical cells live in a VM environment frame whose
+			// untouched slots read as undefined; emit the equivalent initial
+			// value instead of leaving a dangling uninitialized declaration.
+			val = undefinedExpr()
+		}
+		prefix = append(prefix, &Let{Name: name, Type: typ, Value: val, Decl: true})
 	})
 	forEachStmt(stmts, func(s Stmt) {
 		if l, ok := s.(*Let); ok && c.nodes[l] {

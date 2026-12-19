@@ -1,6 +1,7 @@
 package decomp
 
 import (
+	"fmt"
 	"maps"
 	"slices"
 	"strconv"
@@ -71,6 +72,13 @@ type arkuiBuildCtx struct {
 	byName map[string]*abc.Method
 	recv   map[string]bool
 	result *arkuiBuildResult
+
+	// itemBuilder is the enclosing ForEach item generator while its subtree
+	// is parsed; itemArgNames maps its argument registers to reconstructed
+	// parameter names so nested builder lambdas can replace capture aliases
+	// with the rendered ForEach parameters.
+	itemBuilder  *abc.Method
+	itemArgNames map[int]string
 }
 
 func (ctx *arkuiBuildCtx) mark(m *abc.Method) {
@@ -103,6 +111,120 @@ func renderedStmtsFor(f *abc.File, m *abc.Method, cache *methodCache) ([]Stmt, b
 		base = dropReceiverAliasStmts(base, w.aliases)
 	}
 	return renameStmts(base, w.renames), w, true
+}
+
+// builderStmts renders a builder-lambda body for the ArkUI page parser with
+// receiver aliases rewritten to this and captured item-builder slots rewritten
+// to the enclosing ForEach parameter names.
+func (ctx *arkuiBuildCtx) builderStmts(m *abc.Method) ([]Stmt, bodyRewrite, bool) {
+	stmts, w, ok := renderedStmtsFor(ctx.f, m, ctx.cache)
+	if !ok {
+		return nil, w, false
+	}
+	if renames := ctx.itemCaptureRenames(m); len(renames) > 0 {
+		stmts = renameStmts(stmts, renames)
+	}
+	if renames := captureReceiverRenames(stmts, ctx.recv); len(renames) > 0 {
+		stmts = renameStmts(stmts, renames)
+	}
+	return stmts, w, true
+}
+
+func arkuiBuilderArgNames(m *abc.Method) (map[int]string, []string) {
+	args := map[int]string{}
+	var order []string
+	if m == nil || m.Code == nil {
+		return args, order
+	}
+	n := int(m.Code.NumArgs)
+	hidden := hiddenArgCount(m, n)
+	count := max(n-hidden, 0)
+	debugNames := arkuiDebugRegisterNames(m)
+	used := map[string]bool{}
+	for i := range count {
+		argIdx := hidden + i
+		name := debugNames[argIdx]
+		if name == "" || !validIdent(name) || isReservedWord(name) || used[name] {
+			switch i {
+			case 0:
+				name = "item"
+			case 1:
+				name = "index"
+			default:
+				name = "arg" + strconv.Itoa(i)
+			}
+			for used[name] {
+				name += "_"
+			}
+		}
+		used[name] = true
+		args[argIdx] = name
+		order = append(order, name)
+	}
+	return args, order
+}
+
+func (ctx *arkuiBuildCtx) itemCaptureRenames(lm *abc.Method) map[string]string {
+	if ctx == nil || ctx.f == nil || ctx.itemBuilder == nil || lm == nil || lm == ctx.itemBuilder || lm.Code == nil {
+		return nil
+	}
+	graph := methodClosureGraph(ctx.f, lm)
+	if graph == nil {
+		return nil
+	}
+	chain := graph.captures[lm.ID]
+	if chain == nil {
+		return nil
+	}
+	itemGraph := methodClosureGraph(ctx.f, ctx.itemBuilder)
+	if itemGraph == nil {
+		return nil
+	}
+	legacy := methodHasCapturedOwnLocals(ctx.f, ctx.itemBuilder)
+	out := map[string]string{}
+	for level := range chain.levels {
+		if level >= len(chain.origins) {
+			continue
+		}
+		origin := chain.origins[level]
+		if !origin.valid || origin.method != ctx.itemBuilder.ID {
+			continue
+		}
+		envIdx := origin.env
+		if legacy {
+			envIdx++
+		}
+		for slot := range chain.levels[level] {
+			key := lexOwnSlotKey{method: origin.method, off: origin.off, slot: slot}
+			target := ""
+			if arg, ok := itemGraph.slotArgs[key]; ok && !itemGraph.slotArgBad[key] {
+				target = ctx.itemArgNames[arg]
+			}
+			raw := chain.levels[level][slot]
+			if target == "" && raw != "" && !chain.isGeneric(level, slot) && lexSourceName(raw) && raw != "this" && !strings.HasPrefix(raw, "$") {
+				target = raw
+			}
+			if target == "" {
+				continue
+			}
+			add := func(candidate string) {
+				if candidate != "" && candidate != target {
+					out[candidate] = target
+				}
+			}
+			if lexSourceName(raw) && raw != "this" && raw != "args" && raw != "arguments" && !strings.HasPrefix(raw, "$") {
+				add(lexAliasBase(raw, lexAliasKey{captured: true, level: level, slot: slot}))
+				add(lexAliasBase(raw, lexAliasKey{env: envIdx, slot: slot}))
+			} else if chain.seenAt(level, slot) {
+				add(fmt.Sprintf("$capture_value_l%ds%d", level, slot))
+				add(fmt.Sprintf("$capture_value_e%ds%d", envIdx, slot))
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func methodNameIndex(names methodNames) map[string]*abc.Method {
@@ -466,12 +588,9 @@ func newBuilderLambdaState(comp string, ctx *arkuiBuildCtx, lm *abc.Method) *bui
 }
 
 func parseArkUIBuilderLambda(ctx *arkuiBuildCtx, lm *abc.Method, comp string) (*arkuiBuildNode, bool) {
-	stmts, _, ok := renderedStmtsFor(ctx.f, lm, ctx.cache)
+	stmts, _, ok := ctx.builderStmts(lm)
 	if !ok {
 		return nil, false
-	}
-	if renames := captureReceiverRenames(stmts, ctx.recv); len(renames) > 0 {
-		stmts = renameStmts(stmts, renames)
 	}
 	st := newBuilderLambdaState(comp, ctx, lm)
 	for _, raw := range stmts {
@@ -1002,12 +1121,9 @@ func (st *builderLambdaState) inlineExpr(e Expr) Expr {
 // ifElseBranchUpdateFunction calls selecting branch lambdas 0 (then) and 1
 // (else). Both branch lambdas are parsed as ordinary builder sequences.
 func parseArkUIIfNode(ctx *arkuiBuildCtx, lm *abc.Method, comp string) (*arkuiBuildNode, bool) {
-	stmts, _, ok := renderedStmtsFor(ctx.f, lm, ctx.cache)
+	stmts, _, ok := ctx.builderStmts(lm)
 	if !ok {
 		return nil, false
-	}
-	if renames := captureReceiverRenames(stmts, ctx.recv); len(renames) > 0 {
-		stmts = renameStmts(stmts, renames)
 	}
 	st := newBuilderLambdaState(comp, ctx, lm)
 	hasCreate := false
@@ -1119,12 +1235,9 @@ func parseArkUIIfNode(ctx *arkuiBuildCtx, lm *abc.Method, comp string) (*arkuiBu
 			return nil, false
 		}
 		ctx.mark(bm)
-		bs, _, ok := renderedStmtsFor(ctx.f, bm, ctx.cache)
+		bs, _, ok := ctx.builderStmts(bm)
 		if !ok {
 			return nil, false
-		}
-		if renames := captureReceiverRenames(bs, ctx.recv); len(renames) > 0 {
-			bs = renameStmts(bs, renames)
 		}
 		return parseArkUISequence(ctx, bs, "")
 	}
@@ -1193,12 +1306,9 @@ func stripArkUIParameterAliases(stmts []Stmt, w bodyRewrite) []Stmt {
 // itemGenerator, keyGenerator, ...), and the item generator is either a
 // regular builder lambda sequence or the ListItem deep-render optimization.
 func parseArkUIForEachNode(ctx *arkuiBuildCtx, lm *abc.Method, comp string) (*arkuiBuildNode, bool) {
-	stmts, _, ok := renderedStmtsFor(ctx.f, lm, ctx.cache)
+	stmts, _, ok := ctx.builderStmts(lm)
 	if !ok {
 		return nil, false
-	}
-	if renames := captureReceiverRenames(stmts, ctx.recv); len(renames) > 0 {
-		stmts = renameStmts(stmts, renames)
 	}
 	st := newBuilderLambdaState(comp, ctx, lm)
 	hasCreate := false
@@ -1283,16 +1393,17 @@ func parseArkUIForEachNode(ctx *arkuiBuildCtx, lm *abc.Method, comp string) (*ar
 		return nil, false
 	}
 	ctx.mark(itemM)
-	is, rewrite, ok := renderedStmtsFor(ctx.f, itemM, ctx.cache)
+	is, rewrite, ok := ctx.builderStmts(itemM)
 	if !ok {
 		return nil, false
 	}
 	is = stripArkUIParameterAliases(is, rewrite)
 	is = stripArkUIItemAliases(is, rewrite)
-	if renames := captureReceiverRenames(is, ctx.recv); len(renames) > 0 {
-		is = renameStmts(is, renames)
-	}
+	itemArgNames, itemHints := arkuiBuilderArgNames(itemM)
+	prevItem, prevNames := ctx.itemBuilder, ctx.itemArgNames
+	ctx.itemBuilder, ctx.itemArgNames = itemM, itemArgNames
 	children, ok := parseArkUISequence(ctx, is, "")
+	ctx.itemBuilder, ctx.itemArgNames = prevItem, prevNames
 	if !ok {
 		return nil, false
 	}
@@ -1301,7 +1412,7 @@ func parseArkUIForEachNode(ctx *arkuiBuildCtx, lm *abc.Method, comp string) (*ar
 	if !ok || keyExpr == nil {
 		return nil, false
 	}
-	itemParams := arkuiItemBuilderParams(children, keyParams)
+	itemParams := arkuiItemBuilderParams(children, keyParams, itemHints)
 	return &arkuiBuildNode{
 		Name:          comp,
 		Children:      children,
@@ -1350,12 +1461,9 @@ func stripArkUIItemAliases(stmts []Stmt, w bodyRewrite) []Stmt {
 // lambda method. Argument aliases a3.. are mapped to debug-info parameter
 // names when available, otherwise to conventional item/index names.
 func parseArkUIKeyGenerator(ctx *arkuiBuildCtx, m *abc.Method) ([]string, Expr, bool) {
-	stmts, _, ok := renderedStmtsFor(ctx.f, m, ctx.cache)
+	stmts, w, ok := ctx.builderStmts(m)
 	if !ok {
 		return nil, nil, false
-	}
-	if renames := captureReceiverRenames(stmts, ctx.recv); len(renames) > 0 {
-		stmts = renameStmts(stmts, renames)
 	}
 	n := 0
 	if m.Code != nil {
@@ -1385,6 +1493,9 @@ func parseArkUIKeyGenerator(ctx *arkuiBuildCtx, m *abc.Method) ([]string, Expr, 
 		used[name] = true
 		params[i] = name
 		renames[argVarName(argIdx)] = name
+		if rendered, ok := w.renames[argVarName(argIdx)]; ok && rendered != "" {
+			renames[rendered] = name
+		}
 	}
 	if len(renames) > 0 {
 		stmts = renameStmts(stmts, renames)
@@ -1448,7 +1559,7 @@ func arkuiDebugRegisterNames(m *abc.Method) map[int]string {
 // arkuiItemBuilderParams derives the item-builder arrow parameters from the
 // free variables of the item's component tree, preferring names that also
 // appear in the key-generator signature (which carries debug parameter names).
-func arkuiItemBuilderParams(children []*arkuiBuildNode, keyParams []string) []string {
+func arkuiItemBuilderParams(children []*arkuiBuildNode, keyParams, itemHints []string) []string {
 	free := map[string]bool{}
 	order := []string{}
 	var walkExpr func(Expr)
@@ -1547,6 +1658,12 @@ func arkuiItemBuilderParams(children []*arkuiBuildNode, keyParams []string) []st
 			used[p] = true
 		}
 	}
+	for _, p := range itemHints {
+		if free[p] && !used[p] {
+			params = append(params, p)
+			used[p] = true
+		}
+	}
 	if len(params) == 0 {
 		for _, name := range order {
 			if used[name] {
@@ -1567,7 +1684,7 @@ func arkuiDeepRenderFunction(ctx *arkuiBuildCtx, lm *abc.Method, comp string) (*
 	if comp != "ListItem" {
 		return nil, false
 	}
-	stmts, _, ok := renderedStmtsFor(ctx.f, lm, ctx.cache)
+	stmts, _, ok := ctx.builderStmts(lm)
 	if !ok {
 		return nil, false
 	}
@@ -1652,12 +1769,9 @@ func arkuiIsDeepWrapper(ctx *arkuiBuildCtx, m *abc.Method, comp string, deep *ab
 }
 
 func parseArkUIDeepRenderNode(ctx *arkuiBuildCtx, lm, deep *abc.Method, comp string) (*arkuiBuildNode, bool) {
-	stmts, _, ok := renderedStmtsFor(ctx.f, deep, ctx.cache)
+	stmts, _, ok := ctx.builderStmts(deep)
 	if !ok {
 		return nil, false
-	}
-	if renames := captureReceiverRenames(stmts, ctx.recv); len(renames) > 0 {
-		stmts = renameStmts(stmts, renames)
 	}
 	filtered := make([]Stmt, 0, len(stmts))
 	for _, raw := range stmts {

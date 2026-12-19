@@ -1,6 +1,9 @@
 package decomp
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // TestScopeHoistsIfLetReadAfterJoin is the primary escaping-local case: a
 // temporary is declared in a branch and read after the join.
@@ -319,5 +322,18 @@ func TestScopeHoistsForInitSiblings(t *testing.T) {
 		"return i;\n"
 	if got := StmtsToString(hoistEscapingLets(stmts, nil)); got != want {
 		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// TestScopeHoistedLexCellStartsUndefined checks hoisted compiler lexical cells
+// carry the VM's initial undefined value instead of dangling uninitialized.
+func TestScopeHoistedLexCellStartsUndefined(t *testing.T) {
+	stmts := []Stmt{
+		&For{Body: []Stmt{&Let{Name: "$lex2_1", Decl: true, Value: intExpr(1)}}},
+		&Return{Value: varExpr("$lex2_1")},
+	}
+	got := StmtsToString(hoistEscapingLets(stmts, nil))
+	if !strings.Contains(got, "let $lex2_1 = undefined;") {
+		t.Fatalf("hoisted lex cell not initialized:\n%s", got)
 	}
 }

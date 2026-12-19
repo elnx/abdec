@@ -46,20 +46,24 @@ func (r *lexResolver) captureBinding(idx, slot int, in *isa.Inst) (lexBinding, b
 	if r == nil || r.d == nil || r.d.m == nil || r.d.m.Code == nil {
 		return lexBinding{}, false
 	}
+	// The linear lexical stack can drift after a branch-local newlexenv and
+	// poplexenv (for example a loop body that creates a frame for a captured
+	// loop variable). Consult the CFG-aware own depth first so a read that
+	// addresses the method's own live frame still resolves to its stored slot
+	// instead of falling through to a capture alias built from the hole guard.
+	if binding, ok := r.ownEnvBinding(slot, in); ok {
+		return binding, true
+	}
 	if binding, ok := r.resolveCaptureBinding(idx, slot, in); ok {
 		return binding, true
 	}
-	// The decompiler tracks its own lexical stack linearly, which can drift
-	// after branch-local newlexenv/poplexenv pairs. When the bytecode level and
-	// the control-flow-aware own depth agree on a different captured level,
-	// retry that deterministic slot instead of leaving an explicit placeholder.
+	// When the bytecode level and the control-flow-aware own depth agree on a
+	// different captured level, retry that deterministic slot instead of
+	// leaving an explicit placeholder.
 	if level, ok := r.lexEnvFlowCapturedLevel(idx, in); ok {
 		if binding, ok := r.resolveCaptureBinding(-level, slot, in); ok {
 			return binding, true
 		}
-	}
-	if binding, ok := r.ownEnvBinding(slot, in); ok {
-		return binding, true
 	}
 	return lexBinding{}, false
 }
@@ -93,17 +97,53 @@ func (r *lexResolver) ownEnvBinding(slot int, in *isa.Inst) (lexBinding, bool) {
 	rawGeneric := result.flags&lexNameGeneric != 0
 	rawWeak := result.flags&lexNameWeak != 0
 	rawUsable := raw != "" && lexSourceName(raw)
-	if raw != "" && !rawGeneric && !rawWeak && !r.d.lexNameCollides(raw) {
+	guard := ""
+	if in != nil {
+		name := r.d.lexSlotGuardName(in)
+		if !lexSourceName(name) {
+			name = r.d.lexExtendedGuardName(in)
+		}
+		if lexSourceName(name) {
+			guard = name
+		}
+	}
+	ownNameOK := func(name string) bool {
+		return !r.d.lexNameCollides(name) || r.d.decls[name] || r.d.need[name] || isMethodArgName(r.d.m, name)
+	}
+	ownUserArg := func(name string) bool {
+		if !isArgVarName(name) || r.d.m == nil || r.d.m.Code == nil {
+			return false
+		}
+		n := int(r.d.m.Code.NumArgs)
+		i, ok := argIndex(name, n)
+		return ok && i >= hiddenArgCount(r.d.m, n)
+	}
+	if raw != "" && rawGeneric && ownUserArg(raw) {
 		return lexBinding{name: raw}, true
 	}
-	if raw != "" && !rawGeneric && rawWeak && !r.d.lexNameCollides(raw) {
+	if raw != "" && !rawGeneric && !rawWeak && ownNameOK(raw) {
 		return lexBinding{name: raw}, true
 	}
-	if raw != "" && !r.d.lexNameCollides(raw) {
+	if guard != "" && ownNameOK(guard) {
+		return lexBinding{name: guard}, true
+	}
+	if raw != "" && !rawGeneric && rawWeak && ownNameOK(raw) {
 		return lexBinding{name: raw}, true
 	}
-	if rawUsable {
-		return lexBinding{name: r.alias(raw, key), alias: true}, true
+	if raw != "" && !rawGeneric && !r.d.lexNameCollides(raw) {
+		return lexBinding{name: raw}, true
+	}
+	origin := ""
+	switch {
+	case rawUsable && !rawGeneric && !rawWeak:
+		origin = raw
+	case guard != "":
+		origin = guard
+	case rawUsable:
+		origin = raw
+	}
+	if origin != "" {
+		return lexBinding{name: r.alias(origin, key), alias: true}, true
 	}
 	if result.seen {
 		return lexBinding{name: r.unknownAlias(key), alias: true}, true

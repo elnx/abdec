@@ -85,6 +85,9 @@ func provenCaptureBindings(f *abc.File, m *abc.Method, res *Result) map[string]b
 			touched := chain.seenAt(level, slot)
 			if raw != "" {
 				note(lexAliasBase(raw, lexAliasKey{captured: true, level: level, slot: slot}), key)
+				if level == 0 && slot == 0 {
+					note(fmt.Sprintf("$capture_%s_l0s0", lexAliasToken(raw)), key)
+				}
 				if generic {
 					note(lexAliasBase(raw, lexAliasKey{env: envIdx, slot: slot}), key)
 				} else if candidate := lexAliasBase(raw, lexAliasKey{env: envIdx, slot: slot}); wanted[candidate] &&
@@ -142,12 +145,18 @@ func declaredCaptureNames(res *Result) map[string]bool {
 			switch x := s.(type) {
 			case *Let:
 				add(x.Name)
+				walkExprArrows(x.Value, walkArist)
 			case *ForOf:
 				add(x.Decl)
+				walkExprArrows(x.Iterable, walkArist)
+				walkArist(x.Body)
 			case *Try:
+				walkArist(x.Body)
 				for _, c := range x.Catches {
 					add(c.Param)
+					walkArist(c.Body)
 				}
+				walkArist(x.Finally)
 			case *ExprStmt:
 				walkExprArrows(x.Value, walkArist)
 			case *Assign:

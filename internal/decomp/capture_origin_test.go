@@ -108,3 +108,24 @@ func TestCapturedOriginAliasCollisionFallsBackToLevelKey(t *testing.T) {
 		t.Fatalf("colliding own/captured cells not preserved distinctly:\n%s", out)
 	}
 }
+
+// TestDeclaredCaptureNamesWalksTryBodies guards capture provenance for cells
+// declared inside try/catch/finally blocks, which the audit uses to suppress
+// false uninitialized-capture warnings for assigned outer slots.
+func TestDeclaredCaptureNamesWalksTryBodies(t *testing.T) {
+	res := &Result{Stmts: []Stmt{
+		&Try{
+			Body: []Stmt{&Let{Name: "$capture_x", Decl: true}},
+			Catches: []Catch{{Param: "$exception", Body: []Stmt{
+				&Let{Name: "$capture_y", Decl: true},
+			}}},
+			Finally: []Stmt{&Let{Name: "$lex1_0", Decl: true}},
+		},
+	}}
+	got := declaredCaptureNames(res)
+	for _, name := range []string{"$capture_x", "$capture_y", "$lex1_0"} {
+		if !got[name] {
+			t.Fatalf("declaredCaptureNames missed %s: %v", name, got)
+		}
+	}
+}
