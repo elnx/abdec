@@ -38,8 +38,10 @@ func (d *dctx) recoverFor(st Stmt, l *loop) Stmt {
 		return st
 	}
 	// Hoisting the update into the header would make a loop-level continue
-	// evaluate it, so such loops keep their while shape.
-	if hasLoopContinue(body) {
+	// evaluate it, so only continues that jump to the latch/update block may
+	// stay in a for body. A continue emitted from a jump to the loop header
+	// still targets the condition and would skip the update under for.
+	if hasBlockingContinue(body) {
 		return st
 	}
 	condVars := map[string]int{}
@@ -91,6 +93,59 @@ func (d *dctx) recoverFor(st Stmt, l *loop) Stmt {
 		f.Init = init
 	}
 	return f
+}
+
+// hasBlockingContinue reports whether stmts contain a continue that cannot be
+// hoisted with the loop update into a for post clause. Latch continues are
+// excluded because the bytecode jumps to the update block before the header;
+// labeled continues that leave the loop also keep the while shape.
+func hasBlockingContinue(stmts []Stmt) bool {
+	for _, s := range stmts {
+		switch x := s.(type) {
+		case *Continue:
+			if !x.Latch {
+				return true
+			}
+		case *labeledContinue:
+			return true
+		case *If:
+			if hasBlockingContinue(x.Then) || hasBlockingContinue(x.Else) {
+				return true
+			}
+		case *Try:
+			if hasBlockingContinue(x.Body) || hasBlockingContinue(x.Finally) {
+				return true
+			}
+			for _, c := range x.Catches {
+				if hasBlockingContinue(c.Body) {
+					return true
+				}
+			}
+		case *While:
+			if hasLabeledContinue(x.Body) || hasBlockingContinue(x.Body) {
+				return true
+			}
+		case *DoWhile:
+			if hasLabeledContinue(x.Body) || hasBlockingContinue(x.Body) {
+				return true
+			}
+		case *For:
+			if hasLabeledContinue(x.Init) || hasLabeledContinue(x.Post) || hasLabeledContinue(x.Body) {
+				return true
+			}
+		case *ForOf:
+			if hasLabeledContinue(x.Body) {
+				return true
+			}
+		case *Switch:
+			for _, c := range x.Cases {
+				if hasBlockingContinue(c.Body) || hasLabeledContinue(c.Body) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func forCompareOp(op string) bool {

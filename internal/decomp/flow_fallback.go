@@ -411,6 +411,10 @@ func (d *dctx) flushPath(cond Expr, t, f, hi int, lp *loop) int {
 				return f
 			}
 		}
+		if lp != nil && !isIteratorCloseGuard(cond) && !deadCloseFlag(cond) && d.loopLatchTarget(lp, i, t) {
+			d.emit(&If{Cond: cond, Then: []Stmt{&Continue{Latch: true, Target: t}}})
+			return f
+		}
 		d.emit(&Comment{Text: fmt.Sprintf("unstructured conditional jump: if (%s) goto block %d", exprString(cond), t)})
 		return -1
 	}
@@ -790,23 +794,203 @@ func (d *dctx) forwardExitFor(target int) *forwardExitInfo {
 	return nil
 }
 
+// sharedTerminalBlock reports whether block t is a shared straight-line
+// terminal epilogue: several normal paths jump to it and it only prepares a
+// return or throw. Such a block can be rendered inline at every explicit exit
+// instead of becoming a label target, which keeps the branches structured and
+// removes gotos. A single-predecessor terminal block stays an ordinary goto
+// target; only a genuinely shared epilogue is duplicated.
+func (d *dctx) sharedTerminalBlock(t int) bool {
+	if d == nil || d.cfg == nil || t < 0 || t >= len(d.cfg.blocks) || !d.cfg.reachable[t] {
+		return false
+	}
+	if _, ok := d.cfg.handlerAt[t]; ok {
+		return false
+	}
+	if _, ok := d.cfg.tryAt[t]; ok {
+		return false
+	}
+	b := d.cfg.blocks[t]
+	if b == nil || len(b.succ) != 0 || len(b.pred) < 2 || len(b.insts) == 0 {
+		return false
+	}
+	last := b.insts[len(b.insts)-1]
+	if last.Insn == nil || last.Unknown || !isTerminator(last) {
+		return false
+	}
+	for k := range len(b.insts) - 1 {
+		in := &b.insts[k]
+		if in.Insn == nil || in.Unknown || in.Insn.Jump || isTerminator(*in) {
+			return false
+		}
+	}
+	return true
+}
+
+// sameProtectedContext reports whether blocks a and b belong to the same try
+// body and catch-handler nesting, so moving a terminal return or throw from b
+// to an exit at a cannot cross an exception boundary.
+func (d *dctx) sameProtectedContext(a, b int) bool {
+	for ti := range d.cfg.tries {
+		tr := &d.cfg.tries[ti]
+		if (a >= tr.blockStart && a < tr.blockEnd) != (b >= tr.blockStart && b < tr.blockEnd) {
+			return false
+		}
+	}
+	for _, h := range d.cfg.handlers {
+		end := d.cfg.handlerBodyEnd(h)
+		if (a >= h.start && a < end) != (b >= h.start && b < end) {
+			return false
+		}
+	}
+	return true
+}
+
+// inlineTerminalExit reports whether a jump from from to target can be emitted
+// as the target's return/throw statements instead of a goto. The target must
+// be a shared terminal epilogue in the same try/handler context as the jump.
+func (d *dctx) inlineTerminalExit(from, target int) bool {
+	if from < 0 || from >= len(d.cfg.blocks) || !d.sharedTerminalBlock(target) {
+		return false
+	}
+	return d.sameProtectedContext(from, target)
+}
+
+// terminalHasFallthroughPred reports whether a previous reachable block falls
+// directly into t without an unconditional jump. Such a block must still be
+// emitted at its layout position for that fallthrough path.
+func (d *dctx) terminalHasFallthroughPred(t int) bool {
+	if t <= 0 || t >= len(d.cfg.blocks) {
+		return false
+	}
+	p := t - 1
+	if !d.cfg.reachable[p] {
+		return false
+	}
+	b := d.cfg.blocks[p]
+	if len(b.insts) == 0 {
+		return false
+	}
+	last := b.insts[len(b.insts)-1]
+	if last.Insn == nil || isTerminator(last) {
+		return false
+	}
+	if last.Insn.Jump && !last.Insn.Cond {
+		return false
+	}
+	return slices.Contains(b.succ, t)
+}
+
+// captureTerminalBody emits the straight-line terminal block t into statements
+// under a cloned environment. The caller decides whether the block is marked
+// emitted; validation requires only setup statements followed by return/throw.
+func (d *dctx) captureTerminalBody(t int) ([]Stmt, bool) {
+	if !d.sharedTerminalBlock(t) {
+		return nil, false
+	}
+	savedEnv := d.env
+	savedPC := d.pc
+	savedTemp := d.tempN
+	d.env = d.env.clone()
+	body := d.capture(func() { d.emitBlock(d.cfg.blocks[t], false) })
+	d.env = savedEnv
+	d.pc = savedPC
+	if !validTerminalBody(body) {
+		d.tempN = savedTemp
+		return nil, false
+	}
+	return body, true
+}
+
+// validTerminalBody reports whether stmts are straight-line setup statements
+// followed by a return or throw, the only shape safe to duplicate at exits.
+func validTerminalBody(stmts []Stmt) bool {
+	if len(stmts) == 0 {
+		return false
+	}
+	for _, s := range stmts[:len(stmts)-1] {
+		switch s.(type) {
+		case *Let, *Assign, *ExprStmt, *Comment:
+		default:
+			return false
+		}
+	}
+	switch stmts[len(stmts)-1].(type) {
+	case *Return, *Throw:
+		return true
+	}
+	return false
+}
+
+// terminalExitStmts emits a shared terminal epilogue at a jump site. It marks
+// the target emitted when no fallthrough predecessor still needs its original
+// layout position.
+func (d *dctx) terminalExitStmts(from, target int) ([]Stmt, bool) {
+	if !d.inlineTerminalExit(from, target) {
+		return nil, false
+	}
+	body, ok := d.captureTerminalBody(target)
+	if !ok {
+		return nil, false
+	}
+	if !d.terminalHasFallthroughPred(target) {
+		d.emitted[target] = true
+	}
+	return body, true
+}
+
 // forwardExitStmts commits the enclosing forward-conditional region's merged
-// registers and accumulator before jumping out to target.
-func (d *dctx) forwardExitStmts(target int) []Stmt {
+// registers and accumulator before jumping out to target. When target is a
+// shared terminal epilogue, the committed state feeds the inlined return or
+// throw instead of a goto so outer exits stay structured.
+func (d *dctx) forwardExitStmts(from, target int) []Stmt {
 	fx := d.forwardExitFor(target)
 	if fx == nil {
+		if body, ok := d.terminalExitStmts(from, target); ok {
+			return body
+		}
 		return []Stmt{d.gotoStmt(target)}
 	}
 	var out []Stmt
+	var committed map[uint32]string
 	for _, rr := range scope(fx.regs) {
 		name := d.regName(rr)
 		cur, ok := d.env.reg[rr]
 		if ok && !isVar(cur, name) {
 			out = append(out, &Assign{Target: varExpr(name), Value: cur})
+			if committed == nil {
+				committed = map[uint32]string{}
+			}
+			committed[rr] = name
 		}
 	}
+	accCommit := false
 	if d.env.acc != nil && !isVar(d.env.acc, fx.acc) {
 		out = append(out, &Assign{Target: varExpr(fx.acc), Value: d.env.acc})
+		accCommit = true
+	}
+	if d.inlineTerminalExit(from, target) {
+		savedEnv := d.env
+		d.env = d.env.clone()
+		for rr, name := range committed {
+			d.declare(name)
+			d.env.reg[rr] = varExpr(name)
+			if d.env.names == nil {
+				d.env.names = map[uint32]string{}
+			}
+			d.env.names[rr] = name
+		}
+		if accCommit {
+			d.env.acc = varExpr(fx.acc)
+		}
+		body, ok := d.captureTerminalBody(target)
+		d.env = savedEnv
+		if ok {
+			if !d.terminalHasFallthroughPred(target) {
+				d.emitted[target] = true
+			}
+			return append(out, body...)
+		}
 	}
 	out = append(out, d.gotoStmt(target))
 	return out
@@ -1234,6 +1418,113 @@ func (d *dctx) forwardTryBodyOnly(lo, hi int) bool {
 	return true
 }
 
+// handlerEnteredFromRange reports whether any block in [lo,hi) has a normal
+// successor edge to handler block b.
+func handlerEnteredFromRange(d *dctx, b, lo, hi int) bool {
+	for x := lo; x < hi; x++ {
+		if x < 0 || x >= len(d.cfg.blocks) || !d.cfg.reachable[x] {
+			continue
+		}
+		if slices.Contains(d.cfg.blocks[x].succ, b) {
+			return true
+		}
+	}
+	return false
+}
+
+// forwardRangeTriesClosed reports whether every pending try that intersects
+// [lo,hi) is either fully contained in that range or surrounds it with all
+// handlers outside. A try that crosses the range boundary could not be emitted
+// inside the arm without leaking ownership, so the range declines.
+func (d *dctx) forwardRangeTriesClosed(lo, hi int) bool {
+	for ti := range d.cfg.tries {
+		if d.tryEmitted[ti] {
+			continue
+		}
+		tr := &d.cfg.tries[ti]
+		bodyTouch := tr.blockStart < hi && tr.blockEnd > lo
+		handlerTouch := false
+		for _, h := range tr.catches {
+			end := d.cfg.handlerBodyEnd(h)
+			if end <= h.start {
+				end = h.end
+			}
+			if h.start < hi && end > lo {
+				handlerTouch = true
+				break
+			}
+		}
+		if !bodyTouch && !handlerTouch {
+			continue
+		}
+		if d.rangeOwnsTry(ti, lo, hi) {
+			continue
+		}
+		// An enclosing try that covers the whole range and keeps its handlers
+		// outside does not claim any block inside it.
+		if tr.blockStart <= lo && tr.blockEnd >= hi {
+			outside := true
+			for _, h := range tr.catches {
+				end := d.cfg.handlerBodyEnd(h)
+				if end <= h.start {
+					end = h.end
+				}
+				if h.start < hi && end > lo {
+					outside = false
+					break
+				}
+			}
+			if outside {
+				continue
+			}
+		}
+		return false
+	}
+	return true
+}
+
+// rangeOwnsTry reports whether try ti and all its handlers lie inside [lo,hi)
+// and the try has not been claimed by an earlier emission.
+func (d *dctx) rangeOwnsTry(ti, lo, hi int) bool {
+	if ti < 0 || ti >= len(d.cfg.tries) {
+		return false
+	}
+	tr := &d.cfg.tries[ti]
+	if tr.blockStart < lo || tr.blockEnd > hi || tr.blockEnd <= tr.blockStart {
+		return false
+	}
+	for _, h := range tr.catches {
+		end := d.cfg.handlerBodyEnd(h)
+		if end <= h.start {
+			end = h.end
+		}
+		if h.start < tr.blockEnd || h.start < lo || end <= h.start || end > hi {
+			return false
+		}
+		// A conditional inside the protected body that branches to its own
+		// handler entry is not a closed try arm: the target is the handler
+		// shared continuation, not a normal post-try join. Such a shape keeps
+		// the explicit fallback so the inner guard stays visible.
+		if !d.handlerSharedWithNormal(h, tr) {
+			for _, p := range d.cfg.blocks[h.start].pred {
+				if p >= tr.blockStart && p < tr.blockEnd && d.cfg.blockEndsConditional(p) {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+// rangeOwnsHandlerTry reports whether the handler at hidx belongs to a try
+// fully inside [lo,hi).
+func (d *dctx) rangeOwnsHandlerTry(hidx, lo, hi int) bool {
+	if hidx < 0 || hidx >= len(d.cfg.handlers) {
+		return false
+	}
+	return d.rangeOwnsTry(d.cfg.handlers[hidx].tryIndex, lo, hi)
+}
+
 // ownedForwardRange reports whether [lo,hi) is entered only from the branch at
 // from and the branch at from is its only fallthrough entry, contains no
 // already-emitted blocks, and only exits to hi, to the enclosing loop's
@@ -1250,16 +1541,33 @@ func (d *dctx) ownedForwardRange(lo, hi, from int, lp *loop) (map[int]bool, bool
 		return nil, false
 	}
 	allowTry := d.forwardTryBodyOnly(lo, hi)
+	if !allowTry && lp == nil && !d.forwardRangeTriesClosed(lo, hi) {
+		return nil, false
+	}
 	var outers map[int]bool
 	for b := lo; b < hi; b++ {
-		if !d.cfg.reachable[b] || d.emitted[b] {
+		if !d.cfg.reachable[b] {
+			continue
+		}
+		if d.emitted[b] {
+			// A handler block whose try wrapper was already elided (for
+			// example a pure rethrow nested inside an awaiting guard arm) is
+			// not part of the arm's normal flow. Skip it only when no normal
+			// edge from inside this range can enter it.
+			if _, ok := d.cfg.handlerAt[b]; ok && !handlerEnteredFromRange(d, b, lo, hi) {
+				continue
+			}
 			return nil, false
 		}
-		if _, ok := d.cfg.handlerAt[b]; ok && !allowTry {
-			return nil, false
+		if hidx, ok := d.cfg.handlerAt[b]; ok && !allowTry {
+			if lp != nil || !d.rangeOwnsHandlerTry(hidx, lo, hi) {
+				return nil, false
+			}
 		}
-		if _, ok := d.cfg.tryAt[b]; ok && !allowTry {
-			return nil, false
+		if ti, ok := d.cfg.tryAt[b]; ok && !allowTry {
+			if lp != nil || !d.rangeOwnsTry(ti, lo, hi) {
+				return nil, false
+			}
 		}
 		for _, p := range d.cfg.blocks[b].pred {
 			if p < 0 || p >= n || !d.cfg.reachable[p] {
@@ -1278,12 +1586,15 @@ func (d *dctx) ownedForwardRange(lo, hi, from int, lp *loop) (map[int]bool, bool
 				continue
 			}
 			if s >= lo && s < hi {
+				if d.emitted[s] && d.cfg.reachable[s] {
+					return nil, false
+				}
 				continue
 			}
 			if lp != nil && (s == lp.header || s == lp.end) {
 				continue
 			}
-			if s > hi && d.normalOuterTarget(s) && !d.emitted[s] {
+			if s > hi && d.normalOuterTarget(s) && (!d.emitted[s] || d.inlineTerminalExit(b, s)) {
 				if outers == nil {
 					outers = map[int]bool{}
 				}

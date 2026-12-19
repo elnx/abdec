@@ -781,7 +781,7 @@ func (d *dctx) emitRange(lo, hi int, lp *loop) {
 				i = adv
 			} else {
 				if next > hi && d.forwardExitFor(next) != nil {
-					for _, st := range d.forwardExitStmts(next) {
+					for _, st := range d.forwardExitStmts(i, next) {
 						d.emit(st)
 					}
 				}
@@ -815,11 +815,17 @@ func (d *dctx) emitRange(lo, hi int, lp *loop) {
 					// Blocks between i+1 and t are unreachable via this edge;
 					// emit them later only if another edge reaches them.
 				} else if d.forwardExitFor(t) != nil && t > hi {
-					for _, st := range d.forwardExitStmts(t) {
+					for _, st := range d.forwardExitStmts(i, t) {
 						d.emit(st)
 					}
 				} else if t > i && d.normalOuterTarget(t) && d.ownedByEnclosingRange(t) {
-					d.emit(d.gotoStmt(t))
+					if st, ok := d.terminalExitStmts(i, t); ok {
+						for _, x := range st {
+							d.emit(x)
+						}
+					} else {
+						d.emit(d.gotoStmt(t))
+					}
 				} else {
 					d.emit(&Comment{Text: fmt.Sprintf("unstructured jump to block %d", t)})
 					d.emit(d.gotoStmt(t))
@@ -830,11 +836,17 @@ func (d *dctx) emitRange(lo, hi int, lp *loop) {
 				// Blocks between i+1 and t are unreachable via this edge;
 				// emit them later only if another edge reaches them.
 			case d.forwardExitFor(t) != nil && t > hi:
-				for _, st := range d.forwardExitStmts(t) {
+				for _, st := range d.forwardExitStmts(i, t) {
 					d.emit(st)
 				}
 			case t > i && d.normalOuterTarget(t) && d.ownedByEnclosingRange(t):
-				d.emit(d.gotoStmt(t))
+				if st, ok := d.terminalExitStmts(i, t); ok {
+					for _, x := range st {
+						d.emit(x)
+					}
+				} else {
+					d.emit(d.gotoStmt(t))
+				}
 			default:
 				d.emit(&Comment{Text: fmt.Sprintf("unstructured jump to block %d", t)})
 				d.emit(d.gotoStmt(t))
@@ -992,7 +1004,9 @@ func (d *dctx) emitConditional(b *block, i, hi int, lp *loop, last isa.Inst) int
 	if t > hi && armJoin < 0 && f == i+1 && !isIteratorCloseGuard(cond) && (d.forwardExitFor(t) != nil || d.conditionalExitTarget(t) && d.ownedByEnclosingRange(t)) {
 		var then []Stmt
 		if d.forwardExitFor(t) != nil {
-			then = d.forwardExitStmts(t)
+			then = d.forwardExitStmts(i, t)
+		} else if st, ok := d.terminalExitStmts(i, t); ok {
+			then = st
 		} else {
 			d.materializeExitRegs(i)
 			then = []Stmt{d.gotoStmt(t)}
@@ -1936,6 +1950,24 @@ func (d *dctx) emitLoop(l *loop) {
 	st := loopStatement(body)
 	st = d.recoverFor(st, l)
 	st = d.recoverForOf(st)
+	_, forLoop := st.(*For)
+	_, forOf := st.(*ForOf)
+	_, doWhile := st.(*DoWhile)
+	keepLatch := func(target int) bool {
+		if forLoop || forOf {
+			return true
+		}
+		if doWhile || target <= 0 || target >= len(d.cfg.blocks) {
+			return false
+		}
+		b := d.cfg.blocks[target]
+		if len(b.insts) != 1 {
+			return false
+		}
+		last := b.insts[0]
+		return last.Insn != nil && last.Insn.Jump && !last.Insn.Cond
+	}
+	st = d.resolveLatchContinues(st, keepLatch)
 	if headerLabel {
 		d.emitLabel(l.header, "")
 	}
@@ -1955,6 +1987,150 @@ func (d *dctx) emitLoop(l *loop) {
 		d.env.names[r] = name
 	}
 	d.setAcc(undefinedExpr())
+}
+
+// loopLatchTarget reports whether a jump from block from to block target is a
+// conditional continue through the loop's update block. The latch must end in
+// an unconditional jump back to the header, and from and target must share
+// their try/handler context so the continue cannot cross an exception region.
+func (d *dctx) loopLatchTarget(lp *loop, from, target int) bool {
+	if lp == nil || target != lp.latch || target == lp.header {
+		return false
+	}
+	if target <= 0 || target >= len(d.cfg.blocks) || !d.cfg.reachable[target] {
+		return false
+	}
+	if !lp.body.has(target) || !lp.body.has(from) {
+		return false
+	}
+	if from < 0 || from >= len(d.cfg.blocks) {
+		return false
+	}
+	b := d.cfg.blocks[target]
+	if !latchUpdateOnly(b, lp.header, d.cfg.blockAtOffset) {
+		return false
+	}
+	return d.latchJumpContext(from, target)
+}
+
+// latchUpdateOnly reports whether block b contains only straight-line loop
+// update instructions followed by the unconditional jump back to header. A
+// latch that carries real body work (calls, property stores, branches) is a
+// branch target for that body, not a continue shortcut; treating it as continue
+// would skip the body.
+func latchUpdateOnly(b *block, header int, target func(int) int) bool {
+	if b == nil || len(b.insts) == 0 {
+		return false
+	}
+	last := b.insts[len(b.insts)-1]
+	if last.Insn == nil || last.Unknown || !last.Insn.Jump || last.Insn.Cond {
+		return false
+	}
+	if target(last.Target) != header {
+		return false
+	}
+	for k := range len(b.insts) - 1 {
+		in := &b.insts[k]
+		if in.Insn == nil || in.Unknown || in.Insn.Jump {
+			return false
+		}
+		switch baseMnemonic(in.Insn.Mnemonic) {
+		case "nop", "mov", "lda", "ldai", "fldai", "sta", "ldtrue", "ldfalse",
+			"ldundefined", "ldnull", "inc", "dec", "neg", "not",
+			"add", "sub", "mul", "div", "mod", "add2", "sub2", "mul2", "div2", "mod2",
+			"tonumeric", "tonumber":
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// latchJumpContext guards a jump-to-latch continue against exception
+// boundaries. Leaving a non-finalizer try on a normal continue is allowed
+// (catch clauses only run for throws), and a shared continuation block that
+// also hosts a catch handler is allowed when normal flow reaches it. Crossing
+// a finalizer or jumping into an exception-only handler is rejected.
+func (d *dctx) latchJumpContext(from, target int) bool {
+	for ti := range d.cfg.tries {
+		tr := &d.cfg.tries[ti]
+		inFrom := from >= tr.blockStart && from < tr.blockEnd
+		inTo := target >= tr.blockStart && target < tr.blockEnd
+		if inFrom == inTo {
+			continue
+		}
+		if !inFrom || target < tr.blockEnd {
+			return false
+		}
+		for _, h := range tr.catches {
+			if h.finalizer {
+				return false
+			}
+		}
+	}
+	for _, h := range d.cfg.handlers {
+		end := d.cfg.handlerBodyEnd(h)
+		inFrom := from >= h.start && from < end
+		inTo := target >= h.start && target < end
+		if inFrom == inTo {
+			continue
+		}
+		if inTo {
+			tr := &d.cfg.tries[h.tryIndex]
+			if !d.handlerSharedWithNormal(h, tr) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// resolveLatchContinues turns latch continue markers into real continues when
+// the loop was reconstructed as a for statement. When the loop keeps its while
+// shape, the update block stays at the bottom of the body, so each marker
+// becomes an explicit goto to that block instead of skipping the update.
+func (d *dctx) resolveLatchContinues(s Stmt, keep func(int) bool) Stmt {
+	resolveList := func(list []Stmt) []Stmt {
+		for i, s := range list {
+			if c, isCont := s.(*Continue); isCont && c.Latch {
+				if keep(c.Target) {
+					continue
+				}
+				if c.Target > 0 {
+					list[i] = d.gotoStmt(c.Target)
+				}
+				continue
+			}
+			list[i] = d.resolveLatchContinues(s, keep)
+		}
+		return list
+	}
+	switch x := s.(type) {
+	case *If:
+		x.Then = resolveList(x.Then)
+		x.Else = resolveList(x.Else)
+	case *While:
+		x.Body = resolveList(x.Body)
+	case *DoWhile:
+		x.Body = resolveList(x.Body)
+	case *For:
+		x.Init = resolveList(x.Init)
+		x.Post = resolveList(x.Post)
+		x.Body = resolveList(x.Body)
+	case *ForOf:
+		x.Body = resolveList(x.Body)
+	case *Switch:
+		for i := range x.Cases {
+			x.Cases[i].Body = resolveList(x.Cases[i].Body)
+		}
+	case *Try:
+		x.Body = resolveList(x.Body)
+		for i := range x.Catches {
+			x.Catches[i].Body = resolveList(x.Catches[i].Body)
+		}
+		x.Finally = resolveList(x.Finally)
+	}
+	return s
 }
 
 // ancestorLoopJump turns a jump that leaves the current loop into a labeled

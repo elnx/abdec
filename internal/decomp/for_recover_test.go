@@ -327,3 +327,37 @@ func TestRecoverForRepeatAFixture(t *testing.T) {
 		t.Fatalf("loop-carried accumulator = %q, want an assignment to v1", got)
 	}
 }
+
+// TestRecoverForAllowsLatchContinue verifies that a continue marked as a jump
+// to the loop latch/update block can move the counter update into the for post
+// clause, while a header-style continue still keeps the while shape.
+func TestRecoverForAllowsLatchContinue(t *testing.T) {
+	cond := &Bin{Op: "<", L: varExpr("v8"), R: varExpr("a4")}
+	update := &Assign{Target: varExpr("v8"), Value: &Bin{Op: "+", L: varExpr("v8"), R: intExpr(1)}}
+	body := []Stmt{
+		&If{Cond: varExpr("skip"), Then: []Stmt{&Continue{Latch: true, Target: 5}}},
+		update,
+	}
+	d := &dctx{}
+	st := d.recoverFor(&While{Cond: cond, Body: body}, nil)
+	f, ok := st.(*For)
+	if !ok {
+		t.Fatalf("latch continue did not recover a for loop: %s", StmtsToString([]Stmt{st}))
+	}
+	if len(f.Post) != 1 {
+		t.Fatalf("post = %d statements, want 1", len(f.Post))
+	}
+	got := StmtsToString([]Stmt{f})
+	if !strings.Contains(got, "for (; v8 < a4; v8 = v8 + 1) {") || !strings.Contains(got, "continue;") {
+		t.Fatalf("unexpected for output:\n%s", got)
+	}
+	// A continue that targets the loop header rather than the latch must keep
+	// the while shape so it cannot skip a bottom update.
+	blocking := &While{Cond: cond, Body: []Stmt{
+		&If{Cond: varExpr("skip"), Then: []Stmt{&Continue{}}},
+		update,
+	}}
+	if got := d.recoverFor(blocking, nil); got != blocking {
+		t.Fatalf("header continue converted to %T", got)
+	}
+}

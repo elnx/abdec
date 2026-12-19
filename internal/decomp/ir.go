@@ -497,7 +497,13 @@ func (*Break) writeStmt(b *strings.Builder, indent int) {
 	b.WriteString("break;\n")
 }
 
-type Continue struct{}
+type Continue struct {
+	// Latch marks a jump to the loop's latch/update block that becomes a
+	// source continue only when the loop is reconstructed as a for statement.
+	// A fallback while keeps the explicit goto to the update block.
+	Latch  bool
+	Target int
+}
 
 func (*Continue) writeStmt(b *strings.Builder, indent int) {
 	writeIndent(b, indent)

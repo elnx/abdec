@@ -1537,3 +1537,60 @@ func TestFlushPathStructuresCrossTryAtomReturn(t *testing.T) {
 		t.Fatalf("cross-try atom return output:\n%s\nwant:\n%s", got, want)
 	}
 }
+
+// TestSharedTerminalEpilogueInlinesExit verifies that a terminal return block
+// shared by several branches is emitted inline at an explicit exit instead of
+// becoming a goto target, while a single-predecessor terminal block stays a
+// normal goto target.
+func TestSharedTerminalEpilogueInlinesExit(t *testing.T) {
+	jmp := flowInsn("jmp")
+	ret := flowInsn("return")
+	ldtrue := flowInsn("ldtrue")
+	blocks := []*block{
+		{index: 0, start: 0, insts: []isa.Inst{{Offset: 0, Insn: jmp, Target: 2}}, succ: []int{2}},
+		{index: 1, start: 1, insts: []isa.Inst{{Offset: 1, Insn: jmp, Target: 2}}, succ: []int{2}, pred: []int{0}},
+		{index: 2, start: 2, insts: []isa.Inst{{Offset: 2, Insn: ldtrue}, {Offset: 3, Insn: ret}}, pred: []int{0, 1}},
+	}
+	d := loopTestCtx(blocks)
+	st, ok := d.terminalExitStmts(0, 2)
+	if !ok {
+		t.Fatal("shared terminal epilogue was not inlined")
+	}
+	if got, want := StmtsToString(st), "return true;\n"; got != want {
+		t.Fatalf("inlined terminal = %q, want %q", got, want)
+	}
+	if !d.emitted[2] {
+		t.Fatal("inlined shared terminal block was not marked emitted")
+	}
+	// A single-predecessor terminal block keeps the ordinary goto path.
+	blocks[1].pred = nil
+	blocks[2].pred = []int{0}
+	d = loopTestCtx(blocks)
+	if _, ok := d.terminalExitStmts(0, 2); ok {
+		t.Fatal("single-predecessor terminal block was inlined")
+	}
+}
+
+// TestForwardRangeSkipsElidedHandler covers a forwarded arm range that still
+// contains a nested rethrow handler already consumed by its try wrapper. The
+// dead handler must not block structuring the guard.
+func TestForwardRangeSkipsElidedHandler(t *testing.T) {
+	jnez := flowInsn("jnez")
+	jmp := flowInsn("jmp")
+	ret := flowInsn("return")
+	blocks := []*block{
+		{index: 0, start: 0, insts: []isa.Inst{{Offset: 0, Insn: jnez, Target: 4}}, succ: []int{4, 1}},
+		{index: 1, start: 1, insts: []isa.Inst{{Offset: 1, Insn: jmp, Target: 2}}, succ: []int{2}, pred: []int{0}},
+		{index: 2, start: 2, insts: []isa.Inst{{Offset: 2, Insn: jmp, Target: 4}}, succ: []int{4}, pred: []int{1}},
+		{index: 3, start: 3, insts: []isa.Inst{{Offset: 3, Insn: ret}}, succ: nil},
+		{index: 4, start: 4, insts: []isa.Inst{{Offset: 4, Insn: ret}}, succ: nil, pred: []int{0, 2}},
+	}
+	d := loopTestCtx(blocks)
+	catches := []tryCatch{{start: 3, end: 4, typeName: "any"}}
+	d.cfg.handlers = catches
+	d.cfg.handlerAt = map[int]int{3: 0}
+	d.emitted[3] = true
+	if _, ok := d.ownedForwardRange(1, 4, 0, nil); !ok {
+		t.Fatal("forward range rejected an already-elided handler block")
+	}
+}
