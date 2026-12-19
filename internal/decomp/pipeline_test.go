@@ -10,6 +10,7 @@ func TestPostPassOrder(t *testing.T) {
 	want := []string{
 		"finishGenerator",
 		"recoverForOfStmts",
+		"resolveLexAliases",
 		"foldObjectLiterals",
 		"cleanup",
 		"foldObjectLiteralsPostCleanup",

@@ -205,6 +205,11 @@ type lexScan struct {
 	slotArgBad map[lexOwnSlotKey]bool
 	captured   map[lexOwnSlotKey]bool
 	byMethod   map[uint32]*abc.Method
+	// nsNames maps a namespace installer method to the class/namespace binding
+	// its single argument carries. nsSlots records the environment slots that
+	// stored that argument so capture chains resolve to the binding name.
+	nsNames map[uint32]string
+	nsSlots map[lexOwnSlotKey]bool
 }
 
 // buildClosureGraph recovers the class-wide lexical names without trusting
@@ -327,6 +332,8 @@ func buildClosureGraph(f *abc.File, c *abc.Class) *closureGraph {
 		slotArgBad: map[lexOwnSlotKey]bool{},
 		captured:   map[lexOwnSlotKey]bool{},
 		byMethod:   byMethod,
+		nsNames:    lexNamespaceInstallerNames(c),
+		nsSlots:    map[lexOwnSlotKey]bool{},
 	}
 	for pass := 0; pass < passes; pass++ {
 		changed := false
@@ -353,6 +360,7 @@ func buildClosureGraph(f *abc.File, c *abc.Class) *closureGraph {
 			}
 		}
 	}
+	scan.applyNamespaceCaptures()
 	graph.ownSlots = scan.slotNames
 	graph.capturedSlots = scan.captured
 	graph.slotArgs = scan.slotArgs
@@ -781,7 +789,11 @@ func (s *lexScan) scanMethod(dm *lexMethodCode) bool {
 			level, slot := int(imm[0].U), int(imm[1].U)
 			for _, stack := range stacks {
 				if idx := len(stack) - 1 - level; idx >= 0 && idx < len(stack) {
-					stack[idx].store(slot, value)
+					fr := stack[idx]
+					if s.isNamespaceInstallerArg(m, value) && fr.originValid {
+						s.nsSlots[lexOwnSlotKey{method: fr.owner, off: fr.off, slot: slot}] = true
+					}
+					fr.store(slot, value)
 				}
 			}
 		case "throw.undefinedifholewithname":
@@ -1764,4 +1776,98 @@ func (ms *lexModuleSymbols) namespaceName(f *abc.File, m *abc.Method, in *isa.In
 		return byOrder
 	}
 	return byRequest
+}
+
+// lexNamespaceInstallerNames finds top-level namespace installer functions:
+// a named function whose name matches a class group in the same record and
+// whose single user argument receives the namespace object. Protobuf-style
+// nested class groups are defined inside such a function, and their methods
+// read the namespace binding from its lexical environment.
+func lexNamespaceInstallerNames(c *abc.Class) map[uint32]string {
+	if c == nil {
+		return nil
+	}
+	classNames := map[string]bool{}
+	for _, m := range c.Methods {
+		if m == nil {
+			continue
+		}
+		info := parseModuleMethod(m)
+		if info.kind == moduleMethodGroupCtor && info.ctorName != "" {
+			classNames[info.ctorName] = true
+		}
+	}
+	if len(classNames) == 0 {
+		return nil
+	}
+	out := map[uint32]string{}
+	for _, m := range c.Methods {
+		if m == nil || m.Code == nil || m.Code.NumArgs == 0 {
+			continue
+		}
+		if parseModuleMethod(m).kind != moduleMethodTopNamed {
+			continue
+		}
+		name := lexMethodName(m.Name)
+		if name == "" || !classNames[name] {
+			continue
+		}
+		n := int(m.Code.NumArgs)
+		if n != hiddenArgCount(m, n)+1 {
+			continue
+		}
+		out[m.ID] = name
+	}
+	return out
+}
+
+// isNamespaceInstallerArg reports whether sym is the single user argument of a
+// namespace installer function, still carrying only its generic register name.
+func (s *lexScan) isNamespaceInstallerArg(m *abc.Method, sym lexRegSym) bool {
+	if s == nil || m == nil || m.Code == nil || sym.name == "" || sym.flags&lexNameGeneric == 0 {
+		return false
+	}
+	if _, ok := s.nsNames[m.ID]; !ok {
+		return false
+	}
+	n := int(m.Code.NumArgs)
+	return sym.hasArg && sym.argIdx == hiddenArgCount(m, n)
+}
+
+// applyNamespaceCaptures replaces generic installer-argument names in capture
+// chains with the namespace binding name recovered from the installer method.
+// The installer's own body keeps its local register name; only closures that
+// close over the environment see the source-level binding.
+func (s *lexScan) applyNamespaceCaptures() {
+	if s == nil || s.graph == nil || len(s.nsSlots) == 0 {
+		return
+	}
+	for _, chain := range s.graph.captures {
+		if chain == nil {
+			continue
+		}
+		for level, origin := range chain.origins {
+			if !origin.valid || level >= len(chain.levels) {
+				continue
+			}
+			name, ok := s.nsNames[origin.method]
+			if !ok {
+				continue
+			}
+			for slot := range chain.levels[level] {
+				if !s.nsSlots[lexOwnSlotKey{method: origin.method, off: origin.off, slot: slot}] {
+					continue
+				}
+				cur := chain.levels[level][slot]
+				if cur != "" && !chain.isGeneric(level, slot) {
+					continue
+				}
+				chain.levels[level][slot] = name
+				if chain.flags[level] == nil {
+					chain.flags[level] = map[int]lexNameFlag{}
+				}
+				delete(chain.flags[level], slot)
+			}
+		}
+	}
 }

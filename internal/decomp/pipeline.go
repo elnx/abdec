@@ -24,6 +24,7 @@ var methodPostPasses = []methodPass{
 		}
 		return d.recoverForOfStmts(d.stmts)
 	}},
+	{name: "resolveLexAliases", run: func(d *dctx) []Stmt { return resolveLexAliases(d) }},
 	{name: "foldObjectLiterals", run: func(d *dctx) []Stmt { return foldObjectLiteralStores(d.stmts) }},
 	{name: "cleanup", run: func(d *dctx) []Stmt { return cleanup(d.stmts) }},
 	{name: "foldObjectLiteralsPostCleanup", run: func(d *dctx) []Stmt { return foldObjectLiteralStores(d.stmts) }},
