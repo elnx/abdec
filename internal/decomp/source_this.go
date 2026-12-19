@@ -189,10 +189,19 @@ func planBodyRewriteImpl(m *abc.Method, r *Result, graph *closureGraph, e *metho
 	// only when debug info and the closure graph carried no argument-name
 	// evidence: ambiguous, conflicting or shadowed recovered names must keep
 	// failing closed to the variadic args signature.
-	if !hasParams && !useReal && hidden == 3 && n > hidden &&
+	if !hasParams && !useReal && hidden == 3 && n >= hidden &&
 		!debugArgNameEvidence(m, hidden) && !closureArgNameEvidence(graph, m) {
 		if bindings, ok := syntheticArgParamBindings(m, hidden, recv, r,
 			namesOf(r.Stmts), raw, bodyIdentsOf(r.Stmts)); ok {
+			// The argument layout is proven even when names were
+			// synthesized, so metadata types remain usable evidence.
+			paramTypes := inferMethodParamTypes(m)
+			for i := range bindings {
+				idx := hidden + i
+				if idx >= 0 && idx < len(paramTypes) && paramTypes[idx] != "" {
+					bindings[i].typ = paramTypes[idx]
+				}
+			}
 			useReal = true
 			realParams = bindings
 		}
@@ -516,6 +525,9 @@ func closureArgNameEvidence(graph *closureGraph, m *abc.Method) bool {
 			return true
 		}
 		if arg, ok := graph.slotArgs[key]; ok && arg >= hidden && arg < n {
+			// A captured user argument is later referenced by raw register
+			// name inside the closure; renaming the caller's parameter would
+			// break that mapping, so keep the fallback signature.
 			return true
 		}
 	}
@@ -533,7 +545,7 @@ func syntheticArgParamBindings(m *abc.Method, hidden, recv int, r *Result, refs,
 		return nil, false
 	}
 	n := int(m.Code.NumArgs)
-	if hidden < 0 || hidden >= n {
+	if hidden < 0 || hidden > n {
 		return nil, false
 	}
 	if refs["args"] || refs["arguments"] || raw["args"] || raw["arguments"] {
@@ -566,9 +578,6 @@ func syntheticArgParamBindings(m *abc.Method, hidden, recv int, r *Result, refs,
 		reserved[name] = true
 		params = append(params, argLocalParam{name: name})
 		next++
-	}
-	if len(params) == 0 {
-		return nil, false
 	}
 	return params, true
 }

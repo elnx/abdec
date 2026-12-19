@@ -300,7 +300,7 @@ func TestArkUIBuildSuppressesScaffoldPreservesUserCode(t *testing.T) {
 		"  constructor(...args: any[]) {\n",
 		"    this.status = \"IDLE\";\n",
 		"    this.probe = createProbe();\n",
-		"  aboutToAppear(...args: any[]): any {\n",
+		"  aboutToAppear(...args: any[]): void {\n",
 		"    this.status = \"READY\";\n",
 	} {
 		if !strings.Contains(out, want) {
@@ -322,7 +322,7 @@ func TestArkUIBuildSuppressesScaffoldPreservesUserCode(t *testing.T) {
 	}
 	// A user rerender method with more than updateDirtyElements() is kept.
 	for _, want := range []string{
-		"  rerender(...args: any[]): any {",
+		"  rerender(...args: any[]): void {",
 		"    this.helper();\n",
 	} {
 		if !strings.Contains(out, want) {

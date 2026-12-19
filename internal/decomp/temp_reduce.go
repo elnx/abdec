@@ -433,25 +433,41 @@ func tempFreshen(stmts []Stmt, stats map[string]*tempInfo, raw string) []Stmt {
 }
 
 // tempInline inlines a single-use initializer into the immediately following
-// statement. Only values that cannot throw are moved: property and index reads
-// can run accessors and would be evaluated later, possibly after a callee in
-// the target expression. Only positions evaluated first within that statement
-// are accepted so the relative evaluation order of surrounding effects is
-// unchanged: a bare assignment target is not evaluated, so its value is safe;
-// a property or index target is not.
+// statement. Pure values can move freely. Effectful or potentially throwing
+// values (calls, property/index reads, allocations, awaits) are only moved
+// when their unique use is evaluated before any other expression that could
+// observe order or throw, and only into unconditional value positions.
 func tempInline(stmts []Stmt, i int, stats map[string]*tempInfo, raw string) ([]Stmt, bool) {
 	if i+1 >= len(stmts) {
 		return stmts, false
 	}
 	l, ok := stmts[i].(*Let)
-	if !ok || l.Value == nil || !tempName(l.Name) || !tempSafe(l.Value) {
+	if !ok || l.Value == nil || !tempName(l.Name) ||
+		!tempInlineValueAllowed(l.Value) {
 		return stmts, false
 	}
 	info := stats[l.Name]
 	if info == nil || info.loads != 1 || info.stores != 1 || strings.Contains(raw, l.Name) {
 		return stmts, false
 	}
-	next := stmts[i+1]
+	j := i + 1
+	for ; j < len(stmts); j++ {
+		if optStmtUses(stmts[j], l.Name) > 0 {
+			break
+		}
+		if !tempTransparentStmt(stmts[j], l.Value) {
+			break
+		}
+	}
+	if j >= len(stmts) {
+		return stmts, false
+	}
+	// Crossing inert statements is only allowed for values that neither call
+	// nor await, so their evaluation cannot observe or alter those statements.
+	if j > i+1 && !movableTempExpr(l.Value) {
+		return stmts, false
+	}
+	next := stmts[j]
 	var expr Expr
 	switch x := next.(type) {
 	case *Let:
@@ -460,7 +476,7 @@ func tempInline(stmts []Stmt, i int, stats map[string]*tempInfo, raw string) ([]
 		}
 		expr = x.Value
 	case *Assign:
-		if _, ok := x.Target.(*Var); !ok {
+		if !tempInlineInertAssignTarget(x.Target) {
 			return stmts, false
 		}
 		expr = x.Value
@@ -478,9 +494,263 @@ func tempInline(stmts []Stmt, i int, stats map[string]*tempInfo, raw string) ([]
 	if expr == nil || countUsesInExpr(expr, l.Name) != 1 || conditionalUse(expr, l.Name) {
 		return stmts, false
 	}
-	stmts[i+1] = substStmt(next, l.Name, l.Value)
+	if !tempSafe(l.Value) {
+		found, clean := tempInlineScanExpr(expr, l.Name)
+		if !found || !clean {
+			return stmts, false
+		}
+		// Moving a property/index value directly into a call callee binds the
+		// property's receiver (`obj.m()`), unlike the detached `$t()` call.
+		if isPropOrIndex(l.Value) && tempInlineDirectCallee(expr, l.Name) {
+			return stmts, false
+		}
+	}
+	stmts[j] = substStmt(next, l.Name, l.Value)
 	info.loads, info.stores = 0, 0
 	return append(stmts[:i], stmts[i+1:]...), true
+}
+
+// tempTransparentStmt reports whether s can be crossed when moving value down
+// the same statement list: it is a comment or a pure local declaration /
+// variable assignment that neither observes nor writes any variable value
+// reads. Property/call/control-flow statements are barriers.
+func tempTransparentStmt(s Stmt, value Expr) bool {
+	reads := map[string]bool{}
+	tempWalkVars(value, func(name string) { reads[name] = true })
+	switch x := s.(type) {
+	case *Comment:
+		return true
+	case *Let:
+		if reads[x.Name] {
+			return false
+		}
+		if x.Value == nil {
+			return true
+		}
+		return tempSafe(x.Value)
+	case *Assign:
+		v, ok := x.Target.(*Var)
+		if !ok || reads[v.Name] || x.Value == nil {
+			return false
+		}
+		return tempSafe(x.Value)
+	}
+	return false
+}
+
+// tempInlineInertAssignTarget reports whether evaluating the assignment target
+// before the moved value cannot observe order or throw. A bare variable target
+// is never evaluated; a property target is safe when its base is a simple
+// variable or constant read. Computed indexes and nested property targets can
+// convert keys or invoke accessors and stay conservative.
+func tempInlineInertAssignTarget(target Expr) bool {
+	switch x := target.(type) {
+	case *Var:
+		return true
+	case *Prop:
+		switch x.Obj.(type) {
+		case *Var, *Const:
+			return true
+		}
+	}
+	return false
+}
+
+// tempInlineValueAllowed excludes opaque raw forms that cannot be safely
+// moved into another statement's syntax.
+func tempInlineValueAllowed(e Expr) bool {
+	switch e.(type) {
+	case *Raw, *ProtocolExpr:
+		return false
+	}
+	return true
+}
+
+func isPropOrIndex(e Expr) bool {
+	switch e.(type) {
+	case *Prop, *Index:
+		return true
+	}
+	return false
+}
+
+// tempInlineDirectCallee reports whether name is used as the direct callee of
+// a call anywhere in e.
+func tempInlineDirectCallee(e Expr, name string) bool {
+	switch x := e.(type) {
+	case *Call:
+		if v, ok := x.Callee.(*Var); ok && v.Name == name {
+			return true
+		}
+		if tempInlineDirectCallee(x.Callee, name) {
+			return true
+		}
+		for _, a := range x.Args {
+			if tempInlineDirectCallee(a, name) {
+				return true
+			}
+		}
+	case *New:
+		if tempInlineDirectCallee(x.Callee, name) {
+			return true
+		}
+		for _, a := range x.Args {
+			if tempInlineDirectCallee(a, name) {
+				return true
+			}
+		}
+	case *Prop:
+		return tempInlineDirectCallee(x.Obj, name)
+	case *Index:
+		return tempInlineDirectCallee(x.Obj, name) || tempInlineDirectCallee(x.Idx, name)
+	case *Bin:
+		return tempInlineDirectCallee(x.L, name) || tempInlineDirectCallee(x.R, name)
+	case *Un:
+		return tempInlineDirectCallee(x.X, name)
+	case *Cast:
+		return tempInlineDirectCallee(x.X, name)
+	case *Ternary:
+		return tempInlineDirectCallee(x.Cond, name) ||
+			tempInlineDirectCallee(x.Then, name) || tempInlineDirectCallee(x.Else, name)
+	case *ObjectLit:
+		for _, f := range x.Fields {
+			if tempInlineDirectCallee(f.Value, name) {
+				return true
+			}
+		}
+	case *ArrayLit:
+		for _, el := range x.Elems {
+			if tempInlineDirectCallee(el, name) {
+				return true
+			}
+		}
+	case *Await:
+		return tempInlineDirectCallee(x.X, name)
+	}
+	return false
+}
+
+// tempInlineScanExpr walks e in evaluation order and reports whether it reads
+// name and whether every expression evaluated before that read is inert (a
+// constant or variable read that cannot throw or have side effects). It is the
+// strict ordering check used when moving an effectful value into e.
+func tempInlineScanExpr(e Expr, name string) (found, clean bool) {
+	switch x := e.(type) {
+	case nil:
+		return false, true
+	case *Const:
+		return false, true
+	case *Var:
+		if x.Name == name {
+			return true, true
+		}
+		return false, true
+	case *Prop:
+		if f, c := tempInlineScanExpr(x.Obj, name); f {
+			return true, c
+		} else if !c {
+			return false, false
+		}
+		return false, false
+	case *Index:
+		if f, c := tempInlineScanExpr(x.Obj, name); f {
+			return true, c
+		} else if !c {
+			return false, false
+		}
+		f, c := tempInlineScanExpr(x.Idx, name)
+		if f {
+			return true, c
+		}
+		return false, false
+	case *Call:
+		if f, c := tempInlineScanExpr(x.Callee, name); f {
+			return true, c
+		} else if !c {
+			return false, false
+		}
+		for _, a := range x.Args {
+			if f, c := tempInlineScanExpr(a, name); f {
+				return true, c
+			} else if !c {
+				return false, false
+			}
+		}
+		return false, false
+	case *New:
+		if f, c := tempInlineScanExpr(x.Callee, name); f {
+			return true, c
+		} else if !c {
+			return false, false
+		}
+		for _, a := range x.Args {
+			if f, c := tempInlineScanExpr(a, name); f {
+				return true, c
+			} else if !c {
+				return false, false
+			}
+		}
+		return false, false
+	case *Bin:
+		if f, c := tempInlineScanExpr(x.L, name); f {
+			return true, c
+		} else if !c {
+			return false, false
+		}
+		if f, c := tempInlineScanExpr(x.R, name); f {
+			return true, c
+		}
+		return false, false
+	case *Un:
+		if f, c := tempInlineScanExpr(x.X, name); f {
+			return true, c
+		}
+		return false, false
+	case *Cast:
+		if f, c := tempInlineScanExpr(x.X, name); f {
+			return true, c
+		}
+		return false, false
+	case *Ternary:
+		if f, c := tempInlineScanExpr(x.Cond, name); f {
+			return true, c
+		}
+		return false, false
+	case *Await:
+		if f, c := tempInlineScanExpr(x.X, name); f {
+			return true, c
+		}
+		return false, false
+	case *ObjectLit:
+		for _, f := range x.Fields {
+			if found, ok := tempInlineScanExpr(f.Value, name); found {
+				return true, ok
+			} else if !ok {
+				return false, false
+			}
+		}
+		return false, true
+	case *ArrayLit:
+		for i, el := range x.Elems {
+			if i < len(x.Spread) && x.Spread[i] {
+				if countUsesInExpr(el, name) > 0 {
+					return true, true
+				}
+				return false, false
+			}
+			if found, ok := tempInlineScanExpr(el, name); found {
+				return true, ok
+			} else if !ok {
+				return false, false
+			}
+		}
+		return false, true
+	case *Arrow:
+		// Creating an arrow does not evaluate its body; it is inert unless
+		// the body uses name, which conditionalUse already rejects.
+		return false, true
+	}
+	return false, false
 }
 
 // tempInlineAccCond replaces the accumulator read in the condition of the

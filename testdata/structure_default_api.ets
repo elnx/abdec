@@ -42,7 +42,7 @@ export class _GLOBAL {
     return arg0 * 7;
   }
 
-  nickname_2(arg0: any): any {
+  nickname_2(arg0: any): void {
     // source: structure_beta.ts:22
     this.title = arg0;
     return;
@@ -50,7 +50,7 @@ export class _GLOBAL {
 
 }
 
-function $moduleMain(): any {
+function $moduleMain(): void {
     // source: structure_beta.ts:6
     let $module: any;
     $module[1] = betaHelper;

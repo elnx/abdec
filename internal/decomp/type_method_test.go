@@ -27,6 +27,16 @@ func TestInferMethodReturnJoins(t *testing.T) {
 		{name: "conflict", stmts: stmtsFor(intExpr(1), stringExpr("s"))},
 		{name: "unknown call", stmts: stmtsFor(&Call{Callee: varExpr("lookup")})},
 		{name: "bare return", stmts: []Stmt{&Return{Value: intExpr(1)}, &Return{}}},
+		{name: "only bare returns", stmts: stmtsFor(nil), want: "void"},
+		{name: "builtin stringify", stmts: stmtsFor(&Call{
+			Callee: propExpr("JSON", "stringify"),
+			Args:   []Expr{varExpr("a0")},
+		}), want: "string"},
+		{name: "promise resolve", stmts: stmtsFor(&Call{Callee: propExpr("Promise", "resolve")}), want: "Promise"},
+		{name: "object keys", stmts: stmtsFor(&Call{
+			Callee: propExpr("Object", "keys"),
+			Args:   []Expr{varExpr("a0")},
+		}), want: "string[]"},
 		{name: "proto agrees", ret: "number", stmts: stmtsFor(intExpr(1)), want: "number"},
 		{name: "proto conflicts", ret: "number", stmts: stmtsFor(stringExpr("s"))},
 		{name: "typeof branch narrows", stmts: []Stmt{

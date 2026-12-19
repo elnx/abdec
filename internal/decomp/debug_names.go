@@ -383,7 +383,7 @@ func debugArgNameEvidence(m *abc.Method, hidden int) bool {
 		hidden = n
 	}
 	for _, p := range m.DebugInfo.Params {
-		if strings.TrimSpace(p) != "" {
+		if !isCompilerArgPlaceholder(m, p) && strings.TrimSpace(p) != "" {
 			return true
 		}
 	}
@@ -392,9 +392,28 @@ func debugArgNameEvidence(m *abc.Method, hidden int) bool {
 		if reg < hidden || reg >= n {
 			continue
 		}
-		if strings.TrimSpace(lv.Name) != "" {
+		if !isCompilerArgPlaceholder(m, lv.Name) && strings.TrimSpace(lv.Name) != "" {
 			return true
 		}
+	}
+	return false
+}
+
+// isCompilerArgPlaceholder reports whether a debug argument name is only a
+// compiler register label (a3, v2), a hidden ABI slot (funcObj/newTarget/this)
+// or an internal $-prefixed binding, rather than a source parameter name.
+// Those labels are either rejected or translated by the emitter and do not
+// collide with synthesized parameter names.
+func isCompilerArgPlaceholder(m *abc.Method, raw string) bool {
+	name := strings.TrimSpace(raw)
+	if name == "" {
+		return true
+	}
+	if isArgVarName(name) || isRegisterName(name) || registerName(m, name) {
+		return true
+	}
+	if isDebugHiddenArgName(name) || strings.HasPrefix(name, "$") {
+		return true
 	}
 	return false
 }

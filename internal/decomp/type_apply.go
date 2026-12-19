@@ -18,6 +18,22 @@ func (d *dctx) annotateTypes(res *Result) {
 	if d == nil || res == nil || d.m == nil {
 		return
 	}
+	// Temp reduction can remove every use of an accumulator or temporary
+	// whose declaration was recorded at method entry. Drop those bindings
+	// when no statement or raw text mentions them anymore.
+	if len(res.Decls) > 0 {
+		refs := referencedNames(d.stmts)
+		raw := rawText(d.stmts)
+		out := res.Decls[:0]
+		for _, name := range res.Decls {
+			if tempName(name) && !refs[name] && !mentionsIdent(raw, name) {
+				delete(res.DeclTypes, name)
+				continue
+			}
+			out = append(out, name)
+		}
+		res.Decls = out
+	}
 	names := make([]string, 0, len(res.Decls)+8)
 	seen := make(map[string]bool, len(res.Decls)+8)
 	add := func(name string) {

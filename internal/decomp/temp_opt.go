@@ -73,7 +73,168 @@ func foldOrderedAccDiamonds(stmts []Stmt) []Stmt {
 		out = append(out, stmts[i])
 		i++
 	}
+	return foldAccBoolBranches(out)
+}
+
+// foldAccBoolBranches folds a hoisted boolean accumulator whose only stores
+// are the two constant arms of an if:
+//
+//	let $acc: any;
+//	if (cond) { $acc = true; } else { $acc = false; }
+//	if ($acc) { body }
+//
+// into `if (cond) { body }`, and similarly for inverted constant arms. The
+// condition is evaluated exactly once in place of the accumulator read; the
+// following if is adjacent, so evaluation order and side effects are
+// unchanged. Loops are not folded because a condition that is reevaluated on
+// each iteration would change behavior.
+func foldAccBoolBranches(stmts []Stmt) []Stmt {
+	if len(stmts) < 2 {
+		return stmts
+	}
+	raw := rawText(stmts)
+	out := make([]Stmt, 0, len(stmts))
+	for i := 0; i < len(stmts); {
+		if i+2 < len(stmts) {
+			if l, ok := stmts[i].(*Let); ok && l.Value == nil && strings.HasPrefix(l.Name, "$acc") {
+				if branch, ok := stmts[i+1].(*If); ok {
+					if nextIf, ok := stmts[i+2].(*If); ok {
+						if repl, ok := foldAccBoolBranch(l.Name, branch, nextIf, stmts, i, i+1, raw); ok &&
+							countTempLets(stmts, l.Name, l) == 0 {
+							out = append(out, repl)
+							i += 3
+							continue
+						}
+					}
+				}
+			}
+		}
+		if i+1 < len(stmts) {
+			if branch, ok := stmts[i].(*If); ok {
+				if nextIf, ok := stmts[i+1].(*If); ok {
+					if name, ok := accBoolBranchName(branch); ok &&
+						countTempLets(stmts, name, nil) == 0 {
+						if repl, ok := foldAccBoolBranch(name, branch, nextIf, stmts, i, -1, raw); ok {
+							out = append(out, repl)
+							i += 2
+							continue
+						}
+					}
+				}
+			}
+		}
+		out = append(out, stmts[i])
+		i++
+	}
 	return out
+}
+
+// accBoolBranchName returns the accumulator assigned by both constant arms of
+// branch, when each arm is a single boolean-literal store.
+func accBoolBranchName(branch *If) (string, bool) {
+	if branch == nil || branch.Cond == nil || len(branch.Then) != 1 || len(branch.Else) != 1 {
+		return "", false
+	}
+	a, ok := branch.Then[0].(*Assign)
+	if !ok {
+		return "", false
+	}
+	v, ok := a.Target.(*Var)
+	if !ok || !strings.HasPrefix(v.Name, "$acc") {
+		return "", false
+	}
+	thenVal, ok := accBoolAssign(branch.Then, v.Name)
+	if !ok {
+		return "", false
+	}
+	elseVal, ok := accBoolAssign(branch.Else, v.Name)
+	if !ok || thenVal == elseVal {
+		return "", false
+	}
+	return v.Name, true
+}
+
+// countTempLets counts declarations of name in the statement tree, ignoring
+// skip when it is one of them.
+func countTempLets(stmts []Stmt, name string, skip *Let) int {
+	n := 0
+	forEachStmt(stmts, func(s Stmt) {
+		if l, ok := s.(*Let); ok && l.Name == name && l != skip {
+			n++
+		}
+	})
+	return n
+}
+
+func foldAccBoolBranch(name string, branch, nextIf *If, stmts []Stmt, i, skipB int, raw string) (Stmt, bool) {
+	thenVal, ok := accBoolAssign(branch.Then, name)
+	if !ok {
+		return nil, false
+	}
+	elseVal, ok := accBoolAssign(branch.Else, name)
+	if !ok || thenVal == elseVal {
+		return nil, false
+	}
+	if branch.Cond == nil || nextIf.Cond == nil {
+		return nil, false
+	}
+	negated := false
+	condVar, ok := nextIf.Cond.(*Var)
+	if !ok || condVar.Name != name {
+		un, ok := nextIf.Cond.(*Un)
+		if !ok || un.Op != "!" {
+			return nil, false
+		}
+		v, ok := un.X.(*Var)
+		if !ok || v.Name != name {
+			return nil, false
+		}
+		negated = true
+	}
+	if mentionsIdent(raw, name) {
+		return nil, false
+	}
+	if countUsesInListExcept(stmts, name, i, skipB) != 1 {
+		return nil, false
+	}
+	// acc is true when branch.Cond is truthy (thenVal true) or falsy
+	// (thenVal false). The consumer possibly negates the read.
+	wantCond := thenVal
+	if negated {
+		wantCond = !wantCond
+	}
+	cond := branch.Cond
+	if !wantCond {
+		cond = &Un{Op: "!", X: cond}
+	}
+	return &If{Cond: cond, Then: nextIf.Then, Else: nextIf.Else}, true
+}
+
+// accBoolAssign accepts a single-statement arm storing a boolean literal into
+// the accumulator register.
+func accBoolAssign(stmts []Stmt, name string) (bool, bool) {
+	if len(stmts) != 1 {
+		return false, false
+	}
+	a, ok := stmts[0].(*Assign)
+	if !ok {
+		return false, false
+	}
+	v, ok := a.Target.(*Var)
+	if !ok || v.Name != name {
+		return false, false
+	}
+	c, ok := a.Value.(*Const)
+	if !ok {
+		return false, false
+	}
+	switch strings.TrimSpace(c.Text) {
+	case "true":
+		return true, true
+	case "false":
+		return false, true
+	}
+	return false, false
 }
 
 // orderedAccDiamondTernary recognizes an if/else whose arms only assign the

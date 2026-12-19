@@ -116,6 +116,23 @@ func stringKey(e Expr) (string, bool) {
 // receiver's proven type and a fixed runtime contract: the length of an
 // array or string is a number.
 func (c *typeInfer) propReadType(p *Prop, depth int) string {
+	// Fixed global constant properties are numbers regardless of receiver
+	// state; local declarations with the same name shadow the builtin.
+	if obj, ok := p.Obj.(*Var); ok && !c.decls[obj.Name] {
+		switch obj.Name {
+		case "Math":
+			switch p.Name {
+			case "PI", "E", "LN2", "LN10", "LOG2E", "LOG10E", "SQRT1_2", "SQRT2":
+				return declNumber
+			}
+		case "Number":
+			switch p.Name {
+			case "MAX_VALUE", "MIN_VALUE", "NaN", "NEGATIVE_INFINITY",
+				"POSITIVE_INFINITY", "EPSILON", "MAX_SAFE_INTEGER", "MIN_SAFE_INTEGER":
+				return declNumber
+			}
+		}
+	}
 	if p.Name != "length" {
 		return declUnknown
 	}
@@ -146,6 +163,8 @@ func (c *typeInfer) callType(call *Call) string {
 			return declNumber
 		case "Boolean":
 			return declBoolean
+		case "BigInt":
+			return declUnknown
 		case "parseInt", "parseFloat":
 			return declNumber
 		case "isNaN", "isFinite":
@@ -153,9 +172,70 @@ func (c *typeInfer) callType(call *Call) string {
 		case "isnull", "isundefined", "istrue", "isfalse":
 			// Runtime helper spellings kept for the legacy emitter.
 			return declBoolean
+		case "Date":
+			return declString
 		}
 	case *Prop:
 		return c.methodCallType(callee, 0)
+	}
+	return declUnknown
+}
+
+// staticMethodCallType resolves fixed standard-library static methods whose
+// result is defined by the language runtime and cannot depend on user code.
+func (c *typeInfer) staticMethodCallType(obj *Var, name string) string {
+	if obj == nil || c.decls[obj.Name] {
+		return declUnknown
+	}
+	switch obj.Name {
+	case "Math":
+		return declNumber
+	case "Array":
+		switch name {
+		case "isArray":
+			return declBoolean
+		case "from", "of":
+			return declAny + "[]"
+		}
+	case "Object":
+		switch name {
+		case "keys":
+			return declString + "[]"
+		case "values", "entries":
+			return declAny + "[]"
+		case "hasOwn", "is", "isExtensible", "isFrozen", "isSealed", "preventExtensions", "freeze", "seal":
+			return declBoolean
+		}
+	case "JSON":
+		if name == "stringify" {
+			return declString
+		}
+	case "Number":
+		switch name {
+		case "isNaN", "isFinite", "isInteger", "isSafeInteger":
+			return declBoolean
+		case "parseInt", "parseFloat":
+			return declNumber
+		}
+	case "String":
+		switch name {
+		case "fromCharCode", "fromCodePoint", "raw":
+			return declString
+		}
+	case "Promise":
+		switch name {
+		case "resolve", "reject", "all", "allSettled", "race", "any", "withResolvers":
+			return "Promise"
+		}
+	case "Date":
+		switch name {
+		case "now", "parse", "UTC":
+			return declNumber
+		}
+	case "RegExp":
+		if name == "escape" {
+			return declString
+		}
 	}
 	return declUnknown
 }
@@ -164,12 +244,9 @@ func (c *typeInfer) callType(call *Call) string {
 // methods with a fixed standard-library result are listed; user-defined
 // methods stay unknown because the ABC does not carry their result type.
 func (c *typeInfer) methodCallType(p *Prop, depth int) string {
-	if obj, ok := p.Obj.(*Var); ok && !c.decls[obj.Name] {
-		if obj.Name == "Math" {
-			return declNumber
-		}
-		if obj.Name == "Array" && p.Name == "isArray" {
-			return declBoolean
+	if obj, ok := p.Obj.(*Var); ok {
+		if typ := c.staticMethodCallType(obj, p.Name); typ != declUnknown {
+			return typ
 		}
 	}
 	recv := c.exprType(p.Obj, depth+1)
@@ -184,6 +261,31 @@ func (c *typeInfer) methodCallType(p *Prop, depth int) string {
 	case declBoolean:
 		if p.Name == "toString" {
 			return declString
+		}
+		return declUnknown
+	case "Promise":
+		switch p.Name {
+		case "then", "catch", "finally":
+			return "Promise"
+		}
+		return declUnknown
+	case "Date":
+		switch p.Name {
+		case "getTime", "getFullYear", "getMonth", "getDate", "getDay",
+			"getHours", "getMinutes", "getSeconds", "getMilliseconds",
+			"getUTCFullYear", "getUTCMonth", "getUTCDate", "getUTCDay",
+			"getUTCHours", "getUTCMinutes", "getUTCSeconds",
+			"getUTCMilliseconds", "getTimezoneOffset", "valueOf":
+			return declNumber
+		case "toISOString", "toJSON", "toDateString", "toTimeString",
+			"toUTCString", "toLocaleString", "toLocaleDateString",
+			"toLocaleTimeString", "toString":
+			return declString
+		}
+		return declUnknown
+	case "RegExp":
+		if p.Name == "test" {
+			return declBoolean
 		}
 		return declUnknown
 	}
@@ -225,13 +327,13 @@ func numberMethodType(name string) string {
 
 func arrayMethodType(name, elem, recv string) string {
 	switch name {
-	case "push", "unshift", "indexOf", "lastIndexOf":
+	case "push", "unshift", "indexOf", "lastIndexOf", "findIndex", "findLastIndex":
 		return declNumber
-	case "join":
+	case "join", "toString", "toLocaleString":
 		return declString
 	case "includes", "some", "every":
 		return declBoolean
-	case "slice", "splice", "concat", "reverse", "sort", "filter", "fill", "copyWithin":
+	case "slice", "splice", "concat", "reverse", "sort", "filter", "fill", "copyWithin", "toSorted", "toReversed", "toSpliced":
 		return recv
 	case "pop", "shift":
 		if elem == declAny {

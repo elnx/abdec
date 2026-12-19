@@ -406,6 +406,7 @@ func TestTypeInferFieldAccess(t *testing.T) {
 		"v4":  "number",
 		"v10": "Owner",
 		"v11": "string",
+		"v12": "number",
 	}
 	got := inferDeclTypes(f, m, stmts, decls)
 	if !maps.Equal(got, want) {

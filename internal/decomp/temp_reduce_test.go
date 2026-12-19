@@ -111,42 +111,77 @@ func TestReduceTempsKeepsMultipleUses(t *testing.T) {
 	}
 }
 
-func TestReduceTempsKeepsCallTemporary(t *testing.T) {
+func TestReduceTempsInlinesOrderedCallTemporary(t *testing.T) {
 	stmts := []Stmt{
 		&Let{Name: "$t0", Value: &Call{Callee: varExpr("f")}, Decl: true},
 		&Return{Value: &Bin{Op: "+", L: varExpr("$t0"), R: intExpr(1)}},
 	}
-	got := reduceStmts(stmts)
-	if !strings.Contains(got, "let $t0 = f();\n") || !strings.Contains(got, "return $t0 + 1;\n") {
-		t.Fatalf("call temporary was moved:\n%s", got)
+	if got, want := reduceStmts(stmts), "return f() + 1;\n"; got != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
 	}
 }
 
-func TestReduceTempsKeepsPropertyAndIndexReads(t *testing.T) {
-	cases := []struct {
-		name string
-		use  Stmt
-	}{
-		{
-			name: "callee-before-use",
-			use:  &Return{Value: &Bin{Op: "+", L: &Call{Callee: varExpr("f")}, R: varExpr("$t0")}},
-		},
-		{
-			name: "direct-use",
-			use:  &Return{Value: varExpr("$t0")},
-		},
+func TestReduceTempsKeepsCallTemporaryAcrossEarlierEffect(t *testing.T) {
+	stmts := []Stmt{
+		&Let{Name: "$t0", Value: &Call{Callee: varExpr("f")}, Decl: true},
+		&Return{Value: &Bin{Op: "+", L: &Call{Callee: varExpr("g")}, R: varExpr("$t0")}},
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			stmts := []Stmt{
-				&Let{Name: "$t0", Value: &Prop{Obj: varExpr("obj"), Name: "p"}, Decl: true},
-				tc.use,
-			}
-			got := reduceStmts(stmts)
-			if !strings.Contains(got, "let $t0 = obj.p;\n") || !strings.Contains(got, "$t0") {
-				t.Fatalf("property read was moved:\n%s", got)
-			}
-		})
+	got := reduceStmts(stmts)
+	if !strings.Contains(got, "let $t0 = f();\n") || !strings.Contains(got, "return g() + $t0;\n") {
+		t.Fatalf("call temporary was reordered past g():\n%s", got)
+	}
+}
+
+func TestReduceTempsPropertyAndIndexReads(t *testing.T) {
+	t.Run("direct-use inlines", func(t *testing.T) {
+		stmts := []Stmt{
+			&Let{Name: "$t0", Value: &Prop{Obj: varExpr("obj"), Name: "p"}, Decl: true},
+			&Return{Value: varExpr("$t0")},
+		}
+		if got, want := reduceStmts(stmts), "return obj.p;\n"; got != want {
+			t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+		}
+	})
+	t.Run("callee-before-use keeps order", func(t *testing.T) {
+		stmts := []Stmt{
+			&Let{Name: "$t0", Value: &Prop{Obj: varExpr("obj"), Name: "p"}, Decl: true},
+			&Return{Value: &Bin{Op: "+", L: &Call{Callee: varExpr("f")}, R: varExpr("$t0")}},
+		}
+		got := reduceStmts(stmts)
+		if !strings.Contains(got, "let $t0 = obj.p;\n") || !strings.Contains(got, "return f() + $t0;\n") {
+			t.Fatalf("property read was reordered past f():\n%s", got)
+		}
+	})
+	t.Run("detached property callee keeps receiver", func(t *testing.T) {
+		stmts := []Stmt{
+			&Let{Name: "$t0", Value: &Prop{Obj: varExpr("obj"), Name: "fn"}, Decl: true},
+			&ExprStmt{Value: &Call{Callee: varExpr("$t0")}},
+		}
+		got := reduceStmts(stmts)
+		if !strings.Contains(got, "let $t0 = obj.fn;\n") || !strings.Contains(got, "$t0();") {
+			t.Fatalf("property callee changed receiver binding:\n%s", got)
+		}
+	})
+}
+
+func TestReduceTempsInlinesAcrossInertStatements(t *testing.T) {
+	stmts := []Stmt{
+		&Let{Name: "$acc0", Value: &Un{Op: "!", X: varExpr("ok")}, Decl: true},
+		&Let{Name: "v0", Value: varExpr("mod"), Decl: true},
+		&If{Cond: varExpr("$acc0"), Then: []Stmt{&Return{Value: intExpr(1)}}},
+	}
+	if got, want := reduceStmts(stmts), "let v0 = mod;\nif (!ok) {\n  return 1;\n}\n"; got != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestReduceTempsInlinesPropertyTargetAssignment(t *testing.T) {
+	stmts := []Stmt{
+		&Let{Name: "$acc0", Value: &Ternary{Cond: boolExpr(true), Then: intExpr(1), Else: intExpr(2)}, Decl: true},
+		&Assign{Target: propExpr("this", "value"), Value: varExpr("$acc0")},
+	}
+	if got, want := reduceStmts(stmts), "this.value = true ? 1 : 2;\n"; got != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
 	}
 }
 
@@ -307,8 +342,39 @@ func TestReduceTempsDiamondKeepsConditionalCall(t *testing.T) {
 	if strings.Count(got, "f()") != 1 {
 		t.Fatalf("conditional call was duplicated or lost:\n%s", got)
 	}
-	if !strings.Contains(got, "return $acc0;\n") || !strings.Contains(got, "? f() : b") {
-		t.Fatalf("diamond was not folded into a ternary:\n%s", got)
+	if got != "return !a ? f() : b;\n" {
+		t.Fatalf("conditional call was not preserved in the ternary:\n%s", got)
+	}
+}
+
+func TestReduceTempsFoldsHoistedBoolAccumulator(t *testing.T) {
+	stmts := []Stmt{
+		&Let{Name: "$acc0", Decl: true},
+		&If{
+			Cond: varExpr("cond"),
+			Then: []Stmt{&Assign{Target: varExpr("$acc0"), Value: boolExpr(true)}},
+			Else: []Stmt{&Assign{Target: varExpr("$acc0"), Value: boolExpr(false)}},
+		},
+		&If{Cond: varExpr("$acc0"), Then: []Stmt{&Return{Value: intExpr(1)}}},
+	}
+	got := StmtsToString(foldAccBoolBranches(stmts))
+	if want := "if (cond) {\n  return 1;\n}\n"; got != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestReduceTempsFoldsImplicitBoolAccumulator(t *testing.T) {
+	stmts := []Stmt{
+		&If{
+			Cond: varExpr("cond"),
+			Then: []Stmt{&Assign{Target: varExpr("$acc1"), Value: boolExpr(false)}},
+			Else: []Stmt{&Assign{Target: varExpr("$acc1"), Value: boolExpr(true)}},
+		},
+		&If{Cond: &Un{Op: "!", X: varExpr("$acc1")}, Then: []Stmt{&Return{Value: intExpr(1)}}},
+	}
+	got := StmtsToString(foldAccBoolBranches(stmts))
+	if want := "if (cond) {\n  return 1;\n}\n"; got != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
 	}
 }
 

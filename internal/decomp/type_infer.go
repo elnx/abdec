@@ -225,6 +225,9 @@ func collectBindingNames(m *abc.Method, stmts []Stmt, decls []string) []string {
 func (c *typeInfer) inferMethodReturnType(stmts []Stmt) string {
 	var acc typeAccum
 	seen := false
+	sawBare := false
+	sawValue := false
+	sawRaw := false
 	var walk func([]Stmt, map[string]string)
 	walk = func(list []Stmt, narrow map[string]string) {
 		for _, s := range list {
@@ -232,9 +235,10 @@ func (c *typeInfer) inferMethodReturnType(stmts []Stmt) string {
 			case *Return:
 				seen = true
 				if x.Value == nil {
-					acc.observe("")
+					sawBare = true
 					continue
 				}
+				sawValue = true
 				old := c.types
 				if len(narrow) > 0 {
 					merged := make(map[string]string, len(old)+len(narrow))
@@ -248,6 +252,10 @@ func (c *typeInfer) inferMethodReturnType(stmts []Stmt) string {
 				}
 				acc.observe(c.exprType(x.Value, 0))
 				c.types = old
+			case *RawStmt:
+				// Verbatim text may hide a value return; keep the signature
+				// unknown instead of claiming void.
+				sawRaw = true
 			case *If:
 				walk(x.Then, mergeNarrow(narrow, c.conditionTypes(x.Cond, true)))
 				walk(x.Else, mergeNarrow(narrow, c.conditionTypes(x.Cond, false)))
@@ -277,6 +285,24 @@ func (c *typeInfer) inferMethodReturnType(stmts []Stmt) string {
 	walk(stmts, nil)
 	if !seen {
 		return seedType(c.returnType())
+	}
+	if sawBare && !sawValue && !sawRaw {
+		// Every return is a bare `return;`, so no value can escape. A
+		// conflicting prototype return stays unknown rather than claiming a
+		// type that contradicts the metadata. Arrow lambdas keep the compact
+		// unannotated arrow spelling instead of adding `: void`.
+		if methodIsLambda(c.m) {
+			return ""
+		}
+		if proto := seedType(c.returnType()); proto != "" {
+			return ""
+		}
+		return "void"
+	}
+	if sawBare {
+		// Mixing bare and value returns yields number|undefined (or similar),
+		// which has no equality-joined spelling in the lattice.
+		return ""
 	}
 	ret := acc.result()
 	if ret == declUnknown || ret == declAny {
@@ -552,6 +578,11 @@ func (c *typeInfer) exprType(e Expr, depth int) string {
 		return c.propType(x, depth)
 	case *Index:
 		return c.indexReadType(x, depth)
+	case *Cast:
+		if typ := seedType(x.Type); typ != "" && typ != declAny {
+			return typ
+		}
+		return ""
 	}
 	return ""
 }
