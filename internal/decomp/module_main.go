@@ -22,6 +22,7 @@ func suppressPureModuleMain(f *abc.File, c *abc.Class, cache *methodCache) bool 
 			continue
 		}
 		seen = true
+		cleanupModuleMainStmts(f, c, m, cache)
 		prepareModuleStaticInitializers(f, c, m, cache)
 		if !moduleMainStmtsPure(f, c, m, cache) {
 			return false
@@ -293,6 +294,496 @@ func (ctx *moduleMainContext) perfTracerGuard(x *If) bool {
 
 func (ctx *moduleMainContext) perfTargetClassAssign(x *Assign) bool {
 	return x != nil && x.Value != nil && modulePerfTargetClassIndex(x.Target)
+}
+
+// cleanupModuleMainStmts removes proven compiler scaffold from func_main_0
+// even when user initialization keeps the module initializer rendered. Every
+// removed statement is either perf instrumentation, a compiler-only export
+// assignment already represented by the module export list, or a binding
+// duplicate of a hoisted module variable.
+func cleanupModuleMainStmts(f *abc.File, c *abc.Class, m *abc.Method, cache *methodCache) {
+	if f == nil || c == nil || m == nil || cache == nil || m.Name != "func_main_0" {
+		return
+	}
+	e := cache.get(f, m)
+	if e == nil || e.err != nil || e.res == nil {
+		return
+	}
+	stmts, _, ok := normalizedMethodStmts(f, m, cache)
+	if !ok || len(stmts) == 0 {
+		return
+	}
+	ctx := newModuleMainContext(f, c, m, cache)
+	out, changed := ctx.stripModuleMainStatements(f, c, stmts)
+	if stmtsMentionPerfResourceRef(out) {
+		out = unwrapPerfResourceRefStmts(out)
+		changed = true
+	}
+	if !changed {
+		return
+	}
+	e.res.Stmts = out
+	e.invalidateNormalized()
+}
+
+type moduleMainPendingTemp struct {
+	name    string
+	indices []int
+	perfLet *Let
+}
+
+func (ctx *moduleMainContext) stripModuleMainStatements(f *abc.File, c *abc.Class, stmts []Stmt) ([]Stmt, bool) {
+	if ctx == nil || len(stmts) == 0 {
+		return stmts, false
+	}
+	drop := make([]bool, len(stmts))
+	var pending []moduleMainPendingTemp
+	rangeIndices := func(from, to int) []int {
+		out := make([]int, 0, to-from)
+		for k := from; k < to; k++ {
+			out = append(out, k)
+		}
+		return out
+	}
+	i := 0
+	for i < len(stmts) {
+		if next, built, ok := ctx.matchedModuleLiteralBuild(stmts, i); ok {
+			if built != nil && len(ctx.namesForKey(ctx.exprKey(built))) > 0 {
+				tempName := ""
+				if l, ok := stmts[i].(*Let); ok && l != nil {
+					tempName = l.Name
+				}
+				if tempName != "" {
+					ctx.aliases[tempName] = built
+					for k := i; k < next; k++ {
+						drop[k] = true
+					}
+					pending = append(pending, moduleMainPendingTemp{name: tempName, indices: rangeIndices(i, next)})
+					i = next
+					continue
+				}
+			}
+		}
+		s := stmts[i]
+		switch x := s.(type) {
+		case *Let:
+			if x != nil && x.Name != "" {
+				if ctx.perfTemps[x.Name] {
+					delete(ctx.perfTemps, x.Name)
+				}
+				if moduleTempName(x.Name) && modulePerfTracerIndex(x.Value) {
+					ctx.perfTemps[x.Name] = true
+					drop[i] = true
+					pending = append(pending, moduleMainPendingTemp{name: x.Name, indices: []int{i}, perfLet: x})
+					i++
+					continue
+				}
+				if moduleTempName(x.Name) && x.Value != nil && len(ctx.namesForKey(ctx.exprKey(x.Value))) > 0 {
+					ctx.aliases[x.Name] = x.Value
+					drop[i] = true
+					pending = append(pending, moduleMainPendingTemp{name: x.Name, indices: []int{i}})
+					i++
+					continue
+				}
+				if ctx.letRepresented(x) {
+					drop[i] = true
+					i++
+					continue
+				}
+			}
+		case *Assign:
+			if x != nil {
+				if v, ok := x.Target.(*Var); ok && v != nil && v.Name != "" {
+					if moduleTempName(v.Name) && modulePerfTracerIndex(x.Value) {
+						ctx.perfTemps[v.Name] = true
+						drop[i] = true
+						pending = append(pending, moduleMainPendingTemp{name: v.Name, indices: []int{i}})
+						i++
+						continue
+					}
+					if ctx.perfTemps[v.Name] {
+						delete(ctx.perfTemps, v.Name)
+					}
+				}
+				if ctx.perfTargetClassAssign(x) && moduleTempPureExpr(x.Value) {
+					drop[i] = true
+					i++
+					continue
+				}
+				if ctx.moduleMainAssignRemovable(f, c, x) {
+					drop[i] = true
+					i++
+					continue
+				}
+			}
+		case *ExprStmt:
+			if x != nil && ctx.perfTracerCall(x.Value) {
+				drop[i] = true
+				i++
+				continue
+			}
+		case *If:
+			if x != nil && ctx.perfTracerGuard(x) {
+				drop[i] = true
+				i++
+				continue
+			}
+		}
+		i++
+	}
+	kept := make([]Stmt, 0, len(stmts))
+	for idx, s := range stmts {
+		if !drop[idx] {
+			kept = append(kept, s)
+		}
+	}
+	replacements := map[int]Stmt{}
+	if len(pending) > 0 {
+		for _, g := range pending {
+			if !moduleMainStmtsUseName(kept, g.name) {
+				continue
+			}
+			if g.perfLet != nil && len(g.indices) == 1 {
+				// The perf tracer temporary is later reused as an ordinary
+				// local by the compiler's register reuse. Keep only its
+				// declaration so later uses stay bound without reintroducing
+				// the perf import.
+				decl := &Let{Name: g.perfLet.Name, Type: g.perfLet.Type, Decl: true}
+				replacements[g.indices[0]] = decl
+				drop[g.indices[0]] = false
+				continue
+			}
+			for _, idx := range g.indices {
+				if idx >= 0 && idx < len(drop) {
+					drop[idx] = false
+				}
+			}
+		}
+	}
+	out := make([]Stmt, 0, len(stmts))
+	changed := false
+	for idx, s := range stmts {
+		if drop[idx] {
+			changed = true
+			continue
+		}
+		if repl, ok := replacements[idx]; ok {
+			out = append(out, repl)
+			changed = true
+			continue
+		}
+		out = append(out, s)
+	}
+	if !changed {
+		if next, pruned := dropDeadPerfTargetBaseAssigns(stmts); pruned {
+			return next, true
+		}
+		return stmts, false
+	}
+	if next, pruned := dropDeadPerfTargetBaseAssigns(out); pruned {
+		out = next
+	}
+	return out, true
+}
+
+// moduleMainStmtsUseName reports whether name is referenced by any statement
+// outside inner scopes that redeclare it.
+func moduleMainStmtsUseName(stmts []Stmt, name string) bool {
+	if name == "" {
+		return false
+	}
+	for _, s := range stmts {
+		if moduleMainStmtUsesName(s, name) {
+			return true
+		}
+	}
+	return false
+}
+
+func moduleMainStmtUsesName(s Stmt, name string) bool {
+	switch x := s.(type) {
+	case nil:
+		return false
+	case *Comment:
+		return false
+	case *RawStmt:
+		return moduleMainRawUsesName(x.Text, name)
+	case *Let:
+		if x.Name == name {
+			return true
+		}
+		return moduleMainExprUsesName(x.Value, name)
+	case *Assign:
+		return moduleMainExprUsesName(x.Target, name) || moduleMainExprUsesName(x.Value, name)
+	case *ExprStmt:
+		return moduleMainExprUsesName(x.Value, name)
+	case *Return:
+		return moduleMainExprUsesName(x.Value, name)
+	case *Throw:
+		return moduleMainExprUsesName(x.Value, name)
+	case *If:
+		if moduleMainExprUsesName(x.Cond, name) {
+			return true
+		}
+		return moduleMainBlockUsesName(x.Then, name) || moduleMainBlockUsesName(x.Else, name)
+	case *While:
+		if moduleMainExprUsesName(x.Cond, name) {
+			return true
+		}
+		return moduleMainBlockUsesName(x.Body, name)
+	case *DoWhile:
+		return moduleMainBlockUsesName(x.Body, name) || moduleMainExprUsesName(x.Cond, name)
+	case *For:
+		if moduleMainBlockUsesName(x.Init, name) || moduleMainExprUsesName(x.Cond, name) {
+			return true
+		}
+		return moduleMainBlockUsesName(x.Post, name) || moduleMainBlockUsesName(x.Body, name)
+	case *ForOf:
+		if x.Decl == name || moduleMainExprUsesName(x.Iterable, name) {
+			return true
+		}
+		return moduleMainBlockUsesName(x.Body, name)
+	case *Switch:
+		if moduleMainExprUsesName(x.Discriminant, name) {
+			return true
+		}
+		for _, c := range x.Cases {
+			if moduleMainExprUsesName(c.Value, name) || moduleMainBlockUsesName(c.Body, name) {
+				return true
+			}
+		}
+	case *Try:
+		if moduleMainBlockUsesName(x.Body, name) || moduleMainBlockUsesName(x.Finally, name) {
+			return true
+		}
+		for _, h := range x.Catches {
+			if h.Param != name && moduleMainBlockUsesName(h.Body, name) {
+				return true
+			}
+		}
+	case *Label, *Goto, *Break, *Continue:
+	}
+	return false
+}
+
+func moduleMainBlockUsesName(stmts []Stmt, name string) bool {
+	for _, s := range stmts {
+		switch x := s.(type) {
+		case *Let:
+			if x.Name == name {
+				return false
+			}
+		case *ForOf:
+			if x.Decl == name {
+				return false
+			}
+		}
+	}
+	return moduleMainStmtsUseName(stmts, name)
+}
+
+func moduleMainRawUsesName(text, name string) bool {
+	if text == "" || name == "" {
+		return false
+	}
+	return slices.Contains(identTokens(text), name)
+}
+
+func moduleMainExprUsesName(e Expr, name string) bool {
+	switch x := e.(type) {
+	case nil, *Const:
+		return false
+	case *Var:
+		return x.Name == name
+	case *Raw:
+		return moduleMainRawUsesName(x.Text, name)
+	case *ProtocolExpr:
+		return moduleMainExprUsesName(x.Target, name)
+	case *Prop:
+		return moduleMainExprUsesName(x.Obj, name)
+	case *Index:
+		return moduleMainExprUsesName(x.Obj, name) || moduleMainExprUsesName(x.Idx, name)
+	case *Call:
+		if moduleMainExprUsesName(x.Callee, name) {
+			return true
+		}
+		for _, a := range x.Args {
+			if moduleMainExprUsesName(a, name) {
+				return true
+			}
+		}
+	case *New:
+		if moduleMainExprUsesName(x.Callee, name) {
+			return true
+		}
+		for _, a := range x.Args {
+			if moduleMainExprUsesName(a, name) {
+				return true
+			}
+		}
+	case *Bin:
+		return moduleMainExprUsesName(x.L, name) || moduleMainExprUsesName(x.R, name)
+	case *Un:
+		return moduleMainExprUsesName(x.X, name)
+	case *Ternary:
+		return moduleMainExprUsesName(x.Cond, name) ||
+			moduleMainExprUsesName(x.Then, name) ||
+			moduleMainExprUsesName(x.Else, name)
+	case *ObjectLit:
+		for _, f := range x.Fields {
+			if moduleMainExprUsesName(f.Value, name) {
+				return true
+			}
+		}
+	case *ArrayLit:
+		for _, el := range x.Elems {
+			if moduleMainExprUsesName(el, name) {
+				return true
+			}
+		}
+	case *Await:
+		return moduleMainExprUsesName(x.X, name)
+	case *Cast:
+		return moduleMainExprUsesName(x.X, name)
+	case *Arrow:
+		if arrowBoundNames(x)[name] {
+			return false
+		}
+		if x.Result != nil && moduleMainExprUsesName(x.Result, name) {
+			return true
+		}
+		return moduleMainStmtsUseName(x.Body, name)
+	}
+	return false
+}
+
+func dropDeadPerfTargetBaseAssigns(stmts []Stmt) ([]Stmt, bool) {
+	drop := map[int]bool{}
+	for i, s := range stmts {
+		a, ok := s.(*Assign)
+		if !ok || a == nil || a.Value == nil {
+			continue
+		}
+		t, ok := a.Target.(*Var)
+		if !ok || t == nil || t.Name == "" || !moduleTempName(t.Name) {
+			continue
+		}
+		if !modulePerfTargetClassBase(a.Value) {
+			continue
+		}
+		used := false
+		for _, next := range stmts[i+1:] {
+			if moduleMainStmtUsesName(next, t.Name) {
+				used = true
+				break
+			}
+		}
+		if !used {
+			drop[i] = true
+		}
+	}
+	if len(drop) == 0 {
+		return stmts, false
+	}
+	out := make([]Stmt, 0, len(stmts))
+	for i, s := range stmts {
+		if drop[i] {
+			continue
+		}
+		out = append(out, s)
+	}
+	return out, true
+}
+
+// moduleMainAssignRemovable reports whether a moduleMain assignment duplicates
+// a hoisted module binding or a rendered module export. Arbitrary assignments
+// to local aliases are deliberately rejected so retained initialization code
+// is never dropped when the target is still observable.
+func (ctx *moduleMainContext) moduleMainAssignRemovable(f *abc.File, c *abc.Class, x *Assign) bool {
+	if ctx == nil || x == nil {
+		return false
+	}
+	switch t := x.Target.(type) {
+	case *Var:
+		return t != nil && t.Name != "" && ctx.coversVarValue(t.Name, x.Value)
+	case *Prop:
+		if t == nil || t.Name == "" {
+			return false
+		}
+		obj, ok := t.Obj.(*Var)
+		if !ok || obj == nil || obj.Name != "exports" {
+			return false
+		}
+		if moduleMainExportAssign(f, c, x) || ctx.defaultExportAlias(x) {
+			return true
+		}
+		return ctx.assignRepresented(x)
+	}
+	return false
+}
+
+// stmtsMentionPerfResourceRef reports whether any expression in the tree still
+// calls the compiler's perfTraceResourceRef identity wrapper.
+func stmtsMentionPerfResourceRef(stmts []Stmt) bool {
+	found := false
+	walkBody(stmts, func(e Expr) {
+		if found {
+			return
+		}
+		if v, ok := e.(*Var); ok && v != nil && v.Name == "$perfTraceResourceRef" {
+			found = true
+		}
+	}, func(text string) {
+		if strings.Contains(text, "$perfTraceResourceRef") {
+			found = true
+		}
+	})
+	return found
+}
+
+// unwrapPerfResourceRefExpr replaces `$perfTraceResourceRef(x)` with `x`.
+// lib_perfsupport exports perfTraceResourceRef as an identity function used
+// only to record resource references for perf tracing.
+func unwrapPerfResourceRefExpr(e Expr) Expr {
+	if e == nil {
+		return nil
+	}
+	return forOfRewriteExpr(e, func(x Expr) Expr {
+		switch y := x.(type) {
+		case *Call:
+			if y != nil && len(y.Args) == 1 {
+				if v, ok := y.Callee.(*Var); ok && v != nil && v.Name == "$perfTraceResourceRef" {
+					return y.Args[0]
+				}
+			}
+		case *Cast:
+			if y != nil {
+				inner := unwrapPerfResourceRefExpr(y.X)
+				if inner != y.X {
+					return &Cast{X: inner, Type: y.Type}
+				}
+			}
+		case *Arrow:
+			if y != nil {
+				cp := *y
+				if y.Result != nil {
+					cp.Result = unwrapPerfResourceRefExpr(y.Result)
+				}
+				if len(y.Body) > 0 {
+					cp.Body = unwrapPerfResourceRefStmts(y.Body)
+				}
+				return &cp
+			}
+		}
+		return x
+	})
+}
+
+func unwrapPerfResourceRefStmts(stmts []Stmt) []Stmt {
+	if len(stmts) == 0 {
+		return stmts
+	}
+	return forOfRewriteStmts(stmts, unwrapPerfResourceRefExpr)
 }
 
 func moduleMainStmtsPure(f *abc.File, c *abc.Class, m *abc.Method, cache *methodCache) bool {

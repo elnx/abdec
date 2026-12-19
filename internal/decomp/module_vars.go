@@ -30,7 +30,11 @@ func renderModuleVars(f *abc.File, classes []*abc.Class, cache *methodCache) str
 		if typ == "" {
 			typ = "any"
 		}
-		fmt.Fprintf(&b, "%s %s: %s = %s;\n", kw, d.name, typ, exprString(d.value))
+		value := exprString(d.value)
+		if expr := unwrapPerfResourceRefExpr(d.value); expr != d.value {
+			value = exprString(expr)
+		}
+		fmt.Fprintf(&b, "%s %s: %s = %s;\n", kw, d.name, typ, value)
 	}
 	b.WriteByte('\n')
 	return b.String()
@@ -1296,7 +1300,14 @@ func modulePerfGuardBody(insts []isa.Inst, start, end int, tracerReg uint32) boo
 				return false
 			}
 			imms := immsOf(in)
-			if len(imms) < 1 || imms[0].U < 3 || imms[0].U > 4 {
+			if len(imms) < 2 {
+				return false
+			}
+			// The trailing immediate is the argument count (3 or 4 for the
+			// tracer call with/without $perfTraceStates). Older compilers
+			// encode the leading count as one more than the argument count.
+			count := imms[len(imms)-1].U
+			if count < 3 || count > 4 || (imms[0].U != count && imms[0].U != count+1) {
 				return false
 			}
 			sawCall = true

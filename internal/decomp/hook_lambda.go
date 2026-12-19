@@ -8,6 +8,28 @@ import "github.com/elnx/abdec/internal/abc"
 func prepareGroupRendering(f *abc.File, classes []*abc.Class, cache *methodCache) {
 	inlineLambdasInGroup(f, classes, cache)
 	resolveGroupCaptures(f, classes, cache)
+	prepareGroupStaticInitializers(f, classes, cache)
+}
+
+// prepareGroupStaticInitializers expands static_initializer.call(Class)
+// wrappers in every method of the source group, not only func_main_0, because
+// older compilers also emit the intrinsic inside ordinary methods.
+func prepareGroupStaticInitializers(f *abc.File, classes []*abc.Class, cache *methodCache) {
+	if f == nil || cache == nil {
+		return
+	}
+	for _, c := range classes {
+		if c == nil {
+			continue
+		}
+		prepareLegacyStaticInitializers(f, c, cache)
+		for _, m := range c.Methods {
+			if m == nil || m.Code == nil {
+				continue
+			}
+			prepareModuleStaticInitializers(f, c, m, cache)
+		}
+	}
 }
 
 // skipInlinedMethod reports whether m was consumed by an inlining pass and

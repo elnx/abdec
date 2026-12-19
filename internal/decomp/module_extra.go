@@ -95,7 +95,7 @@ func (ctx *moduleMainContext) exprKey(e Expr) string {
 	if ctx == nil || e == nil {
 		return ""
 	}
-	return exprString(moduleInlineModuleVars(e, ctx.byName, ctx.aliases, nil))
+	return exprString(unwrapPerfResourceRefExpr(moduleInlineModuleVars(e, ctx.byName, ctx.aliases, nil)))
 }
 
 func moduleInlineModuleVars(e Expr, byName map[string]*modVarDecl, aliases map[string]Expr, seen map[string]bool) Expr {

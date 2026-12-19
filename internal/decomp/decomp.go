@@ -346,52 +346,18 @@ func collectModuleNames(f *abc.File, m *abc.Method) map[uint8]string {
 			out = md.ExternalModuleNames()
 		}
 	}
-	var extra map[uint8]string
-	insts := decodedInsts(m)
-	for i := range insts {
-		if insts[i].Insn == nil {
-			continue
-		}
-		name := baseMnemonic(insts[i].Insn.Mnemonic)
-		if name != "ldexternalmodulevar" && name != "ldlocalmodulevar" {
-			continue
-		}
-		var idx uint8
-		for _, v := range insts[i].Values {
-			if v.Kind == isa.Imm {
-				idx = uint8(v.U)
-				break
-			}
-		}
-		for j := i + 1; j < len(insts) && j <= i+8; j++ {
-			if insts[j].Insn == nil {
-				break
-			}
-			n := insts[j].Insn.Mnemonic
-			if n == "throw.undefinedifholewithname" || n == "throw.undefinedifhole" {
-				if s := stringOperand(f, m, &insts[j]); s != "" {
-					if out != nil && out[idx] == s {
-						break
-					}
-					if extra == nil {
-						extra = map[uint8]string{}
-					}
-					extra[idx] = s
-				}
-				break
-			}
-			if n == "jmp" || n == "jnez" || n == "jeqz" || isReturn(n) {
-				break
-			}
+	if out == nil {
+		out = map[uint8]string{}
+	}
+	for idx, name := range collectModuleThrowNames(f, m, "ldexternalmodulevar") {
+		if out[idx] == "" {
+			out[idx] = name
 		}
 	}
-	if extra == nil {
-		return out
+	if len(out) == 0 {
+		return nil
 	}
-	merged := make(map[uint8]string, len(out)+len(extra))
-	maps.Copy(merged, out)
-	maps.Copy(merged, extra)
-	return merged
+	return out
 }
 
 func (d *dctx) emit(s Stmt) { d.stmts = append(d.stmts, s) }
@@ -435,12 +401,70 @@ func (d *dctx) setLet(name string, e Expr) {
 }
 
 func collectLocalModuleNames(f *abc.File, m *abc.Method) map[uint8]string {
+	var out map[uint8]string
 	if c := f.ClassAt(m.ClassID); c != nil {
 		if md := f.ModuleDataForClass(c); md != nil {
-			return md.LocalExportNames()
+			out = md.LocalExportNames()
 		}
 	}
-	return nil
+	if out == nil {
+		out = map[uint8]string{}
+	}
+	for idx, name := range collectModuleThrowNames(f, m, "ldlocalmodulevar") {
+		if out[idx] == "" {
+			out[idx] = name
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// collectModuleThrowNames recovers module/import slot names from the
+// throw.undefinedifholewithname guards that follow a module-variable load.
+// External import slots and local module slots are separate namespaces, so
+// each load kind scans only its own instruction.
+func collectModuleThrowNames(f *abc.File, m *abc.Method, mnemonic string) map[uint8]string {
+	var out map[uint8]string
+	insts := decodedInsts(m)
+	for i := range insts {
+		if insts[i].Insn == nil {
+			continue
+		}
+		if baseMnemonic(insts[i].Insn.Mnemonic) != mnemonic {
+			continue
+		}
+		var idx uint8
+		for _, v := range insts[i].Values {
+			if v.Kind == isa.Imm {
+				idx = uint8(v.U)
+				break
+			}
+		}
+		for j := i + 1; j < len(insts) && j <= i+8; j++ {
+			if insts[j].Insn == nil {
+				break
+			}
+			n := insts[j].Insn.Mnemonic
+			if n == "ldexternalmodulevar" || n == "ldlocalmodulevar" {
+				break
+			}
+			if n == "throw.undefinedifholewithname" || n == "throw.undefinedifhole" {
+				if s := stringOperand(f, m, &insts[j]); s != "" {
+					if out == nil {
+						out = map[uint8]string{}
+					}
+					out[idx] = s
+				}
+				break
+			}
+			if n == "jmp" || n == "jnez" || n == "jeqz" || isReturn(n) {
+				break
+			}
+		}
+	}
+	return out
 }
 
 func collectExportNames(f *abc.File, m *abc.Method) map[uint8]string {
