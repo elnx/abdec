@@ -28,6 +28,7 @@ func (d *dctx) seedOwnLexFrame(frameIdx, off int) {
 		return
 	}
 	frame := d.env.lex[frameIdx]
+	ownEnvIdx := frameIdx - 1
 	for slot := range frame {
 		if frame[slot] != nil {
 			continue
@@ -50,6 +51,18 @@ func (d *dctx) seedOwnLexFrame(frameIdx, off int) {
 		if !validIdent(name) || isReservedWord(name) || strings.HasPrefix(name, "$") ||
 			name == "this" || name == "args" || name == "arguments" {
 			continue
+		}
+		// A captured own slot whose raw name would collide with the method's
+		// fixed namespace is emitted under the same deterministic cell alias
+		// nested closures use, so they can bind to this cell directly instead
+		// of inventing an undeclared alias of their own.
+		if frameIdx > 0 && graph.isCapturedSlot(d.m.ID, off, slot) &&
+			(info.flags&lexNameGeneric != 0 || d.lexStaticNameCollides(name)) {
+			key := lexAliasKey{env: ownEnvIdx + 1, slot: slot}
+			name = lexAliasBase(info.name, key)
+			if !validIdent(name) || isReservedWord(name) || d.lexStaticNameCollides(name) {
+				continue
+			}
 		}
 		frame[slot] = varExpr(name)
 	}
@@ -167,4 +180,130 @@ func closureArgName(graph *closureGraph, m *abc.Method, arg int) (string, bool) 
 		return "", false
 	}
 	return graph.argNameFor(m.ID, arg)
+}
+
+// prepareLocalArrowsBeforeInlining reconstructs local arrow methods defined by
+// an enclosing method before lambda call-site inlining runs. A local arrow that
+// is reconstructed into its parent is carried along when the parent itself is
+// later inlined into a caller; otherwise that arrow stays behind as a
+// standalone method whose captured parent parameters are unbound.
+func prepareLocalArrowsBeforeInlining(f *abc.File, classes []*abc.Class, cache *methodCache) {
+	if f == nil || cache == nil || len(classes) == 0 {
+		return
+	}
+	var records []*abc.Class
+	methodInfo := map[*abc.Method]lambdaMethodInfo{}
+	var allMethods []*abc.Method
+	arkuiRec := map[*abc.Class]bool{}
+	for _, c := range classes {
+		if c == nil {
+			continue
+		}
+		records = append(records, c)
+		names := classMethodNamesCached(f, c)
+		arkuiRec[c] = arkuiClassInfoFor(f, c).Struct
+		for _, m := range c.Methods {
+			if m == nil {
+				continue
+			}
+			n, _ := names.lookup(m)
+			methodInfo[m] = lambdaMethodInfo{rec: c, name: n}
+			allMethods = append(allMethods, m)
+		}
+	}
+	resolveClosureOwnCells(f, records, cache)
+	globals := collectGroupGlobals(f, records, cache)
+	graph := buildLambdaCodeGraph(f, allMethods)
+	arkuiBuilder := map[*abc.Method]bool{}
+	for _, c := range records {
+		if !arkuiRec[c] {
+			continue
+		}
+		markArkUIComponentBuilders(f, c, cache, arkuiBuilder)
+	}
+	// ArkUI component-builder lambdas are consumed by page reconstruction and
+	// must keep their standalone shape; leave them entirely to that pass.
+	for _, c := range records {
+		if arkuiRec[c] {
+			return
+		}
+	}
+	// Only pre-reconstruct local arrows whose defining parent is itself a
+	// lambda-like method: those parents can be inlined into a caller, which
+	// would otherwise leave their children behind with unbound captures.
+	// Local arrows defined by ordinary methods are still reconstructed later
+	// by the normal post-inline pass.
+	var targets []*abc.Method
+	for _, m := range allMethods {
+		if m == nil || m.Code == nil || cache.inlined[m] {
+			continue
+		}
+		if !lambdaLikeMethod(m) {
+			continue
+		}
+		defs := graph.definers[m.ID]
+		if len(defs) != 1 || defs[0] == nil || defs[0] == m {
+			continue
+		}
+		if !lambdaLikeMethod(defs[0]) || !anonymousLambdaMethod(defs[0]) {
+			continue
+		}
+		if !methodHasUninitializedCaptureAlias(f, m, cache) {
+			continue
+		}
+		targets = append(targets, m)
+	}
+	if len(targets) == 0 {
+		return
+	}
+	reconstructLocalArrowsInGroup(f, records, methodInfo, targets, cache, globals, graph, arkuiRec, arkuiBuilder, false)
+	// Drop any target already suppressed by the named pass before the
+	// synthetic pass, which skips cache.inlined methods itself.
+	reconstructLocalArrowsInGroup(f, records, methodInfo, targets, cache, globals, graph, arkuiRec, arkuiBuilder, true)
+}
+
+// methodHasUninitializedCaptureAlias reports whether m reads a compiler
+// capture alias that is declared without any assignment. Reconstructing such
+// an arrow into its enclosing lambda is what preserves the binding that lambda
+// call-site inlining would otherwise drop.
+func methodHasUninitializedCaptureAlias(f *abc.File, m *abc.Method, cache *methodCache) bool {
+	if f == nil || m == nil || cache == nil {
+		return false
+	}
+	e := cache.get(f, m)
+	if e == nil || e.err != nil || e.res == nil {
+		return false
+	}
+	names := map[string]bool{}
+	for _, d := range e.res.Decls {
+		if strings.HasPrefix(d, "$capture_") || strings.HasPrefix(d, "$lex") {
+			names[d] = true
+		}
+	}
+	forEachStmt(e.res.Stmts, func(st Stmt) {
+		switch x := st.(type) {
+		case *Let:
+			if strings.HasPrefix(x.Name, "$capture_") || strings.HasPrefix(x.Name, "$lex") {
+				if x.Value != nil {
+					delete(names, x.Name)
+				} else if x.Decl {
+					names[x.Name] = true
+				}
+			}
+		case *Assign:
+			if v, ok := x.Target.(*Var); ok {
+				delete(names, v.Name)
+			}
+		}
+	})
+	if len(names) == 0 {
+		return false
+	}
+	refs := referencedNames(e.res.Stmts)
+	for name := range names {
+		if refs[name] {
+			return true
+		}
+	}
+	return false
 }

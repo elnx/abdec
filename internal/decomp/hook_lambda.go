@@ -6,6 +6,7 @@ import "github.com/elnx/abdec/internal/abc"
 // decompiled and before rendering starts. It is the integration point for
 // cross-method expression recovery such as lambda inlining.
 func prepareGroupRendering(f *abc.File, classes []*abc.Class, cache *methodCache) {
+	prepareLocalArrowsBeforeInlining(f, classes, cache)
 	inlineLambdasInGroup(f, classes, cache)
 	resolveGroupCaptures(f, classes, cache)
 	prepareGroupStaticInitializers(f, classes, cache)

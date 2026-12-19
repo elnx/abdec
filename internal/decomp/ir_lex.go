@@ -175,6 +175,7 @@ func prepareIRLex(d *dctx, c *cfg) (*irLexInfo, bool) {
 	r := d.lexResolver()
 	graph := d.closureGraph()
 	prefs := map[irLexCellKey]irLexPref{}
+	keyEnvIndex := map[int]int{}
 	var keys []irLexCellKey
 	seen := map[irLexCellKey]bool{}
 	noteKey := func(key irLexCellKey) {
@@ -228,6 +229,9 @@ func prepareIRLex(d *dctx, c *cfg) (*irLexInfo, bool) {
 			noteKey(key)
 			if key.own {
 				frameIdx := len(stack) - 1 - level
+				if _, exists := keyEnvIndex[key.id]; !exists {
+					keyEnvIndex[key.id] = frameIdx
+				}
 				if names := frameNames[key.id]; names != nil {
 					if name := names[slot]; name != "" && lexSourceName(name) {
 						record(key, irLexPref{rank: 100, name: name, declare: true})
@@ -264,7 +268,21 @@ func prepareIRLex(d *dctx, c *cfg) (*irLexInfo, bool) {
 				continue
 			}
 			info, ok := graph.ownSlotInfo(d.m.ID, key.id, key.slot)
-			if !ok || info.bad || info.name == "" || info.flags&(lexNameGeneric|lexNameWeak) != 0 {
+			if !ok || info.bad || info.name == "" || info.flags&lexNameWeak != 0 {
+				continue
+			}
+			if info.flags&lexNameGeneric != 0 {
+				// A generic argument stored into a captured own frame still
+				// needs a preserved cell so nested closures can bind to it.
+				if !graph.isCapturedSlot(d.m.ID, key.id, key.slot) || !isArgVarName(info.name) {
+					continue
+				}
+				frameIdx, ok := keyEnvIndex[key.id]
+				if !ok {
+					continue
+				}
+				name := r.alias(info.name, lexAliasKey{env: frameIdx, slot: key.slot})
+				prefs[key] = irLexPref{rank: 75, name: name, declare: true}
 				continue
 			}
 			if !lexSourceName(info.name) || strings.HasPrefix(info.name, "$") || info.name == "this" {

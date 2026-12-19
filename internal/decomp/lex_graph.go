@@ -33,7 +33,11 @@ type lexCaptureChain struct {
 type lexFrameOrigin struct {
 	method uint32
 	off    int
-	valid  bool
+	// env is the origin frame's own-environment stack index within its
+	// defining method (0 for the outermost own frame). It lets captured reads
+	// name the same cell the defining method renders.
+	env   int
+	valid bool
 }
 
 // lexSlotRef identifies a lexical slot by its defining frame rather than by
@@ -679,6 +683,8 @@ func (s *lexScan) scanMethod(dm *lexMethodCode) bool {
 		switch mn {
 		case "ldlexvar", "stlexvar":
 			needStacks = true
+		case "newlexenv", "newlexenvwithname":
+			needStacks = true
 		case "definefunc", "definemethod", "defineclasswithbuffer":
 			defTarget = definedMethod(s.f, m, in)
 			if defTarget != nil && s.members[defTarget.ID] {
@@ -718,13 +724,16 @@ func (s *lexScan) scanMethod(dm *lexMethodCode) bool {
 		switch mn {
 		case "newlexenv":
 			if frames[in.Offset] == nil {
-				frames[in.Offset] = &lexFrame{owner: m.ID, off: in.Offset, originValid: true}
+				fr := &lexFrame{owner: m.ID, off: in.Offset, env: -1, originValid: true}
+				fr.env = lexFrameEnvIndex(stacks, len(getBase()))
+				frames[in.Offset] = fr
 			}
 			acc, aliases = lexRegSym{}, nil
 		case "newlexenvwithname":
 			if frames[in.Offset] == nil {
 				fr := lexFrameOf(lexEnvNamesFor(s.f, m, in))
 				fr.owner, fr.off, fr.originValid = m.ID, in.Offset, true
+				fr.env = lexFrameEnvIndex(stacks, len(getBase()))
 				frames[in.Offset] = fr
 			}
 			acc, aliases = lexRegSym{}, nil
@@ -1095,6 +1104,7 @@ type lexFrame struct {
 	seen        map[int]bool
 	owner       uint32
 	off         int
+	env         int
 	originValid bool
 	argIdx      map[int]int
 	argBad      map[int]bool
@@ -1262,6 +1272,26 @@ func lexFrameName(stack []*lexFrame, level, slot int) string {
 	return stack[idx].slot(slot)
 }
 
+// lexFrameEnvIndex returns the common own-environment stack index of a newly
+// pushed frame across the reachable stack states, or -1 when the states
+// disagree. baseDepth is the number of captured chain frames below the
+// method's own frames.
+func lexFrameEnvIndex(stacks [][]*lexFrame, baseDepth int) int {
+	idx := -1
+	for _, stack := range stacks {
+		d := len(stack) - baseDepth
+		if d < 0 {
+			return -1
+		}
+		if idx < 0 {
+			idx = d
+		} else if idx != d {
+			return -1
+		}
+	}
+	return idx
+}
+
 // captureStack rebuilds a method's environment stack from its captured chain.
 // The stack is ordered outermost first, so level 0 is the last frame. A method
 // with no known captures still starts with one unknown frame.
@@ -1284,6 +1314,7 @@ func captureStack(chain *lexCaptureChain) []*lexFrame {
 		if level < len(chain.origins) && chain.origins[level].valid {
 			fr.owner = chain.origins[level].method
 			fr.off = chain.origins[level].off
+			fr.env = chain.origins[level].env
 			fr.originValid = true
 		}
 		stack[depth-1-level] = fr
@@ -1306,7 +1337,7 @@ func captureChain(stack []*lexFrame) *lexCaptureChain {
 	for level := range depth {
 		fr := stack[len(stack)-1-level]
 		chain.levels[level], chain.flags[level], chain.seen[level] = fr.snapshot()
-		chain.origins[level] = lexFrameOrigin{method: fr.owner, off: fr.off, valid: fr.originValid}
+		chain.origins[level] = lexFrameOrigin{method: fr.owner, off: fr.off, env: fr.env, valid: fr.originValid}
 	}
 	return chain
 }
@@ -1353,7 +1384,7 @@ func recordCaptureChain(graph *closureGraph, conflicts map[uint32]map[lexSlotKey
 		prev := cur.origins[level]
 		if !prev.valid {
 			cur.origins[level] = newOrigin
-		} else if prev.method != newOrigin.method || prev.off != newOrigin.off {
+		} else if prev.method != newOrigin.method || prev.off != newOrigin.off || prev.env != newOrigin.env {
 			// Two defining frames for the same level cannot be attributed.
 			cur.origins[level] = lexFrameOrigin{}
 		}

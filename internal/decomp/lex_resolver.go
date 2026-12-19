@@ -111,6 +111,64 @@ func (r *lexResolver) ownEnvBinding(slot int, in *isa.Inst) (lexBinding, bool) {
 	return lexBinding{}, false
 }
 
+// capturedOriginCellAlias returns the deterministic cell name the defining
+// method renders for the captured slot at the given chain level. Reusing that
+// own-cell alias lets a nested closure reference the defining cell directly
+// (and preserves writes to a mutable cell) instead of inventing a separate
+// level-keyed alias that no enclosing method declares.
+func (r *lexResolver) capturedOriginCellAlias(level, slot int, in *isa.Inst) (string, bool) {
+	if r == nil || r.d == nil || r.d.f == nil || r.d.m == nil || level < 0 {
+		return "", false
+	}
+	graph := r.d.closureGraph()
+	if graph == nil {
+		return "", false
+	}
+	chain := graph.captures[r.d.m.ID]
+	if chain == nil || level >= len(chain.levels) || level >= len(chain.origins) {
+		return "", false
+	}
+	origin := chain.origins[level]
+	if !origin.valid || origin.env < 0 {
+		return "", false
+	}
+	c := r.d.f.ClassAt(r.d.m.ClassID)
+	if c == nil {
+		return "", false
+	}
+	om := methodByIDIn(c, origin.method)
+	if om == nil || om.Code == nil {
+		return "", false
+	}
+	legacy := methodHasCapturedOwnLocals(r.d.f, om)
+	raw := chain.levels[level][slot]
+	rawGeneric := chain.isGeneric(level, slot)
+	touched := chain.seenAt(level, slot)
+	envIdx := origin.env
+	if legacy {
+		// Legacy env frames keep the captured base frame at index 0, so the
+		// method's own frames start at index 1.
+		envIdx++
+	}
+	key := lexAliasKey{env: envIdx, slot: slot}
+	if raw == "" {
+		if !touched || legacy {
+			return "", false
+		}
+		return fmt.Sprintf("$capture_value_e%ds%d", key.env, key.slot), true
+	}
+	if !lexSourceName(raw) || raw == "this" || raw == "args" || raw == "arguments" || strings.HasPrefix(raw, "$") {
+		return "", false
+	}
+	// The defining method only falls back to an alias when its own slot name
+	// collides with its fixed namespace or is a generic register origin.
+	// Otherwise the source name itself is visible at the call site.
+	if !rawGeneric && !methodStaticNameCollides(om, raw) {
+		return "", false
+	}
+	return lexAliasBase(raw, key), true
+}
+
 // resolveCaptureBinding performs one capture lookup for a concrete stack index.
 func (r *lexResolver) resolveCaptureBinding(idx, slot int, in *isa.Inst) (lexBinding, bool) {
 	raw := ""
@@ -179,6 +237,11 @@ func (r *lexResolver) resolveCaptureBinding(idx, slot int, in *isa.Inst) (lexBin
 		origin = raw
 	case raw != "":
 		origin = raw
+	}
+	if key.captured {
+		if cell, ok := r.capturedOriginCellAlias(key.level, slot, in); ok && r.aliasAvailable(cell) {
+			return lexBinding{name: cell, alias: true}, true
+		}
 	}
 	if origin == "" {
 		if key.captured && touched {
@@ -439,7 +502,15 @@ func (d *dctx) lexStaticNameCollides(name string) bool {
 	if d.m == nil || d.m.Code == nil {
 		return true
 	}
-	m := d.m
+	return methodStaticNameCollides(d.m, name)
+}
+
+// methodStaticNameCollides checks a method's fixed name space (register,
+// argument, source parameter and debug local names) without needing a dctx.
+func methodStaticNameCollides(m *abc.Method, name string) bool {
+	if m == nil || m.Code == nil {
+		return true
+	}
 	regs := m.Code.NumVRegs + m.Code.NumArgs
 	for r := range regs {
 		if regName(m, r) == name {

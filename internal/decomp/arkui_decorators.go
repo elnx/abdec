@@ -47,6 +47,7 @@ func arkuiClassInfoFor(f *abc.File, c *abc.Class) arkuiClassInfo {
 	if c == nil {
 		return arkuiClassInfo{}
 	}
+	moduleRecord := isModuleRecordClass(f, c)
 	base, componentBase, baseV2 := arkuiBase(f, c)
 	info := arkuiClassInfo{Name: c.Name, Base: base}
 	if c.AccessFlags&accessAbstract != 0 {
@@ -54,7 +55,7 @@ func arkuiClassInfoFor(f *abc.File, c *abc.Class) arkuiClassInfo {
 	}
 
 	used := map[string]int{}
-	var buildLike, lifecycle, hasEntry, hasV2Reset bool
+	var buildLike, lifecycle, hasEntry, hasInitialRender, hasV2Reset bool
 	var scanMethods []*abc.Method
 	for _, m := range c.Methods {
 		if m == nil {
@@ -64,6 +65,9 @@ func arkuiClassInfoFor(f *abc.File, c *abc.Class) arkuiClassInfo {
 		switch {
 		case name == "build" || name == "initialRender":
 			buildLike = true
+			if name == "initialRender" {
+				hasInitialRender = true
+			}
 			scanMethods = append(scanMethods, m)
 		case name == "aboutToAppear" || name == "onPageShow" ||
 			name == "aboutToDisappear" || name == "onPageHide":
@@ -76,6 +80,11 @@ func arkuiClassInfoFor(f *abc.File, c *abc.Class) arkuiClassInfo {
 		}
 	}
 
+	// A module record may hold a top-level @Builder function named build;
+	// only an initialRender method proves it also owns an ArkUI component.
+	if moduleRecord && !hasInitialRender {
+		return info
+	}
 	component := componentBase && buildLike
 	if !component && !componentBase && (buildLike || lifecycle) {
 		component = arkuiAnyMethodCalls(f, scanMethods, arkuiObserveComponentCall)
@@ -172,4 +181,27 @@ func writeArkUIDecorators(b *strings.Builder, info arkuiClassInfo) {
 	} else {
 		b.WriteString("@Component\n")
 	}
+}
+
+// isModuleRecordClass reports whether c is a compiler-generated module record
+// rather than a user class. Module records carry the moduleRecordIdx metadata
+// field; treating them as ArkUI structs would make a top-level @Builder
+// function named build look like a component build method.
+func isModuleRecordClass(f *abc.File, c *abc.Class) bool {
+	if c == nil {
+		return false
+	}
+	// Class-group views are shallow copies of the module record that keep its
+	// metadata fields; only the canonical record is not a user class.
+	if f != nil && c.ID != 0 {
+		if rec := f.ClassAt(c.ID); rec != nil && rec != c {
+			return false
+		}
+	}
+	for _, fl := range c.Fields {
+		if fl != nil && fl.Name == "moduleRecordIdx" {
+			return true
+		}
+	}
+	return false
 }
