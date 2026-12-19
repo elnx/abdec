@@ -266,6 +266,59 @@ func TestModuleVarsHoistsBindingAfterPerfGuard(t *testing.T) {
 	}
 }
 
+func TestModuleVarsPerfGuardWithMovesAndAuditScopeVisibility(t *testing.T) {
+	b, f, c := newPerfModuleFixture(t, false)
+	main := c.Methods[2]
+	scopeLit := b.literalID(scopeNamesLit(map[int]string{0: "TAG"}))
+	msg := b.stringID("HelloManagerCaller")
+	// Condition and guard body carry register-transport moves around the
+	// perf tracer load, matching large modules compiled by newer compilers.
+	guard := modConcat(
+		modLdUndefined(), modSta(1), modMov(5, 1),
+		modLdExternalModuleVar(0), modSta(1), modMov(6, 1),
+		modLdObjByIndex(5154), modSta(1), modMov(6, 1),
+		modMov(1, 5), modStrictNotEq(1),
+	)
+	jumpOff := len(guard)
+	guard = append(guard, 0x4f, 0)
+	body := modConcat(modLda(6), modCallRange(4, 3), modLdUndefined(), modRet())
+	target := len(guard) + len(body)
+	guard[jumpOff+1] = byte(target - jumpOff)
+	code := modConcat(
+		modNewLexWithName(1, scopeLit),
+		guard,
+		body,
+		modAssign(modLdaStr(msg), 0),
+		modRetUndefined(),
+	)
+	main.Code.Bytes = code
+	main.Code.CodeSize = uint32(len(code))
+	main.Code.NumVRegs = 8
+
+	decls, _ := moduleInitialDecls(f, c, main)
+	found := false
+	for _, d := range decls {
+		if d.name == "TAG" && exprString(d.value) == `"HelloManagerCaller"` {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("TAG was not recovered through perf guard with moves: %+v", decls)
+	}
+	scope := newAuditScope(f, []*abc.Class{c}, nil, nil)
+	if !scope.has("TAG") {
+		t.Fatal("audit scope omitted recovered module variable TAG")
+	}
+	res := &Result{Stmts: []Stmt{&ExprStmt{Value: &Arrow{
+		Params: []string{"p0"},
+		Body:   []Stmt{&ExprStmt{Value: varExpr("TAG")}},
+	}}}}
+	counts, warnings, _ := renderAuditTest(t, auditTestMethod("probe"), res, scope)
+	if counts.FreeIdentifier != 0 {
+		t.Fatalf("recovered module binding unresolved in nested method: %+v", warnings)
+	}
+}
+
 func TestModuleVarsUserConditionalGuardStillBlocksHoist(t *testing.T) {
 	b, f, c := newPerfModuleFixture(t, true)
 	main := c.Methods[2]

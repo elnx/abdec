@@ -225,6 +225,10 @@ func TestAuditFreeIdentifiersAndGlobals(t *testing.T) {
 			&ExprStmt{Value: &Call{Callee: varExpr("vp2px"), Args: []Expr{intExpr(10)}}},
 			&ExprStmt{Value: &Call{Callee: varExpr("px2vp"), Args: []Expr{intExpr(10)}}},
 			&ExprStmt{Value: &Prop{Obj: varExpr("EllipsisMode"), Name: "END"}},
+			&ExprStmt{Value: &Prop{Obj: varExpr("RouteType"), Name: "Push"}},
+			&ExprStmt{Value: &Prop{Obj: varExpr("PlaybackSpeed"), Name: "Normal"}},
+			&ExprStmt{Value: &Call{Callee: varExpr("px2lpx"), Args: []Expr{intExpr(10)}}},
+			&ExprStmt{Value: &Call{Callee: &Prop{Obj: varExpr("msCrypto"), Name: "getRandomValues"}}},
 			&ExprStmt{Value: &Call{Callee: varExpr("y3386")}},
 			&Return{},
 		}}

@@ -62,6 +62,10 @@ type modVarDecl struct {
 type modVarValue struct {
 	expr Expr
 	typ  string
+	// funcRef marks a function reference produced by definefunc. It is a
+	// valid expression for object literals and call arguments, but a module
+	// binding initialized directly from it is not a recovered constant.
+	funcRef bool
 }
 
 type modVarSlotState struct {
@@ -150,9 +154,6 @@ func moduleVarsForFuncMain(f *abc.File, c *abc.Class, m *abc.Method) []*modVarDe
 func moduleVarsForFuncMainCompute(f *abc.File, c *abc.Class, m *abc.Method) []*modVarDecl {
 	decls, names := moduleInitialDecls(f, c, m)
 	extra := moduleLexCellDecls(f, c, m)
-	if len(decls) == 0 && len(extra) == 0 {
-		return nil
-	}
 	mutable := moduleMutableSlots(f, c, names, m)
 	moduleNames := moduleVarSlotNames(f, c)
 	mutableModule := moduleMutableModuleSlots(f, c, moduleNames, m)
@@ -183,7 +184,111 @@ func moduleVarsForFuncMainCompute(f *abc.File, c *abc.Class, m *abc.Method) []*m
 		}
 		decls = append(decls, d)
 	}
+	decls = appendModuleFallbackDecls(f, c, m, decls)
 	return decls
+}
+
+// appendModuleFallbackDecls adds declaration-only file-scope bindings for
+// recovered module lexical variables and module export slots whose concrete
+// initializer could not be reproduced. The initializer stays in func_main_0,
+// but the binding still exists at file scope so class methods, lambdas and the
+// module initializer resolve the same recovered name instead of leaving a free
+// identifier.
+func appendModuleFallbackDecls(f *abc.File, c *abc.Class, m *abc.Method, decls []*modVarDecl) []*modVarDecl {
+	if f == nil || c == nil || m == nil {
+		return decls
+	}
+	existing := make(map[string]bool, len(decls))
+	for _, d := range decls {
+		if d != nil && d.name != "" {
+			existing[d.name] = true
+		}
+	}
+	declared := moduleDeclaredNames(c)
+	importNames := map[string]bool{}
+	for _, name := range moduleImportSlotNames(f, c) {
+		if name != "" {
+			importNames[name] = true
+		}
+	}
+	referenced := moduleReferencedGuardNames(f, c)
+	add := func(d *modVarDecl) {
+		if d == nil || d.name == "" || !referenced[d.name] || existing[d.name] || declared[d.name] || importNames[d.name] {
+			return
+		}
+		existing[d.name] = true
+		decls = append(decls, d)
+	}
+	if off, ok := moduleLexFrameOffset(m); ok {
+		if graph := moduleClosureGraph(f, c); graph != nil {
+			var keys []lexOwnSlotKey
+			for key := range graph.ownSlots {
+				if key.method == m.ID && key.off == off {
+					keys = append(keys, key)
+				}
+			}
+			sort.Slice(keys, func(i, j int) bool { return keys[i].slot < keys[j].slot })
+			for _, key := range keys {
+				info := graph.ownSlots[key]
+				name := info.name
+				if info.bad || !info.seen || name == "" || !lexUsableName(name) ||
+					strings.HasPrefix(name, "$") || info.flags&lexNameGeneric != 0 {
+					continue
+				}
+				add(&modVarDecl{slot: key.slot, name: name, typ: "any", mutable: true, declOnly: true})
+			}
+		}
+	}
+	if names := moduleVarSlotNames(f, c); len(names) > 0 {
+		slots := map[int]bool{}
+		for _, in := range decodedInsts(m) {
+			if in.Insn == nil || baseMnemonic(in.Insn.Mnemonic) != "stmodulevar" {
+				continue
+			}
+			if imms := immsOf(&in); len(imms) > 0 {
+				slots[int(imms[0].U)] = true
+			}
+		}
+		ordered := make([]int, 0, len(slots))
+		for slot := range slots {
+			ordered = append(ordered, slot)
+		}
+		sort.Ints(ordered)
+		for _, slot := range ordered {
+			name := names[slot]
+			if name == "" || !lexUsableName(name) || strings.HasPrefix(name, "$") {
+				continue
+			}
+			add(&modVarDecl{slot: slot, name: name, typ: "any", mutable: true, moduleSlot: true, declOnly: true})
+		}
+	}
+	return decls
+}
+
+// moduleReferencedGuardNames returns every binding name carried by a
+// throw.undefinedifholewithname guard anywhere in the module record. Such a
+// guard is emitted by the compiler when another method reads a module binding,
+// so it proves the name is observable even when the initializer itself could
+// not be symbolically evaluated.
+func moduleReferencedGuardNames(f *abc.File, c *abc.Class) map[string]bool {
+	out := map[string]bool{}
+	if c == nil {
+		return out
+	}
+	for _, m := range c.Methods {
+		if m == nil || m.Code == nil || len(m.Code.Bytes) == 0 {
+			continue
+		}
+		for _, in := range decodedInsts(m) {
+			if in.Insn == nil || baseMnemonic(in.Insn.Mnemonic) != "throw.undefinedifholewithname" {
+				continue
+			}
+			if name, ok := moduleStringOperand(f, m, &in); ok && name != "" {
+				out[name] = true
+			}
+		}
+	}
+	return out
 }
 
 // moduleInitialDecls simulates the module setup in func_main_0 through its
@@ -302,7 +407,7 @@ func moduleInitialDecls(f *abc.File, c *abc.Class, m *abc.Method) ([]*modVarDecl
 		if st.blocked {
 			return
 		}
-		if conditional || val.expr == nil {
+		if conditional || val.expr == nil || val.funcRef {
 			st.blocked = true
 			return
 		}
@@ -509,6 +614,13 @@ func moduleInitialDecls(f *abc.File, c *abc.Class, m *abc.Method) ([]*modVarDecl
 				level, slot := int(imms[0].U), int(imms[1].U)
 				if idx := len(st.stack) - 1 - level; idx == 0 {
 					st.acc = loadSlotBinding(st, false, slot)
+				}
+			}
+		case "definefunc":
+			st.acc = modVarValue{}
+			if target := moduleInstructionMethod(f, m, in); target != nil {
+				if name := methodRefName(f, target); name != "" && validIdent(name) && !isReservedWord(name) {
+					st.acc = modVarValue{expr: varExpr(name), typ: "any", funcRef: true}
 				}
 			}
 		case "defineclasswithbuffer":
@@ -1041,7 +1153,7 @@ func moduleReplaceSimExpr(st *moduleSimState, oldExpr, newExpr Expr, typ string)
 }
 
 func moduleInvalidateSimExpr(st *moduleSimState, oldExpr Expr) {
-	if st == nil || oldExpr == nil {
+	if st == nil || oldExpr == nil || !moduleMutableLiteral(oldExpr) {
 		return
 	}
 	oldText := exprString(oldExpr)
@@ -1148,7 +1260,7 @@ func moduleValEqual(a, b modVarValue) bool {
 	if a.expr == nil || b.expr == nil {
 		return a.expr == nil && b.expr == nil
 	}
-	return a.typ == b.typ && exprString(a.expr) == exprString(b.expr)
+	return a.typ == b.typ && a.funcRef == b.funcRef && exprString(a.expr) == exprString(b.expr)
 }
 
 func joinModuleSimState(dst, src *moduleSimState) bool {
@@ -1214,7 +1326,7 @@ func modulePerfScaffolding(insts []isa.Inst, imports map[int]string) modulePerfS
 			}
 		}
 	}
-	for j := 6; j < len(insts); j++ {
+	for j := 1; j < len(insts); j++ {
 		in := &insts[j]
 		if in.Insn == nil || !in.Insn.Jump || !in.Insn.Cond {
 			continue
@@ -1222,60 +1334,18 @@ func modulePerfScaffolding(insts []isa.Inst, imports map[int]string) modulePerfS
 		if baseMnemonic(in.Insn.Mnemonic) != "jeqz" {
 			continue
 		}
-		undefIn := &insts[j-6]
-		staUndef := &insts[j-5]
-		ext := &insts[j-4]
-		loadIdx := &insts[j-3]
-		staTracer := &insts[j-2]
-		cmp := &insts[j-1]
-		if undefIn.Insn == nil || staUndef.Insn == nil || ext.Insn == nil ||
-			loadIdx.Insn == nil || staTracer.Insn == nil || cmp.Insn == nil {
-			continue
-		}
-		if mn := baseMnemonic(undefIn.Insn.Mnemonic); mn != "ldundefined" && mn != "lda.undefined" {
-			continue
-		}
-		if baseMnemonic(staUndef.Insn.Mnemonic) != "sta" {
-			continue
-		}
-		undefRegs := regsOf(staUndef)
-		if len(undefRegs) != 1 {
-			continue
-		}
-		undefinedReg := undefRegs[0]
-		if baseMnemonic(ext.Insn.Mnemonic) != "ldexternalmodulevar" {
-			continue
-		}
-		extImms := immsOf(ext)
-		if len(extImms) == 0 || imports[int(extImms[0].U)] != "$perfTracers" {
-			continue
-		}
-		if baseMnemonic(loadIdx.Insn.Mnemonic) != "ldobjbyindex" {
-			continue
-		}
-		if baseMnemonic(staTracer.Insn.Mnemonic) != "sta" {
-			continue
-		}
-		tracerRegs := regsOf(staTracer)
-		if len(tracerRegs) != 1 {
-			continue
-		}
-		tracerReg := tracerRegs[0]
-		if baseMnemonic(cmp.Insn.Mnemonic) != "strictnoteq" {
-			continue
-		}
-		cmpRegs := regsOf(cmp)
-		if len(cmpRegs) != 1 || cmpRegs[0] != undefinedReg {
+		startIdx, tracerRegs, ok := modulePerfGuardCondition(insts, j, imports)
+		if !ok {
 			continue
 		}
 		targetIdx, ok := idxAt[in.Target]
 		if !ok || targetIdx <= j+1 {
 			continue
 		}
-		if !modulePerfGuardBody(insts, j+1, targetIdx, tracerReg) {
+		if !modulePerfGuardBody(insts, j+1, targetIdx, tracerRegs) {
 			continue
 		}
-		markIgnored(j-6, j)
+		markIgnored(startIdx, j)
 		markIgnored(j+1, targetIdx-1)
 		if out.skipFallthrough == nil {
 			out.skipFallthrough = map[int]bool{}
@@ -1285,12 +1355,141 @@ func modulePerfScaffolding(insts []isa.Inst, imports map[int]string) modulePerfS
 	return out
 }
 
-// modulePerfGuardBody verifies that the fallthrough arm of a perf tracer
-// guard only calls the tracer (with the module arguments and optional
-// $perfTraceStates helper) and optionally returns undefined.
-func modulePerfGuardBody(insts []isa.Inst, start, end int, tracerReg uint32) bool {
+// modulePerfGuardCondition matches `undefined !== $perfTracers[idx]` ending in
+// a `strictnoteq` + `jeqz`, allowing register-transport moves between the
+// logical operations. The compiler's register allocator inserts `mov`
+// shuffles into the condition and guard body in large modules, so matching
+// only the dense six-instruction form misses those guards and turns every
+// later module store into a conditional one.
+func modulePerfGuardCondition(insts []isa.Inst, jumpIdx int, imports map[int]string) (int, map[uint32]bool, bool) {
+	strictIdx := jumpIdx - 1
+	for strictIdx >= 0 && insts[strictIdx].Insn != nil {
+		mn := baseMnemonic(insts[strictIdx].Insn.Mnemonic)
+		if mn == "nop" {
+			strictIdx--
+			continue
+		}
+		if mn == "strictnoteq" {
+			break
+		}
+		return 0, nil, false
+	}
+	if strictIdx < 0 || insts[strictIdx].Insn == nil || baseMnemonic(insts[strictIdx].Insn.Mnemonic) != "strictnoteq" {
+		return 0, nil, false
+	}
+	// Walk back over the condition's transport instructions until the
+	// `undefined` load that starts it. Each candidate start is simulated
+	// forward to prove the comparison operands, so a later `undefined` load in
+	// unrelated code cannot satisfy the shape.
+	const maxWindow = 32
+	lo := max(0, strictIdx-maxWindow)
+	for start := strictIdx - 1; start >= lo; start-- {
+		if insts[start].Insn == nil {
+			continue
+		}
+		mn := baseMnemonic(insts[start].Insn.Mnemonic)
+		if mn != "ldundefined" && mn != "lda.undefined" {
+			continue
+		}
+		tags, acc, ok := modulePerfConditionTags(insts, start, strictIdx, imports)
+		if !ok {
+			continue
+		}
+		strictRegs := regsOf(&insts[strictIdx])
+		if len(strictRegs) != 1 {
+			continue
+		}
+		regTag := tags[strictRegs[0]]
+		if !((acc == "tracer" && regTag == "undef") || (acc == "undef" && regTag == "tracer")) {
+			continue
+		}
+		tracerRegs := map[uint32]bool{}
+		for r, tag := range tags {
+			if tag == "tracer" {
+				tracerRegs[r] = true
+			}
+		}
+		if len(tracerRegs) == 0 {
+			continue
+		}
+		return start, tracerRegs, true
+	}
+	return 0, nil, false
+}
+
+// modulePerfConditionTags simulates the register values of a perf tracer
+// condition window. start is the leading undefined load and end is the
+// strictnoteq index (exclusive). Only straight-line register transport,
+// import/tracer loads, and one property-index load are accepted.
+func modulePerfConditionTags(insts []isa.Inst, start, end int, imports map[int]string) (map[uint32]string, string, bool) {
+	tags := map[uint32]string{}
+	acc := ""
+	sawTracerLoad := false
+	for i := start; i < end; i++ {
+		in := &insts[i]
+		if in.Insn == nil {
+			return nil, "", false
+		}
+		mn := baseMnemonic(in.Insn.Mnemonic)
+		regs := regsOf(in)
+		switch mn {
+		case "nop":
+		case "ldundefined", "lda.undefined":
+			acc = "undef"
+		case "ldexternalmodulevar":
+			imms := immsOf(in)
+			if len(imms) == 0 || imports[int(imms[0].U)] != "$perfTracers" {
+				return nil, "", false
+			}
+			acc = "tracers"
+		case "ldobjbyindex":
+			if acc != "tracers" {
+				return nil, "", false
+			}
+			acc = "tracer"
+			sawTracerLoad = true
+		case "sta":
+			if len(regs) != 1 {
+				return nil, "", false
+			}
+			if acc == "" {
+				delete(tags, regs[0])
+			} else {
+				tags[regs[0]] = acc
+			}
+		case "lda":
+			if len(regs) != 1 {
+				return nil, "", false
+			}
+			acc = tags[regs[0]]
+		case "mov":
+			if len(regs) != 2 {
+				return nil, "", false
+			}
+			if tag := tags[regs[1]]; tag == "" {
+				delete(tags, regs[0])
+			} else {
+				tags[regs[0]] = tag
+			}
+		default:
+			return nil, "", false
+		}
+	}
+	return tags, acc, sawTracerLoad
+}
+
+// modulePerfGuardBody verifies that the guard arm only loads the tracer
+// callee, calls it with the module arguments (and optional $perfTraceStates
+// helper), and optionally returns undefined. Register moves may appear around
+// the call; the tracer value is tracked through them so unrelated calls are
+// rejected.
+func modulePerfGuardBody(insts []isa.Inst, start, end int, tracerRegs map[uint32]bool) bool {
+	tags := map[uint32]string{}
+	for r := range tracerRegs {
+		tags[r] = "tracer"
+	}
+	acc := ""
 	sawCall := false
-	calleeIsTracer := false
 	sawReturn := false
 	for i := start; i < end; i++ {
 		in := &insts[i]
@@ -1298,6 +1497,7 @@ func modulePerfGuardBody(insts []isa.Inst, start, end int, tracerReg uint32) boo
 			return false
 		}
 		mn := baseMnemonic(in.Insn.Mnemonic)
+		regs := regsOf(in)
 		if sawReturn {
 			if mn == "nop" {
 				continue
@@ -1307,24 +1507,35 @@ func modulePerfGuardBody(insts []isa.Inst, start, end int, tracerReg uint32) boo
 		switch mn {
 		case "nop":
 		case "mov":
-			if sawCall {
+			if len(regs) != 2 || sawCall {
 				return false
+			}
+			if tag := tags[regs[1]]; tag == "" {
+				delete(tags, regs[0])
+			} else {
+				tags[regs[0]] = tag
+			}
+		case "sta":
+			if len(regs) != 1 || sawCall {
+				return false
+			}
+			if acc == "" {
+				delete(tags, regs[0])
+			} else {
+				tags[regs[0]] = acc
 			}
 		case "lda":
-			if sawCall {
-				return false
-			}
-			regs := regsOf(in)
 			if len(regs) != 1 {
 				return false
 			}
-			calleeIsTracer = regs[0] == tracerReg
+			acc = tags[regs[0]]
 		case "ldundefined", "lda.undefined":
 			if !sawCall {
 				return false
 			}
+			acc = "undef"
 		case "callrange":
-			if sawCall || !calleeIsTracer {
+			if sawCall || acc != "tracer" {
 				return false
 			}
 			imms := immsOf(in)
@@ -1342,11 +1553,7 @@ func modulePerfGuardBody(insts []isa.Inst, start, end int, tracerReg uint32) boo
 			}
 			sawCall = true
 		case "callargs3":
-			if sawCall || !calleeIsTracer {
-				return false
-			}
-			regs := regsOf(in)
-			if len(regs) != 3 {
+			if sawCall || acc != "tracer" || len(regs) != 3 {
 				return false
 			}
 			sawCall = true
@@ -1745,6 +1952,9 @@ func moduleDeclaredNames(c *abc.Class) map[string]bool {
 			continue
 		}
 		info := parseModuleMethod(m)
+		if name := moduleConstructorClassName(m.Name); name != "" {
+			out[name] = true
+		}
 		switch info.kind {
 		case moduleMethodEnum:
 			if info.ctorName != "" {

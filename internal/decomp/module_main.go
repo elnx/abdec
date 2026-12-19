@@ -315,6 +315,10 @@ func cleanupModuleMainStmts(f *abc.File, c *abc.Class, m *abc.Method, cache *met
 	}
 	ctx := newModuleMainContext(f, c, m, cache)
 	out, changed := ctx.stripModuleMainStatements(f, c, stmts)
+	if rewrote, ok := rewriteModuleSlotLocalAssigns(f, c, m, out); ok {
+		changed = true
+		out = rewrote
+	}
 	if stmtsMentionPerfResourceRef(out) {
 		out = unwrapPerfResourceRefStmts(out)
 		changed = true
@@ -330,6 +334,87 @@ func cleanupModuleMainStmts(f *abc.File, c *abc.Class, m *abc.Method, cache *met
 	// signature no longer falls back to a variadic args list.
 	e.rewrite = nil
 	e.types = nil
+}
+
+// rewriteModuleSlotLocalAssigns targets declaration-only module bindings at
+// their file-scope let instead of the exports object, matching methods that
+// read the recovered local name. Assignments for bindings with a recovered
+// value were already dropped as represented by the module declaration.
+func rewriteModuleSlotLocalAssigns(f *abc.File, c *abc.Class, m *abc.Method, stmts []Stmt) ([]Stmt, bool) {
+	names := map[string]bool{}
+	for _, d := range moduleVarsForFuncMain(f, c, m) {
+		if d != nil && d.moduleSlot && d.declOnly && d.name != "" {
+			names[d.name] = true
+		}
+	}
+	if len(names) == 0 {
+		return stmts, false
+	}
+	changed := false
+	var walk func([]Stmt) []Stmt
+	walk = func(list []Stmt) []Stmt {
+		for _, s := range list {
+			switch x := s.(type) {
+			case *Assign:
+				if x == nil {
+					continue
+				}
+				prop, ok := x.Target.(*Prop)
+				if !ok || prop == nil || prop.Name == "" || !names[prop.Name] {
+					continue
+				}
+				if obj, ok := prop.Obj.(*Var); !ok || obj == nil || obj.Name != "exports" {
+					continue
+				}
+				x.Target = varExpr(prop.Name)
+				changed = true
+			case *If:
+				if x == nil {
+					continue
+				}
+				x.Then = walk(x.Then)
+				x.Else = walk(x.Else)
+			case *While:
+				if x != nil {
+					x.Body = walk(x.Body)
+				}
+			case *DoWhile:
+				if x != nil {
+					x.Body = walk(x.Body)
+				}
+			case *For:
+				if x == nil {
+					continue
+				}
+				x.Init = walk(x.Init)
+				x.Post = walk(x.Post)
+				x.Body = walk(x.Body)
+			case *ForOf:
+				if x != nil {
+					x.Body = walk(x.Body)
+				}
+			case *Switch:
+				if x == nil {
+					continue
+				}
+				for i := range x.Cases {
+					x.Cases[i].Body = walk(x.Cases[i].Body)
+				}
+			case *Try:
+				if x == nil {
+					continue
+				}
+				x.Body = walk(x.Body)
+				for i := range x.Catches {
+					x.Catches[i].Body = walk(x.Catches[i].Body)
+				}
+				x.Finally = walk(x.Finally)
+			}
+		}
+		return list
+	}
+	walk(stmts)
+	return stmts, changed
 }
 
 type moduleMainPendingTemp struct {

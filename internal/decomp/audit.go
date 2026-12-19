@@ -559,10 +559,11 @@ var knownGlobalNames = map[string]bool{
 	"VideoController": true, "TextAreaController": true, "SearchController": true,
 	"TabsController": true, "RenderingContextSettings": true,
 	// ArkUI global helper functions and runtime-only names.
-	"vp2px": true, "px2vp": true, "fp2px": true, "lpx2px": true,
+	"vp2px": true, "px2vp": true, "fp2px": true, "lpx2px": true, "px2lpx": true,
 	"focusControl": true, "canIUse": true, "makeBuilderParameterProxy": true,
 	"__Common__": true, "ObservedObject": true, "__getResourceId__": true,
-	"Context": true,
+	"Context": true, "NavigationBuilderRegister": true, "__Recycle__": true,
+	"msCrypto": true,
 
 	// ArkUI event, layout, transition, gesture and web enums.
 	"EllipsisMode": true, "WordBreak": true, "TransitionEffect": true,
@@ -585,6 +586,24 @@ var knownGlobalNames = map[string]bool{
 	"ModalTransition": true, "RenderFit": true, "ControlSize": true, "LineCapStyle": true,
 	"TextDecorationStyle": true, "TextAreaType": true, "TextResponseType": true,
 	"DataOperationType": true, "TagType": true, "DismissReason": true, "BarPosition": true,
+	// Additional ArkUI ambient enums and classes observed without imports.
+	"RouteType": true, "CacheMode": true, "ResponseType": true, "PlaybackSpeed": true,
+	"LineJoinStyle": true, "ImageAnimator": true, "TextStyle": true, "PanGestureHandler": true,
+	"SourceTool": true, "MutableStyledString": true, "PixelRoundCalcPolicy": true,
+	"ImageRotateOrientation": true, "CheckBoxShape": true, "SaveIconStyle": true,
+	"StyledStringKey": true, "DotIndicator": true, "LineBreakStrategy": true,
+	"SheetType": true, "AccessibilityActionInterceptResult": true, "Repeat": true,
+	"SaveDescription": true, "FileSelectorMode": true, "SeekMode": true,
+	"TextSpanType": true, "KeyType": true, "BarMode": true, "HoverEffect": true,
+	"AccessibilityAction": true, "AnimationStatus": true, "NavigationTitleMode": true,
+	"DialogButtonStyle": true, "BackgroundColorStyle": true,
+	"ScrollSnapAnimationSpeed": true, "SheetMode": true, "LocalizedAlignment": true,
+	"ClickEffectLevel": true, "PasteButton": true, "MenuAlignType": true,
+	"TransitionType": true, "RepeatMode": true, "ProgressStatus": true,
+	"DialogButtonDirection": true, "ImageBitmap": true, "LongPressGestureHandler": true,
+	"NativeEmbedStatus": true, "BadgePosition": true, "TextSelectableMode": true,
+	"ScrollSource": true, "StyledString": true, "PasteDescription": true,
+	"MessageLevel": true,
 }
 
 type auditAnalyzer struct {
