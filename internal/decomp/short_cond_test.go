@@ -96,6 +96,34 @@ func TestShortCondThreeTestChainStaysNormal(t *testing.T) {
 	}
 }
 
+func TestShortCondSecondTestWritesDoNotLeak(t *testing.T) {
+	// if (v0 && f()) { v3 = 1; } else { v3 = 2; } return v3;
+	// The second test writes v4 from a side-effecting call. Its register write
+	// belongs to the condition only and must not be materialized before the
+	// branch (which would duplicate f()).
+	blocks := [][]isa.Inst{
+		{shortCondLda(0), shortCondTruth("callruntime.isfalse"), shortCondJump("jnez", 3)},
+		{shortCondLda(2), shortCondSta(4), shortCondLda(4), shortCondTruth("callruntime.isfalse"), shortCondJump("jnez", 3)},
+		{shortCondLdai(1), shortCondSta(3), shortCondJmp(4)},
+		{shortCondLdai(2), shortCondSta(3), shortCondJmp(4)},
+		{shortCondLda(3), shortCondReturn()},
+	}
+	d := shortCondTestContext(t, blocks, [][]int{{3, 1}, {3, 2}, {4}, {4}, {}})
+	d.env.reg[2] = &Call{Callee: varExpr("f")}
+	d.emitRange(0, len(blocks), nil)
+
+	got := StmtsToString(d.stmts)
+	if !strings.Contains(got, "if (v0 && f())") {
+		t.Fatalf("missing short-circuit condition:\n%s", got)
+	}
+	if n := strings.Count(got, "f()"); n != 1 {
+		t.Fatalf("second-test side effect was duplicated (%d):\n%s", n, got)
+	}
+	if strings.Contains(got, "v4") {
+		t.Fatalf("second-test temporary leaked:\n%s", got)
+	}
+}
+
 func TestShortCondJoinIfElse(t *testing.T) {
 	// if (v0 && v1) { v3 = 1; } else { v3 = 2; } return v3;
 	insts := [][]isa.Inst{

@@ -97,7 +97,12 @@ func (d *dctx) recoverShortCircuitCond(i, hi int, lp *loop, last isa.Inst) (int,
 	if !ok {
 		return 0, false
 	}
-	test2, _, ok := probe.shortCondOperand(b2, false)
+	// The second test only runs when the first does not short-circuit. Its
+	// register writes are part of that conditional test expression and must
+	// not leak into the post-condition environment or branch base state.
+	probe2 := probe
+	probe2.env = probe.env.clone()
+	test2, _, ok := probe2.shortCondOperand(b2, false)
 	if !ok {
 		return 0, false
 	}
@@ -301,8 +306,8 @@ func (d *dctx) shortCondOperand(b *block, allowStmts bool) (shortCondTest, []Stm
 
 // emitShortCondJoin emits a two-outcome If whose branches meet at join.
 func (d *dctx) emitShortCondJoin(cond Expr, trueBlk, falseBlk, join, i int, trueSet, falseSet map[int]bool) int {
-	lo := min4(i+1, trueBlk, falseBlk, join)
-	hii := max4(i+1, trueBlk, falseBlk, join)
+	lo := min(trueBlk, min(falseBlk, join))
+	hii := max(join, max(trueBlk, falseBlk))
 	regs := d.cfg.writtenRegs(lo, hii)
 	d.materialize(regs)
 	accName := fmt.Sprintf("$acc%d", d.tempN)
