@@ -4,6 +4,7 @@ import (
 	"maps"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/elnx/abdec/internal/abc"
@@ -305,6 +306,15 @@ func localArrowParentEnv(parent *abc.Method, pe *methodEntry, pw bodyRewrite, an
 				continue
 			}
 			rendered := renameBinding(raw, pw.renames)
+			if strings.HasPrefix(rendered, "$capture_") || strings.HasPrefix(rendered, "$lex") {
+				// Captured cell bindings owned by the parent are real visible
+				// bindings; keep them so a child capture resolves to the same
+				// cell instead of dropping through to a raw hidden argument.
+				if _, exists := env.target[rendered]; !exists && !env.ambiguous[rendered] {
+					env.target[rendered] = raw
+				}
+				continue
+			}
 			env.add(raw, rendered)
 		}
 	}
@@ -322,7 +332,7 @@ type localArrowPlan struct {
 func reconstructLocalArrowsInGroup(f *abc.File, records []*abc.Class, methodInfo map[*abc.Method]lambdaMethodInfo,
 	allMethods []*abc.Method, cache *methodCache, globals map[string]bool,
 	graph *lambdaCodeGraph, arkuiRec map[*abc.Class]bool, arkuiBuilder map[*abc.Method]bool,
-	syntheticOnly bool) {
+	syntheticOnly, includeAll bool) {
 	if f == nil || cache == nil || len(allMethods) == 0 {
 		return
 	}
@@ -349,7 +359,7 @@ func reconstructLocalArrowsInGroup(f *abc.File, records []*abc.Class, methodInfo
 		if !validIdent(name) || isReservedWord(name) || name == "this" {
 			continue
 		}
-		if syntheticOnly != strings.HasPrefix(name, "$") {
+		if !includeAll && syntheticOnly != strings.HasPrefix(name, "$") {
 			continue
 		}
 		parent, ok := localArrowParentOf(f, m, info, methodInfo, allMethods, cache, graph)
@@ -524,7 +534,7 @@ func reconstructLocalArrowsInGroup(f *abc.File, records []*abc.Class, methodInfo
 	})
 	for _, pg := range pgs {
 		list := groups[pg.parent]
-		processLocalArrowGroup(f, pg.parent, list, methodInfo, cache, globals, arkuiRec)
+		processLocalArrowGroup(f, pg.parent, list, methodInfo, cache, globals, arkuiRec, graph)
 	}
 }
 
@@ -618,7 +628,7 @@ func localArrowParentOf(f *abc.File, m *abc.Method, info lambdaMethodInfo, metho
 }
 
 func processLocalArrowGroup(f *abc.File, parent *abc.Method, list []*localArrowCand,
-	methodInfo map[*abc.Method]lambdaMethodInfo, cache *methodCache, globals map[string]bool, arkuiRec map[*abc.Class]bool) {
+	methodInfo map[*abc.Method]lambdaMethodInfo, cache *methodCache, globals map[string]bool, arkuiRec map[*abc.Class]bool, graph *lambdaCodeGraph) {
 	pe := cache.get(f, parent)
 	if pe == nil || pe.err != nil || pe.res == nil || len(pe.res.Stmts) == 0 {
 		return
@@ -659,7 +669,7 @@ func processLocalArrowGroup(f *abc.File, parent *abc.Method, list []*localArrowC
 		if le == nil || le.err != nil || le.res == nil {
 			continue
 		}
-		p, ok := buildLocalArrowPlan(f, parent, pe, pw, parentHasThis, env, analysis, siblings, c.m, le, c, globals, cache)
+		p, ok := buildLocalArrowPlan(f, parent, pe, pw, parentHasThis, env, analysis, siblings, c.m, le, c, globals, cache, graph)
 		if !ok {
 			continue
 		}
@@ -745,9 +755,189 @@ func localArrowNameCollides(name string, analysis *parentScopeAnalysis, env *loc
 	return false
 }
 
+// shadowedAncestorCapture reports whether lm's free name is actually captured
+// from an ancestor frame even though parent has an own binding with the same
+// spelling. That happens when a lifted child resolves a captured slot to its
+// parent method's raw register name while the parent's own parameter uses the
+// same register name after renaming. It returns the parent's capture-cell
+// binding for that ancestor slot, or a derived origin-cell alias when the
+// parent sits directly inside that origin and the cell is materialized there.
+func shadowedAncestorCapture(f *abc.File, parent, lm *abc.Method, name string,
+	pe *methodEntry, analysis *parentScopeAnalysis, env *localNameEnv, cache *methodCache, graph *lambdaCodeGraph) (cell string, shadowed, ok bool) {
+	if f == nil || parent == nil || lm == nil || pe == nil || pe.res == nil || name == "" || strings.HasPrefix(name, "$") {
+		return "", false, false
+	}
+	parentBinds := callerRawArgBinding(parent, name) || isMethodArgName(parent, name)
+	if !parentBinds && analysis != nil && len(analysis.bindingScopes[name]) > 0 {
+		parentBinds = true
+	}
+	if !parentBinds && env != nil {
+		if _, exists := env.target[name]; exists {
+			parentBinds = true
+		}
+	}
+	if !parentBinds {
+		return "", false, false
+	}
+	closure := methodClosureGraph(f, lm)
+	if closure == nil {
+		return "", false, false
+	}
+	chain := closure.captures[lm.ID]
+	if chain == nil {
+		return "", false, false
+	}
+	for level := range chain.levels {
+		for slot, n := range chain.levels[level] {
+			if n != name {
+				continue
+			}
+			var origin lexFrameOrigin
+			if level < len(chain.origins) {
+				origin = chain.origins[level]
+			}
+			if !origin.valid || origin.method == parent.ID {
+				return "", false, false
+			}
+			// Find the parent's own capture-cell binding for that ancestor slot.
+			var candidates []string
+			addCandidate := func(b string) {
+				if !strings.HasPrefix(b, "$capture_") && !strings.HasPrefix(b, "$lex") {
+					return
+				}
+				src, ok := decodeCaptureAliasRaw(b)
+				if !ok || src != name {
+					return
+				}
+				if slices.Contains(candidates, b) {
+					return
+				}
+				candidates = append(candidates, b)
+			}
+			for b := range analysis.bindingScopes {
+				addCandidate(b)
+			}
+			for _, b := range pe.res.Decls {
+				addCandidate(b)
+			}
+			for _, b := range candidates {
+				if _, _, cs, ok := parseCaptureAliasKey(b); ok && cs == slot {
+					return b, true, true
+				}
+			}
+			if len(candidates) == 1 {
+				return candidates[0], true, true
+			}
+			if len(candidates) > 1 {
+				return "", true, false
+			}
+			// No parent cell exists for this ancestor slot. When parent is
+			// directly defined by the origin method, bind a collision-free alias
+			// there so the reconstructed arrow references the ancestor value
+			// instead of the parent's same-spelled parameter.
+			if cache == nil || graph == nil {
+				return "", true, false
+			}
+			var pdefs []*abc.Method
+			pdefs = graph.definers[parent.ID]
+			if len(pdefs) != 1 || pdefs[0] == nil || pdefs[0].ID != origin.method {
+				return "", true, false
+			}
+			om := methodByIDIn(f.ClassAt(parent.ClassID), origin.method)
+			if om == nil {
+				return "", true, false
+			}
+			contained := isMethodArgName(om, name)
+			if contained {
+				i, _ := argIndex(name, int(om.Code.NumArgs))
+				contained = i >= hiddenArgCount(om, int(om.Code.NumArgs))
+			}
+			oe := cache.get(f, om)
+			if oe == nil || oe.res == nil {
+				return "", true, false
+			}
+			if !contained && !methodEntryHasBinding(oe, name) {
+				return "", true, false
+			}
+			if alias, ok := ensureOuterAliasBinding(oe, name); ok {
+				return alias, true, true
+			}
+			return "", true, false
+		}
+	}
+	return "", false, false
+}
+
+// methodEntryHasBinding reports whether name is declared or assigned at the
+// top level of e's statement tree.
+func methodEntryHasBinding(e *methodEntry, name string) bool {
+	if e == nil || e.res == nil || name == "" {
+		return false
+	}
+	if slices.Contains(e.res.Decls, name) {
+		return true
+	}
+	for _, st := range e.res.Stmts {
+		switch x := st.(type) {
+		case *Let:
+			if x.Name == name {
+				return true
+			}
+		case *Assign:
+			if v, ok := x.Target.(*Var); ok && v.Name == name {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ensureOuterAliasBinding adds a top-level alias in origin initialized from
+// name, or reuses one already initialized from it, so a descendant arrow can
+// refer to the ancestor binding without colliding with a parent parameter.
+func ensureOuterAliasBinding(oe *methodEntry, name string) (string, bool) {
+	if oe == nil || oe.res == nil || name == "" {
+		return "", false
+	}
+	base := "outer_capture_" + lexAliasToken(name)
+	initFrom := func(alias string) bool {
+		for _, st := range oe.res.Stmts {
+			l, ok := st.(*Let)
+			if !ok || l.Name != alias {
+				continue
+			}
+			if v, ok := l.Value.(*Var); ok && v.Name == name {
+				return true
+			}
+		}
+		return false
+	}
+	for n := range 1000 {
+		alias := base
+		if n > 0 {
+			alias = base + "_" + strconv.Itoa(n+1)
+		}
+		if !validIdent(alias) || isReservedWord(alias) {
+			continue
+		}
+		if methodEntryHasBinding(oe, alias) {
+			if initFrom(alias) {
+				return alias, true
+			}
+			continue
+		}
+		oe.res.Stmts = append([]Stmt{&Let{Name: alias, Value: varExpr(name), Decl: true}}, oe.res.Stmts...)
+		oe.rewrite = nil
+		oe.types = nil
+		oe.invalidateNormalized()
+		return alias, true
+	}
+	return "", false
+}
+
 func buildLocalArrowPlan(f *abc.File, parent *abc.Method, pe *methodEntry, pw bodyRewrite,
 	parentHasThis bool, env *localNameEnv, analysis *parentScopeAnalysis, siblings map[string]bool,
-	lm *abc.Method, le *methodEntry, cand *localArrowCand, globals map[string]bool, cache *methodCache) (*localArrowPlan, bool) {
+	lm *abc.Method, le *methodEntry, cand *localArrowCand, globals map[string]bool, cache *methodCache, graph *lambdaCodeGraph) (*localArrowPlan, bool) {
 	if lm == nil || lm.Code == nil || le == nil || le.res == nil {
 		return nil, false
 	}
@@ -1002,6 +1192,19 @@ func buildLocalArrowPlan(f *abc.File, parent *abc.Method, pe *methodEntry, pw bo
 				sub[fname] = raw
 			}
 			required[raw] = true
+			hasLocalRef = true
+			continue
+		}
+		if cell, shadowed, resolved := shadowedAncestorCapture(f, parent, lm, fname, pe, analysis, env, cache, graph); shadowed {
+			if !resolved || boundFlat[fname] || boundFlat[cell] || containsString(params, cell) {
+				return nil, false
+			}
+			if cell != fname {
+				sub[fname] = cell
+			}
+			if analysis != nil && len(analysis.bindingScopes[cell]) > 0 {
+				required[cell] = true
+			}
 			hasLocalRef = true
 			continue
 		}

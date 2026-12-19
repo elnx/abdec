@@ -244,8 +244,8 @@ func inlineLambdasInGroup(f *abc.File, classes []*abc.Class, cache *methodCache)
 	// reflect any nested callbacks that were already inlined, then suppress the
 	// standalone methods. Named arrows go first so anonymous lambdas can depend
 	// on a reconstructed named binding.
-	reconstructLocalArrowsInGroup(f, records, methodInfo, allMethods, cache, globals, graph, arkuiRec, arkuiBuilder, false)
-	reconstructLocalArrowsInGroup(f, records, methodInfo, allMethods, cache, globals, graph, arkuiRec, arkuiBuilder, true)
+	reconstructLocalArrowsInGroup(f, records, methodInfo, allMethods, cache, globals, graph, arkuiRec, arkuiBuilder, false, false)
+	reconstructLocalArrowsInGroup(f, records, methodInfo, allMethods, cache, globals, graph, arkuiRec, arkuiBuilder, true, false)
 }
 
 // anonymousLambdaMethod recognizes compiler-emitted anonymous arrow methods by

@@ -222,37 +222,57 @@ func prepareLocalArrowsBeforeInlining(f *abc.File, classes []*abc.Class, cache *
 		}
 		markArkUIComponentBuilders(f, c, cache, arkuiBuilder)
 	}
-	// ArkUI component-builder lambdas are consumed by page reconstruction and
-	// must keep their standalone shape; leave them entirely to that pass.
-	for _, c := range records {
-		if arkuiRec[c] {
-			return
-		}
-	}
-	// Only pre-reconstruct local arrows whose defining parent is itself a
-	// lambda-like method: those parents can be inlined into a caller, which
-	// would otherwise leave their children behind with unbound captures.
-	// Local arrows defined by ordinary methods are still reconstructed later
-	// by the normal post-inline pass.
+	// Only pre-reconstruct local arrows whose defining parent is an anonymous
+	// lambda that will itself be inlined at its call site: that parent's AST is
+	// copied into its caller, so a child left behind would become an orphan with
+	// unbound captures. Local arrows defined by ordinary or non-inlined methods
+	// are still reconstructed later by the normal post-inline pass. ArkUI
+	// component-builder lambdas are consumed by page reconstruction and must
+	// keep their standalone shape, so skip them while still reconstructing
+	// callbacks of other lambdas in the same struct.
 	var targets []*abc.Method
 	for _, m := range allMethods {
-		if m == nil || m.Code == nil || cache.inlined[m] {
+		if m == nil || m.Code == nil || cache.inlined[m] || arkuiBuilder[m] {
 			continue
 		}
 		if !lambdaLikeMethod(m) {
+			continue
+		}
+		info, ok := methodInfo[m]
+		if !ok || info.name == "" || methodNameSkipped(m) {
+			continue
+		}
+		if arkuiRec[info.rec] && (info.name == "build" || info.name == "initialRender") {
 			continue
 		}
 		defs := graph.definers[m.ID]
 		if len(defs) != 1 || defs[0] == nil || defs[0] == m {
 			continue
 		}
-		if !lambdaLikeMethod(defs[0]) || !anonymousLambdaMethod(defs[0]) {
+		parent := defs[0]
+		if !lambdaLikeMethod(parent) || !anonymousLambdaMethod(parent) || arkuiBuilder[parent] || methodNameSkipped(parent) {
 			continue
 		}
-		if !methodHasUninitializedCaptureAlias(f, m, cache) {
+		pinfo, ok := methodInfo[parent]
+		if !ok || pinfo.name == "" || pinfo.name == "build" || pinfo.name == "initialRender" {
 			continue
 		}
-		if lambdaInlinesAtCallSite(f, defs[0], m, methodInfo[m].name, cache) {
+		// Only the AST copy of an inlined parent leaves its children behind.
+		pdefs := graph.definers[parent.ID]
+		if len(pdefs) != 1 || pdefs[0] == nil || pdefs[0] == parent || pdefs[0] == m {
+			continue
+		}
+		if !lambdaInlinesAtCallSite(f, pdefs[0], parent, pinfo.name, cache) {
+			continue
+		}
+		if ginfo, ok := methodInfo[pdefs[0]]; ok && arkuiRec[ginfo.rec] &&
+			(ginfo.name == "initialRender" || ginfo.name == "build") {
+			continue
+		}
+		if lambdaInlinesAtCallSite(f, parent, m, info.name, cache) {
+			continue
+		}
+		if !localArrowCapturesOuter(f, m, cache) {
 			continue
 		}
 		targets = append(targets, m)
@@ -260,14 +280,52 @@ func prepareLocalArrowsBeforeInlining(f *abc.File, classes []*abc.Class, cache *
 	if len(targets) == 0 {
 		return
 	}
+	// A reconstructed target may itself define local arrows that capture the
+	// same enclosing bindings. They must be reconstructed into the target
+	// before its body is copied to its own parent, recursively.
+	targetSet := map[*abc.Method]bool{}
+	for _, m := range targets {
+		targetSet[m] = true
+	}
+	for changed := true; changed; {
+		changed = false
+		for _, m := range allMethods {
+			if m == nil || m.Code == nil || cache.inlined[m] || targetSet[m] || arkuiBuilder[m] {
+				continue
+			}
+			if !lambdaLikeMethod(m) || methodNameSkipped(m) || m.IsConstructor() {
+				continue
+			}
+			info, ok := methodInfo[m]
+			if !ok || info.name == "" || !validIdent(info.name) || isReservedWord(info.name) || info.name == "this" {
+				continue
+			}
+			if arkuiRec[info.rec] && (arkuiBuilder[m] || info.name == "build" || info.name == "initialRender") {
+				continue
+			}
+			defs := graph.definers[m.ID]
+			if len(defs) != 1 || defs[0] == nil || defs[0] == m || !targetSet[defs[0]] {
+				continue
+			}
+			parent := defs[0]
+			if lambdaInlinesAtCallSite(f, parent, m, info.name, cache) {
+				continue
+			}
+			if !localArrowCapturesOuter(f, m, cache) {
+				continue
+			}
+			targets = append(targets, m)
+			targetSet[m] = true
+			changed = true
+		}
+	}
 	// Inline call-site callbacks inside a pre-reconstructed parent before its
 	// statements are copied into the parent method; otherwise replacing the
 	// parent AST later cannot reach the already-copied arrow body.
 	inlineChildLambdasForTargets(f, records, methodInfo, allMethods, targets, cache, globals, graph, arkuiRec, arkuiBuilder)
-	reconstructLocalArrowsInGroup(f, records, methodInfo, targets, cache, globals, graph, arkuiRec, arkuiBuilder, false)
-	// Drop any target already suppressed by the named pass before the
-	// synthetic pass, which skips cache.inlined methods itself.
-	reconstructLocalArrowsInGroup(f, records, methodInfo, targets, cache, globals, graph, arkuiRec, arkuiBuilder, true)
+	// Process named and synthetic arrows in one depth-ordered pass so nested
+	// children are materialized before an outer target copies its body.
+	reconstructLocalArrowsInGroup(f, records, methodInfo, targets, cache, globals, graph, arkuiRec, arkuiBuilder, false, true)
 }
 
 // methodHasUninitializedCaptureAlias reports whether m reads a compiler
@@ -335,6 +393,47 @@ func lambdaInlinesAtCallSite(f *abc.File, parent, child *abc.Method, name string
 	st := &lambdaScanState{target: name, w: w}
 	scanCallerStmtsTargets(pe.res.Stmts, map[string]string{}, w, map[string]*lambdaScanState{name: st})
 	return len(st.occ) == 1 && !st.occ[0].unsafe && st.occ[0].directArg
+}
+
+// localArrowCapturesOuter reports whether m reads a captured binding from its
+// enclosing method chain (or still carries an uninitialized capture alias), so
+// reconstructing it into an inlined parent is required to preserve the
+// binding. A self-contained named lambda stays standalone.
+func localArrowCapturesOuter(f *abc.File, m *abc.Method, cache *methodCache) bool {
+	if f == nil || m == nil || cache == nil {
+		return false
+	}
+	if methodHasUninitializedCaptureAlias(f, m, cache) {
+		return true
+	}
+	e := cache.get(f, m)
+	if e == nil || e.err != nil || e.res == nil {
+		return false
+	}
+	var args []string
+	if m.Code != nil {
+		for i := 0; i < int(m.Code.NumArgs); i++ {
+			args = append(args, argVarName(i))
+		}
+	}
+	free, _, ok := analyzeLambdaFreeNames(e.res.Stmts, args, e.res.Decls)
+	if !ok || len(free) == 0 {
+		return false
+	}
+	graph := methodClosureGraph(f, m)
+	if graph == nil {
+		return false
+	}
+	captured := graph.capturedNames(m.ID)
+	for name := range free {
+		if name == "this" || name == "arguments" || name == "args" {
+			continue
+		}
+		if captured[name] {
+			return true
+		}
+	}
+	return false
 }
 
 func inlineChildLambdasForTargets(f *abc.File, records []*abc.Class, methodInfo map[*abc.Method]lambdaMethodInfo,
