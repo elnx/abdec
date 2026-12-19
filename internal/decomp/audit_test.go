@@ -218,6 +218,21 @@ func TestAuditFreeIdentifiersAndGlobals(t *testing.T) {
 			t.Fatalf("counts=%+v warnings=%+v", counts, warnings)
 		}
 	})
+
+	t.Run("ambient ArkUI globals stay classified and user names still warn", func(t *testing.T) {
+		res := &Result{Stmts: []Stmt{
+			&ExprStmt{Value: &Call{Callee: &Prop{Obj: varExpr("If"), Name: "create"}}},
+			&ExprStmt{Value: &Call{Callee: varExpr("vp2px"), Args: []Expr{intExpr(10)}}},
+			&ExprStmt{Value: &Call{Callee: varExpr("px2vp"), Args: []Expr{intExpr(10)}}},
+			&ExprStmt{Value: &Prop{Obj: varExpr("EllipsisMode"), Name: "END"}},
+			&ExprStmt{Value: &Call{Callee: varExpr("y3386")}},
+			&Return{},
+		}}
+		counts, warnings, _ := renderAuditTest(t, auditTestMethod("probe"), res, nil)
+		if counts.FreeIdentifier != 1 || len(warnings) != 1 || !strings.Contains(warnings[0].Detail, "y3386") {
+			t.Fatalf("counts=%+v warnings=%+v", counts, warnings)
+		}
+	})
 }
 
 func TestAuditSuspiciousConditions(t *testing.T) {

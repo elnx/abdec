@@ -964,3 +964,46 @@ func TestLambdaInlineAllowsAmbientGlobalReference(t *testing.T) {
 		t.Fatalf("inlined lambda definition was not suppressed:\n%s", out)
 	}
 }
+
+func TestLambdaInlineGroupMarkerAndRawArgCapture(t *testing.T) {
+	fx := newLambdaFixture(t, "#~@0>#run", "#~@0=@0*#", 4, 3,
+		[]Stmt{callStmt("register", varExpr("$lambda")), &Return{}},
+		[]Stmt{&Return{Value: &Bin{Op: "+", L: varExpr("a3"), R: intExpr(1)}}},
+		nil,
+	)
+	fx.c.Methods[0].DebugInfo = argDebug("value")
+	prepareGroupRendering(fx.f, []*abc.Class{fx.c}, fx.cache)
+	if !fx.cache.inlined[fx.c.Methods[1]] {
+		t.Fatalf("group-marker lambda was not inlined:\n%s", renderLambdaFixture(fx))
+	}
+	out := renderLambdaFixture(fx)
+	if !strings.Contains(out, "register(() => value + 1)") {
+		t.Fatalf("raw caller argument capture was not passed through:\n%s", out)
+	}
+	if strings.Contains(out, "$lambda(") {
+		t.Fatalf("inlined group-marker lambda definition leaked:\n%s", out)
+	}
+}
+
+func TestLambdaInlineGotoStaysLocal(t *testing.T) {
+	fx := newLambdaFixture(t, "#~@0>#run", "$lambda", 4, 3,
+		[]Stmt{callStmt("register", varExpr("$lambda")), &Return{}},
+		[]Stmt{
+			&Goto{Name: "$L1"},
+			&Label{Name: "$L1"},
+			&Return{Value: intExpr(1)},
+		},
+		nil,
+	)
+	prepareGroupRendering(fx.f, []*abc.Class{fx.c}, fx.cache)
+	if !fx.cache.inlined[fx.c.Methods[1]] {
+		t.Fatalf("goto-containing lambda was not inlined:\n%s", renderLambdaFixture(fx))
+	}
+	out := renderLambdaFixture(fx)
+	if !strings.Contains(out, "register(() => {") || !strings.Contains(out, "goto $L1;") {
+		t.Fatalf("inlined goto body missing:\n%s", out)
+	}
+	if strings.Contains(out, "$lambda(") {
+		t.Fatalf("inlined goto lambda definition leaked:\n%s", out)
+	}
+}

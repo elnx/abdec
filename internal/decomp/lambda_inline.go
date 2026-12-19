@@ -157,9 +157,6 @@ func inlineLambdasInGroup(f *abc.File, classes []*abc.Class, cache *methodCache)
 			nameCount[info.name]++
 		}
 	}
-	// Reconstruct named local arrows before inlining anonymous callbacks so a
-	// callback that calls a local arrow sees its binding in the parent AST.
-	reconstructLocalArrowsInGroup(f, records, methodInfo, allMethods, cache, globals, graph, arkuiRec, arkuiBuilder)
 	// Inline nested callbacks before the lambdas that define them. A lambda
 	// defined inside another lambda has a greater nesting depth; once the
 	// outer lambda is copied into its caller, later changes to the inner
@@ -239,7 +236,12 @@ func inlineLambdasInGroup(f *abc.File, classes []*abc.Class, cache *methodCache)
 			tryInlineLambda(f, cands[idx], records, methodInfo, allMethods, cache, globals, graph, nameCount, arkuiRec, refsCache, batch)
 		}
 	}
-
+	// Reconstruct local arrows after call-site inlining so their lifted bodies
+	// reflect any nested callbacks that were already inlined, then suppress the
+	// standalone methods. Named arrows go first so anonymous lambdas can depend
+	// on a reconstructed named binding.
+	reconstructLocalArrowsInGroup(f, records, methodInfo, allMethods, cache, globals, graph, arkuiRec, arkuiBuilder, false)
+	reconstructLocalArrowsInGroup(f, records, methodInfo, allMethods, cache, globals, graph, arkuiRec, arkuiBuilder, true)
 }
 
 // anonymousLambdaMethod recognizes compiler-emitted anonymous arrow methods by
@@ -275,7 +277,21 @@ func anonymousLambdaMethod(m *abc.Method) bool {
 			return false
 		}
 		tail := rest[j:]
-		if strings.HasPrefix(tail, "=#") || strings.HasPrefix(tail, "=") {
+		if strings.HasPrefix(tail, "=@") {
+			// A group lambda/field initializer marker (`#~@0=@0*#`) is an
+			// anonymous arrow method too; nested class group markers still
+			// belong to their own group.
+			inner := tail[2:]
+			k := 0
+			for k < len(inner) && isModuleHex(inner[k]) {
+				k++
+			}
+			if k == 0 || k >= len(inner) || inner[k] != '*' || strings.Contains(tail, "~@") {
+				return false
+			}
+			return true
+		}
+		if strings.HasPrefix(tail, "=") {
 			return false
 		}
 		if !(strings.HasPrefix(tail, ">@") || strings.HasPrefix(tail, "<@")) {
@@ -291,6 +307,10 @@ func anonymousLambdaMethod(m *abc.Method) bool {
 // lambdaNestingDepth counts how many lambda methods define m through the
 // definition graph. Methods defined by ordinary class/function methods have
 // depth one, so deeper nested callbacks are inlined first.
+func lambdaLikeMethod(m *abc.Method) bool {
+	return methodIsLambda(m) || (m != nil && strings.Contains(m.Name, "=@"))
+}
+
 func lambdaNestingDepth(graph *lambdaCodeGraph, m *abc.Method, memo map[*abc.Method]int, visiting map[*abc.Method]bool) int {
 	if m == nil {
 		return 0
@@ -306,7 +326,7 @@ func lambdaNestingDepth(graph *lambdaCodeGraph, m *abc.Method, memo map[*abc.Met
 	if graph != nil && graph.hasCode {
 		if defs := graph.definers[m.ID]; len(defs) == 1 && defs[0] != nil && defs[0] != m {
 			parent := defs[0]
-			if methodIsLambda(parent) {
+			if lambdaLikeMethod(parent) {
 				depth = lambdaNestingDepth(graph, parent, memo, visiting) + 1
 			}
 		}
@@ -445,7 +465,7 @@ func collectGroupGlobals(f *abc.File, records []*abc.Class, cache *methodCache) 
 			if m == nil || m.Code == nil {
 				continue
 			}
-			if n, ok := names.lookup(m); ok && n != "" && validIdent(n) && !strings.HasPrefix(n, "$") && !isReservedWord(n) {
+			if n, ok := names.lookup(m); ok && n != "" && validIdent(n) && !isReservedWord(n) {
 				globals[n] = true
 			}
 		}
@@ -610,7 +630,7 @@ func tryInlineLambda(f *abc.File, cand lambdaCandidate, records []*abc.Class,
 		// ArkUI component-builder lambdas may inline a user handler callback as
 		// an attribute value; only the page's build/initialRender scaffolding
 		// itself is off limits, and builder lambdas are never candidates.
-		if info.name == "initialRender" || info.name == "build" {
+		if (info.name == "initialRender" || info.name == "build") && arkuiRec[info.rec] {
 			return
 		}
 	}
@@ -737,7 +757,7 @@ func callerUsesThis(m *abc.Method, e *methodEntry, w bodyRewrite) bool {
 	// A non-top-level lambda closes over its defining class instance's this
 	// even when its own body never mentions it (for example an ArkUI builder
 	// lambda that only receives handler references).
-	if methodIsLambda(m) && !strings.Contains(m.Name, "<@") {
+	if lambdaLikeMethod(m) && !strings.Contains(m.Name, "<@") {
 		return true
 	}
 	for _, to := range w.renames {
@@ -779,7 +799,7 @@ func callerRootBindings(f *abc.File, m *abc.Method, e *methodEntry, w bodyRewrit
 		}
 	}
 	for _, d := range e.res.Decls {
-		if d == "" || isArgVarName(d) || w.aliases[d] {
+		if d == "" || isMethodArgName(m, d) || w.aliases[d] {
 			continue
 		}
 		if rendered := renameBinding(d, w.renames); rendered != "" && rendered != "this" {
@@ -795,6 +815,31 @@ func callerRootBindings(f *abc.File, m *abc.Method, e *methodEntry, w bodyRewrit
 		}
 	}
 	return env, true
+}
+
+// callerRawArgBinding reports whether name is one of the caller's user
+// argument registers. A nested lambda may capture the raw aN register; leaving
+// it untouched is safe because the caller's own render/inline rewrite renames
+// or binds that argument in the same namespace.
+func callerRawArgBinding(caller *abc.Method, name string) bool {
+	if caller == nil || caller.Code == nil || !isArgVarName(name) {
+		return false
+	}
+	n := int(caller.Code.NumArgs)
+	i, ok := argIndex(name, n)
+	return ok && i >= hiddenArgCount(caller, n)
+}
+
+// isMethodArgName reports whether name is one of m's actual argument
+// registers. A local variable can legitimately render as a7178 even though
+// isArgVarName matches it syntactically; only indexes below NumArgs are
+// arguments.
+func isMethodArgName(m *abc.Method, name string) bool {
+	if m == nil || m.Code == nil || name == "" {
+		return false
+	}
+	_, ok := argIndex(name, int(m.Code.NumArgs))
+	return ok
 }
 
 func methodArgNames(m *abc.Method) []string {
@@ -1264,7 +1309,7 @@ func lambdaHasUnsupported(stmts []Stmt) bool {
 	bad := false
 	forEachStmt(stmts, func(s Stmt) {
 		switch s.(type) {
-		case *RawStmt, *Label, *Goto:
+		case *RawStmt:
 			bad = true
 		}
 	})
@@ -1972,6 +2017,12 @@ func buildInlinedArrow(f *abc.File, caller *abc.Method, ce *methodEntry, w bodyR
 					return nil, false
 				}
 				sub[name] = raw
+			}
+			continue
+		}
+		if callerRawArgBinding(caller, name) {
+			if boundFlat[name] || containsString(params, name) {
+				return nil, false
 			}
 			continue
 		}
@@ -3097,10 +3148,30 @@ func resolveCaptureCellTarget(name string, f *abc.File, c *abc.Class, m *abc.Met
 	if !usableCaptureBindingName(src) || bound[src] {
 		return ""
 	}
+	captured, level, slot, keyOK := parseCaptureAliasKey(name)
+	if keyOK && captured {
+		chain := captureChainFor(getClosure(), m)
+		if chain != nil && level >= 0 && level < len(chain.levels) {
+			// The closure graph, not a possibly crossed hole guard, is the
+			// authority for which captured slot an alias stands for. In
+			// particular a receiver slot captured from the enclosing method
+			// must render as this instead of a colliding module name.
+			raw := chain.levels[level][slot]
+			if raw == "this" || raw == "a2" {
+				if instance {
+					return "this"
+				}
+				return ""
+			}
+			if raw != "" && raw != src && !chain.isGeneric(level, slot) && !chain.isWeak(level, slot) &&
+				usableCaptureBindingName(raw) && !bound[raw] {
+				return raw
+			}
+		}
+	}
 	if globals[src] {
 		return src
 	}
-	captured, level, slot, keyOK := parseCaptureAliasKey(name)
 	if !keyOK || !captured {
 		return ""
 	}

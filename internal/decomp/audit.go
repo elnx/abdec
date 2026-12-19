@@ -520,6 +520,43 @@ var knownGlobalNames = map[string]bool{
 	"getUINodeInstance": true, "updateStateVars": true, "resetStateVarsOnReuse": true,
 	"initialRender": true, "rerender": true, "getEntryName": true, "sendEventByElmtId": true,
 	"NativeViewPartialUpdate": true, "stateMgmt": true,
+
+	// ArkUI ambient components, helpers and controllers available without an
+	// import in generated page/component modules.
+	"If": true, "QRCode": true, "Video": true, "SaveButton": true,
+	"ContainerSpan": true, "WrappedBuilder": true, "WithTheme": true,
+	"WebResourceResponse": true, "NavPathStack": true,
+	"XComponentController": true, "TextInputController": true, "TextController": true,
+	"ListScroller": true, "SwiperController": true, "RichEditorController": true,
+	"VideoController": true, "TextAreaController": true, "SearchController": true,
+	"TabsController": true, "RenderingContextSettings": true,
+	// ArkUI global helper functions and runtime-only names.
+	"vp2px": true, "px2vp": true, "fp2px": true, "lpx2px": true,
+	"focusControl": true, "canIUse": true, "makeBuilderParameterProxy": true,
+	"__Common__": true, "ObservedObject": true, "__getResourceId__": true,
+	"Context": true,
+
+	// ArkUI event, layout, transition, gesture and web enums.
+	"EllipsisMode": true, "WordBreak": true, "TransitionEffect": true,
+	"ButtonType": true, "LaunchMode": true, "DialogAlignment": true,
+	"InputType": true, "EnterKeyType": true, "SafeAreaType": true, "SafeAreaEdge": true,
+	"NodeContainer": true, "TransitionEdge": true, "Placement": true,
+	"GradientDirection": true, "CopyOptions": true, "XComponentType": true,
+	"NavigationOperation": true, "NavigationMode": true, "NavDestinationMode": true,
+	"StickyStyle": true, "ThemeColorMode": true, "AccessibilityRoleType": true,
+	"ToggleType": true, "ListItemAlign": true, "ImageSpanAlignment": true,
+	"LayoutPolicy": true, "ButtonStyleMode": true, "CancelButtonStyle": true,
+	"GesturePriority": true, "GestureControl": true, "GestureJudgeResult": true,
+	"PanDirection": true, "PanGestureOptions": true, "SwipeEdgeEffect": true,
+	"SwipeActionState": true, "ShadowType": true, "BlendApplyType": true, "BlendMode": true,
+	"ImageSize": true, "ProgressType": true, "TextMenuItemId": true,
+	"AdaptiveColor": true, "SliderChangeMode": true, "SliderStyle": true,
+	"ScrollSnapAlign": true, "SaveButtonOnClickResult": true, "MixedMode": true,
+	"WebDarkMode": true, "WebKeyboardAvoidMode": true, "KeyboardAvoidMode": true,
+	"PageTransition": true, "PageTransitionEnter": true, "PageTransitionExit": true,
+	"ModalTransition": true, "RenderFit": true, "ControlSize": true, "LineCapStyle": true,
+	"TextDecorationStyle": true, "TextAreaType": true, "TextResponseType": true,
+	"DataOperationType": true, "TagType": true, "DismissReason": true, "BarPosition": true,
 }
 
 type auditAnalyzer struct {

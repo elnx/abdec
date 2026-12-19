@@ -71,7 +71,7 @@ func newLocalArrowAnalysis(pe *methodEntry, parent *abc.Method, pw bodyRewrite) 
 	}
 	if pe != nil && pe.res != nil {
 		for _, d := range pe.res.Decls {
-			if d == "" || isArgVarName(d) || pw.aliases[d] || strings.HasPrefix(d, "$capture_") {
+			if d == "" || isMethodArgName(parent, d) || pw.aliases[d] || strings.HasPrefix(d, "$capture_") {
 				continue
 			}
 			a.bindScope(root, d)
@@ -293,7 +293,7 @@ func localArrowParentEnv(parent *abc.Method, pe *methodEntry, pw bodyRewrite, an
 	}
 	if pe != nil && pe.res != nil {
 		for _, d := range pe.res.Decls {
-			if d == "" || isArgVarName(d) || pw.aliases[d] || strings.HasPrefix(d, "$capture_") {
+			if d == "" || isMethodArgName(parent, d) || pw.aliases[d] || strings.HasPrefix(d, "$capture_") {
 				continue
 			}
 			env.add(d, renameBinding(d, pw.renames))
@@ -301,7 +301,7 @@ func localArrowParentEnv(parent *abc.Method, pe *methodEntry, pw bodyRewrite, an
 	}
 	if analysis != nil {
 		for raw := range analysis.bindingScopes {
-			if isArgVarName(raw) {
+			if isMethodArgName(parent, raw) {
 				continue
 			}
 			rendered := renameBinding(raw, pw.renames)
@@ -321,7 +321,8 @@ type localArrowPlan struct {
 
 func reconstructLocalArrowsInGroup(f *abc.File, records []*abc.Class, methodInfo map[*abc.Method]lambdaMethodInfo,
 	allMethods []*abc.Method, cache *methodCache, globals map[string]bool,
-	graph *lambdaCodeGraph, arkuiRec map[*abc.Class]bool, arkuiBuilder map[*abc.Method]bool) {
+	graph *lambdaCodeGraph, arkuiRec map[*abc.Class]bool, arkuiBuilder map[*abc.Method]bool,
+	syntheticOnly bool) {
 	if f == nil || cache == nil || len(allMethods) == 0 {
 		return
 	}
@@ -341,19 +342,22 @@ func reconstructLocalArrowsInGroup(f *abc.File, records []*abc.Class, methodInfo
 		if arkuiRec[info.rec] && (arkuiBuilder[m] || info.name == "build" || info.name == "initialRender") {
 			continue
 		}
-		if !methodIsLambda(m) {
+		if !lambdaLikeMethod(m) {
 			continue
 		}
 		name := info.name
-		if !validIdent(name) || isReservedWord(name) || name == "this" || isArgVarName(name) || strings.HasPrefix(name, "$") {
+		if !validIdent(name) || isReservedWord(name) || name == "this" {
+			continue
+		}
+		if syntheticOnly != strings.HasPrefix(name, "$") {
 			continue
 		}
 		parent, ok := localArrowParentOf(f, m, info, methodInfo, allMethods, cache, graph)
-		if !ok || parent == m {
+		if !ok || parent == m || isMethodArgName(parent, name) {
 			continue
 		}
 		if pinfo, ok := methodInfo[parent]; !ok || pinfo.name == "" || methodNameSkipped(parent) ||
-			isTopLevelModuleMethod(parent) && !methodIsLambda(parent) {
+			isTopLevelModuleMethod(parent) && !lambdaLikeMethod(parent) {
 			// Named functions at module scope stay standalone; their nested
 			// function expressions are not local arrows of a class or closure
 			// method. Top-level lambda bodies (Promise executors) still get
@@ -377,6 +381,74 @@ func reconstructLocalArrowsInGroup(f *abc.File, records []*abc.Class, methodInfo
 	}
 	if len(cands) == 0 {
 		return
+	}
+	// A synthetic lambda name that another method still references cannot be
+	// moved into its parent as a local arrow: suppressing the standalone
+	// definition would leave the other method with a dangling identifier.
+	candNames := map[string]bool{}
+	for _, c := range cands {
+		if strings.HasPrefix(c.name, "$") {
+			candNames[c.name] = true
+		}
+	}
+	if len(candNames) > 0 {
+		type localArrowNS struct {
+			rec   *abc.Class
+			group string
+		}
+		nsOf := func(m *abc.Method) localArrowNS {
+			var rec *abc.Class
+			if info, ok := methodInfo[m]; ok {
+				rec = info.rec
+			}
+			return localArrowNS{rec: rec, group: parseModuleMethod(m).groupKey}
+		}
+		otherRef := map[localArrowNS]map[string]map[*abc.Method]bool{}
+		for _, m := range allMethods {
+			if m == nil {
+				continue
+			}
+			e := cache.get(f, m)
+			if e == nil || e.err != nil || e.res == nil {
+				continue
+			}
+			ns := nsOf(m)
+			for name := range referencedNames(e.res.Stmts) {
+				if !candNames[name] {
+					continue
+				}
+				if otherRef[ns] == nil {
+					otherRef[ns] = map[string]map[*abc.Method]bool{}
+				}
+				if otherRef[ns][name] == nil {
+					otherRef[ns][name] = map[*abc.Method]bool{}
+				}
+				otherRef[ns][name][m] = true
+			}
+		}
+		filtered := cands[:0]
+		for _, c := range cands {
+			if !strings.HasPrefix(c.name, "$") {
+				filtered = append(filtered, c)
+				continue
+			}
+			parent, _ := localArrowParentOf(f, c.m, methodInfo[c.m], methodInfo, allMethods, cache, graph)
+			ns := nsOf(parent)
+			ok := true
+			for m := range otherRef[ns][c.name] {
+				if m != parent && m != c.m {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				filtered = append(filtered, c)
+			}
+		}
+		cands = filtered
+		if len(cands) == 0 {
+			return
+		}
 	}
 	groups := map[*abc.Method][]*localArrowCand{}
 	for _, c := range cands {
@@ -523,7 +595,7 @@ func localArrowParentOf(f *abc.File, m *abc.Method, info lambdaMethodInfo, metho
 		if _, ok := methodInfo[caller]; !ok {
 			continue
 		}
-		if methodIsLambda(caller) {
+		if lambdaLikeMethod(caller) {
 			if lambdaParent != nil && lambdaParent != caller {
 				lambdaParent = nil
 				break
@@ -565,6 +637,14 @@ func processLocalArrowGroup(f *abc.File, parent *abc.Method, list []*localArrowC
 		}
 		if localArrowNameCollides(c.name, analysis, env, pe) {
 			continue
+		}
+		if strings.HasPrefix(c.name, "$") {
+			if len(analysis.occ[c.name]) != 1 {
+				continue
+			}
+			if le := cache.get(f, c.m); le != nil && le.res != nil && referencedNames(le.res.Stmts)[c.name] {
+				continue
+			}
 		}
 		siblings[c.name] = true
 		usable = append(usable, c)
@@ -810,10 +890,45 @@ func buildLocalArrowPlan(f *abc.File, parent *abc.Method, pe *methodEntry, pw bo
 			return nil, false
 		}
 	}
+	// A wholly local lambda binding may shadow the parent's recovered
+	// parameter namespace. Alpha-rename it instead of duplicating the
+	// parent's parameter name inside the arrow body.
+	var collisions []string
 	for name := range boundFlat {
 		if callerEnvReserved(name, parent, pw, pe) {
+			collisions = append(collisions, name)
+		}
+	}
+	sort.Strings(collisions)
+	rawRefsForRename := rawIdentRefs(stmts)
+	var declTypeOverrides map[string]string
+	for _, name := range collisions {
+		if free[name] || rawRefsForRename[name] {
 			return nil, false
 		}
+		fresh := freshLambdaBoundName(name, params, free, boundFlat, globals, env.target, pw, stmts)
+		if fresh == "" {
+			return nil, false
+		}
+		stmts = alphaRenameLambdaStmts(stmts, name, fresh)
+		for i := range params {
+			if params[i] == name {
+				params[i] = fresh
+			}
+		}
+		for i, d := range declNames {
+			if d == name {
+				declNames[i] = fresh
+				if typ := le.res.DeclTypes[name]; typ != "" {
+					if declTypeOverrides == nil {
+						declTypeOverrides = map[string]string{}
+					}
+					declTypeOverrides[fresh] = typ
+				}
+			}
+		}
+		delete(boundFlat, name)
+		boundFlat[fresh] = true
 	}
 	names := make([]string, 0, len(free))
 	for name := range free {
@@ -866,12 +981,6 @@ func buildLocalArrowPlan(f *abc.File, parent *abc.Method, pe *methodEntry, pw bo
 			hasLocalRef = true
 			continue
 		}
-		if strings.HasPrefix(fname, "$") {
-			if globals[fname] {
-				continue
-			}
-			return nil, false
-		}
 		if siblings[fname] {
 			if _, clash := env.target[fname]; clash {
 				return nil, false
@@ -881,6 +990,12 @@ func buildLocalArrowPlan(f *abc.File, parent *abc.Method, pe *methodEntry, pw bo
 			}
 			hasLocalRef = true
 			continue
+		}
+		if strings.HasPrefix(fname, "$") {
+			if globals[fname] {
+				continue
+			}
+			return nil, false
 		}
 		if raw, exists := env.target[fname]; exists {
 			if env.ambiguous[fname] || raw == "" {
@@ -911,13 +1026,20 @@ func buildLocalArrowPlan(f *abc.File, parent *abc.Method, pe *methodEntry, pw bo
 		if globals[fname] || knownGlobalNames[fname] {
 			continue
 		}
+		if callerRawArgBinding(parent, fname) {
+			if boundFlat[fname] || containsString(params, fname) {
+				return nil, false
+			}
+			hasLocalRef = true
+			continue
+		}
 		if callerAllowsCapturePassThrough(f, parent, pe, fname) {
 			hasLocalRef = true
 			continue
 		}
 		return nil, false
 	}
-	if !hasLocalRef {
+	if !hasLocalRef && !strings.HasPrefix(cand.name, "$") {
 		return nil, false
 	}
 	if len(sub) > 0 {
@@ -926,7 +1048,11 @@ func buildLocalArrowPlan(f *abc.File, parent *abc.Method, pe *methodEntry, pw bo
 	if len(declNames) > 0 {
 		prefix := make([]Stmt, 0, len(declNames))
 		for _, d := range declNames {
-			prefix = append(prefix, &Let{Name: d, Type: le.res.DeclTypes[d], Decl: true})
+			typ := le.res.DeclTypes[d]
+			if t, ok := declTypeOverrides[d]; ok {
+				typ = t
+			}
+			prefix = append(prefix, &Let{Name: d, Type: typ, Decl: true})
 		}
 		combined := make([]Stmt, 0, len(prefix)+len(stmts))
 		combined = append(combined, prefix...)
@@ -1152,6 +1278,13 @@ func localArrowInsertPosition(stmts []Stmt, required map[string]bool) int {
 			break
 		}
 		idx++
+	}
+	// Required bindings may be declared after non-declaration statements; the
+	// arrow must not be hoisted above the bindings its body reads.
+	for i, s := range stmts {
+		if l, ok := s.(*Let); ok && l.Decl && required[l.Name] && i >= idx {
+			idx = i + 1
+		}
 	}
 	return idx
 }

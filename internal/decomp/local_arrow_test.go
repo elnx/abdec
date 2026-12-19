@@ -338,3 +338,33 @@ func TestPromiseExecutorCapturesInline(t *testing.T) {
 		t.Fatalf("capture placeholder leaked into Promise executor:\n%s", out)
 	}
 }
+
+func TestLocalArrowReconstructsAnonymousSingleUse(t *testing.T) {
+	callerBody := []Stmt{
+		&Let{Name: "p", Decl: true, Value: intExpr(0)},
+		&Let{Name: "arr", Decl: true, Value: &ArrayLit{}},
+		&Assign{
+			Target: &Index{Obj: varExpr("arr"), Idx: varExpr("$lambda")},
+			Value:  intExpr(1),
+		},
+		&Return{},
+	}
+	lambdaBody := []Stmt{
+		&Assign{Target: varExpr("p"), Value: &Bin{Op: "+", L: varExpr("p"), R: intExpr(1)}},
+		&Return{},
+	}
+	fx := newLocalArrowFixture(t, "run", 0, callerBody, []localLambdaSpec{
+		{name: "$lambda", args: 3, body: lambdaBody},
+	})
+	prepareGroupRendering(fx.f, []*abc.Class{fx.c}, fx.cache)
+	if !fx.cache.inlined[fx.c.Methods[1]] {
+		t.Fatalf("anonymous single-use lambda was not reconstructed:\n%s", renderLambdaFixture(fx))
+	}
+	out := renderLambdaFixture(fx)
+	if !strings.Contains(out, "let $lambda = () => {") || !strings.Contains(out, "p = p + 1;") {
+		t.Fatalf("anonymous local arrow body missing:\n%s", out)
+	}
+	if strings.Contains(out, "$lambda(") {
+		t.Fatalf("standalone lambda definition was not suppressed:\n%s", out)
+	}
+}
