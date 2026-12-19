@@ -198,15 +198,26 @@ export class Index {
 - 兼容旧版 `L&entry/...&;` 描述符与新版 `Lcom.bundle/entry/...;` 描述符的源码路径推导；
 - `.so` / `.dylib` / `.dll` 请求会输出真实 `import` 语句，并通过扫描字节码恢复在 native 对象上实际调用的导出名；
 - `abdec-report.json` 增加：
-  - `abc[].native_imports`：本地名、导入名、`.so`、已使用导出；
-  - `native_libs`：HAP 内 `.so` 列表，以及是否通过 `napi_module_register` / `napi_define_properties` 判定为 NAPI 模块；
-  - `abc[].audit_warning_counts` / `abc[].audit_warnings`：审计校验告警计数与有界详情（未初始化或未绑定的 `$capture_*`/`$lex*`、无定义标签、`// unstructured` 回退、未解析标识符、常量条件、空 `if` 分支、两臂相同的三元、`undefined` 属性访问、unsupported/unknown opcode）。详情带输出文件、方法和可用时的行号（`line`，按最终输出文件行号）。CLI 也会打印 `audit warnings: N (...)` 摘要；详情按文件和 ABC 以种类配额保留，避免某类告警挤占其他种类，计数保持完整。
+  - `abc[].native_imports`：本地名、导入名、`.so`、已使用导出（通过字节码 CFG/寄存器与累加器追踪、别名、命名空间/懒加载/重导出解析调用与引用名，减少简单 lookahead 误报）；
+  - `native_libs`：HAP 内 `.so` 列表、NAPI 判定（`napi_module_register` / `napi_define_properties`），以及 `class`/`machine`/`soname`/`needed`/`imports`/`exports` 元数据；
+  - `abc[].audit_warning_counts` / `abc[].audit_warnings`：审计校验告警计数与有界详情（未初始化或未绑定的 `$capture_*`/`$lex*`、无定义标签、`// unstructured` 回退、未解析标识符、常量条件、空 `if` 分支、两臂相同的三元、`undefined` 属性访问、unsupported/unknown opcode）。详情带输出文件、方法和可用时的行号（`line`，按最终输出文件行号）。CLI 也会打印 `audit warnings: N (...)` 摘要；详情按文件和 ABC 以种类配额保留，避免某类告警挤占其他种类，计数保持完整；
+  - `abc[].audit_summary`：基于全部告警（不受详情配额影响）的汇总，包含 `total`、`methods`、`ir_methods`、`fallback_methods`、`raw_warnings`、`rendered_warnings`，以及每种 kind 的 `top_names`/`top_files`/`top_methods` 和各文件告警/置信度明细，便于定位 top offender；原有计数与样本字段保持不变。
 
 native 侧 C/C++ 实现不在 ABC 中，abdec 不会反编译 `.so` 函数体；需要分析 native 漏洞时，可结合 `readelf`、`objdump` 或 Ghidra 对 `.so` 进一步分析。`libnfcprobe.so` 的示例报告：
 
 ```json
 "native_libs": [
-  { "path": "libs/arm64-v8a/libc++_shared.so", "napi": false, "module": "c++_shared" },
+  {
+    "path": "libs/arm64-v8a/libc++_shared.so",
+    "napi": false,
+    "module": "c++_shared",
+    "class": "ELF64",
+    "machine": "EM_AARCH64",
+    "soname": "libc++_shared.so",
+    "needed": ["libc.so", "libdl.so"],
+    "imports": 42,
+    "exports": 12
+  },
   { "path": "libs/arm64-v8a/libnfcprobe.so", "napi": true, "module": "nfcprobe" }
 ]
 ```
