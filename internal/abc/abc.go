@@ -168,9 +168,21 @@ func (m *Method) IsStatic() bool { return m.AccessFlags&accStatic != 0 }
 // IsPublic reports whether the method is public.
 func (m *Method) IsPublic() bool { return m.AccessFlags&accPublic != 0 }
 
-// IsConstructor reports whether the method is a constructor.
+// IsConstructor reports whether the method is a constructor. Encoded ArkTS
+// member names are authoritative: constructors carry "=#", while ordinary
+// compiler-generated members such as "#~@6>#init" can also set
+// ACC_CONSTRUCTOR in some records. The access flag is only a fallback for
+// plain (unencoded) method names, and "<ctor>"/"constructor" names keep their
+// historical handling in the decompiler.
 func (m *Method) IsConstructor() bool {
-	return m.AccessFlags&accConstructor != 0 || strings.Contains(m.Name, "=#")
+	name := m.Name
+	if strings.Contains(name, "=#") {
+		return true
+	}
+	if strings.HasPrefix(name, "#") {
+		return false
+	}
+	return m.AccessFlags&accConstructor != 0
 }
 
 // File is a parsed ABC file. Data is retained because code, literal arrays and
