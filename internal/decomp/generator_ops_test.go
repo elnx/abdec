@@ -107,7 +107,7 @@ func TestGeneratorAsyncMethodKeepsAwait(t *testing.T) {
 
 func TestGeneratorAsyncSignature(t *testing.T) {
 	got := buildGeneratorFixture(t)
-	if !strings.Contains(got, "\nasync function af(): any {\n") {
+	if !strings.Contains(got, "\nasync function af(): Promise<number> {\n") {
 		t.Fatalf("async modifier missing from awaited method:\n%s", got)
 	}
 	if !strings.Contains(got, "\nfunction f(): any {\n") {

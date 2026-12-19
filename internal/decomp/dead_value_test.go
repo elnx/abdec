@@ -97,21 +97,21 @@ func TestDeadValueStore(t *testing.T) {
 			want: "let $t0 = f();\nreturn $t0;\n",
 		},
 		{
-			name: "object-literal-kept",
+			name: "pure-object-literal-dropped",
 			stmts: []Stmt{
 				&Let{Name: "$t0", Value: &ObjectLit{}, Decl: true},
 				&Return{Value: intExpr(0)},
 			},
-			want: "let $t0 = {};\nreturn 0;\n",
+			want: "return 0;\n",
 		},
 		{
-			name: "multiple-stores-kept",
+			name: "multiple-stores-preserve-effects",
 			stmts: []Stmt{
 				&Let{Name: "$t0", Value: &Call{Callee: varExpr("f")}, Decl: true},
 				&Assign{Target: varExpr("$t0"), Value: &Call{Callee: varExpr("g")}},
 				&Return{Value: intExpr(0)},
 			},
-			want: "let $t0 = f();\n$t0 = g();\nreturn 0;\n",
+			want: "f();\ng();\nreturn 0;\n",
 		},
 	}
 	for _, tc := range cases {

@@ -260,7 +260,7 @@ func tempDeadTemps(stats map[string]*tempInfo, raw string) map[string]bool {
 	var queue []string
 	for _, name := range names {
 		info := stats[name]
-		if info.stores == 0 || info.loads != 0 || !info.safe || strings.Contains(raw, name) {
+		if info.stores == 0 || info.loads != 0 || !info.safe || mentionsIdent(raw, name) {
 			continue
 		}
 		dead[name] = true
@@ -279,7 +279,7 @@ func tempDeadTemps(stats map[string]*tempInfo, raw string) map[string]bool {
 				if info.loads > 0 || dead[used] || info.stores == 0 || !info.safe {
 					return
 				}
-				if strings.Contains(raw, used) {
+				if mentionsIdent(raw, used) {
 					return
 				}
 				info.loads = 0
@@ -454,7 +454,7 @@ func tempInline(stmts []Stmt, i int, stats map[string]*tempInfo, raw string) ([]
 		return stmts, false
 	}
 	info := stats[l.Name]
-	if info == nil || info.loads != 1 || info.stores != 1 || strings.Contains(raw, l.Name) {
+	if info == nil || info.loads != 1 || info.stores != 1 || mentionsIdent(raw, l.Name) {
 		return stmts, false
 	}
 	j := i + 1
@@ -501,7 +501,8 @@ func tempInline(stmts []Stmt, i int, stats map[string]*tempInfo, raw string) ([]
 	if expr == nil || countUsesInExpr(expr, l.Name) != 1 || conditionalUse(expr, l.Name) {
 		return stmts, false
 	}
-	if !tempSafe(l.Value) {
+	literalSafe := tempDeadLiteralSafe(l.Value)
+	if !tempSafe(l.Value) && !literalSafe {
 		found, clean := tempInlineScanExpr(expr, l.Name)
 		if !found || !clean {
 			return stmts, false
@@ -510,6 +511,16 @@ func tempInline(stmts []Stmt, i int, stats map[string]*tempInfo, raw string) ([]
 		// property's receiver (`obj.m()`), unlike the detached `$t()` call.
 		if isPropOrIndex(l.Value) && tempInlineDirectCallee(expr, l.Name) {
 			return stmts, false
+		}
+	}
+	if literalSafe && tempInlineDirectCallee(expr, l.Name) {
+		return stmts, false
+	}
+	if literalSafe {
+		if x, ok := next.(*ExprStmt); ok {
+			if v, ok := x.Value.(*Var); ok && v.Name == l.Name {
+				return stmts, false
+			}
 		}
 	}
 	stmts[j] = substStmt(next, l.Name, l.Value)
@@ -776,7 +787,7 @@ func tempInlineAccCond(stmts []Stmt, i int, stats map[string]*tempInfo, raw stri
 		return false
 	}
 	info := stats[l.Name]
-	if info == nil || info.loads <= 1 || strings.Contains(raw, l.Name) {
+	if info == nil || info.loads <= 1 || mentionsIdent(raw, l.Name) {
 		return false
 	}
 	if countUsesInExpr(l.Value, l.Name) > 0 {
@@ -809,24 +820,40 @@ func tempFoldDiamond(stmts []Stmt, i int, stats map[string]*tempInfo, raw string
 		return stmts, false
 	}
 	l, ok := stmts[i].(*Let)
-	if !ok || l.Value == nil || !strings.HasPrefix(l.Name, "$acc") || !tempSafe(l.Value) {
+	if !ok || !strings.HasPrefix(l.Name, "$acc") {
+		return stmts, false
+	}
+	if l.Value != nil && !tempSafe(l.Value) {
 		return stmts, false
 	}
 	info := stats[l.Name]
-	if info == nil || info.stores != 3 || strings.Contains(raw, l.Name) {
-		// The pattern accounts for exactly the declaration and the two branch
-		// assignments. Any other store may need the declaration to survive.
+	if info == nil || mentionsIdent(raw, l.Name) {
 		return stmts, false
 	}
-	if countUsesInExpr(l.Value, l.Name) > 0 {
+	if l.Value != nil && countUsesInExpr(l.Value, l.Name) > 0 {
 		return stmts, false
 	}
 	cond, ok := stmts[i+1].(*If)
 	if !ok || cond.Cond == nil {
 		return stmts, false
 	}
+	oneArm := len(cond.Else) == 0
+	wantStores := 3
+	if oneArm {
+		wantStores = 2
+	}
+	if info.stores != wantStores {
+		// The pattern accounts for exactly the declaration and the branch
+		// assignments. Any other store may need the declaration to survive.
+		return stmts, false
+	}
 	var ternCond Expr
-	if v, ok := cond.Cond.(*Var); ok && v.Name == l.Name {
+	if l.Value == nil {
+		if countUsesInExpr(cond.Cond, l.Name) > 0 {
+			return stmts, false
+		}
+		ternCond = cond.Cond
+	} else if v, ok := cond.Cond.(*Var); ok && v.Name == l.Name {
 		ternCond = l.Value
 	} else if exprEqual(cond.Cond, l.Value) {
 		ternCond = l.Value
@@ -839,9 +866,18 @@ func tempFoldDiamond(stmts []Stmt, i int, stats map[string]*tempInfo, raw string
 	if !ok {
 		return stmts, false
 	}
-	elseVal, ok := tempSoleAccAssign(cond.Else, l.Name)
-	if !ok {
-		return stmts, false
+	var elseVal Expr
+	if oneArm {
+		if l.Value != nil {
+			elseVal = l.Value
+		} else {
+			elseVal = undefinedExpr()
+		}
+	} else {
+		elseVal, ok = tempSoleAccAssign(cond.Else, l.Name)
+		if !ok {
+			return stmts, false
+		}
 	}
 	if countUsesInExpr(thenVal, l.Name) > 0 || countUsesInExpr(elseVal, l.Name) > 0 {
 		return stmts, false
@@ -915,7 +951,7 @@ func tempDropDecl(stmts []Stmt, i int, stats map[string]*tempInfo, raw string) (
 		return stmts, false
 	}
 	info := stats[l.Name]
-	if info == nil || info.loads != 0 || info.stores != 1 || strings.Contains(raw, l.Name) {
+	if info == nil || info.loads != 0 || info.stores != 1 || mentionsIdent(raw, l.Name) {
 		return stmts, false
 	}
 	if l.Value != nil && !tempSafe(l.Value) {

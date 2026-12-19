@@ -590,3 +590,15 @@ func TestReduceTempsNamedFixtures(t *testing.T) {
 		t.Fatalf("dead call temporary was not converted:\n%s", got)
 	}
 }
+
+func TestReduceTempsFoldsOneArmAccumulator(t *testing.T) {
+	stmts := []Stmt{
+		&Let{Name: "$acc0", Decl: true},
+		&If{Cond: varExpr("cond"), Then: []Stmt{&Assign{Target: varExpr("$acc0"), Value: intExpr(1)}}},
+		&Return{Value: varExpr("$acc0")},
+	}
+	got := reduceStmts(stmts)
+	if strings.Contains(got, "$acc0") || !strings.Contains(got, "return cond ? 1 : undefined;") {
+		t.Fatalf("one-arm accumulator was not folded:\n%s", got)
+	}
+}

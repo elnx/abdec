@@ -1153,7 +1153,7 @@ func buildLocalArrowPlan(f *abc.File, parent *abc.Method, pe *methodEntry, pw bo
 	rawRefsForRename := rawIdentRefs(stmts)
 	var declTypeOverrides map[string]string
 	for _, name := range collisions {
-		if free[name] || rawRefsForRename[name] {
+		if free[name] || rawArgBlocked(stmts, rawRefsForRename, name) {
 			return nil, false
 		}
 		fresh := freshLambdaBoundName(name, params, free, boundFlat, globals, env.target, pw, stmts)
@@ -1378,7 +1378,9 @@ func buildLocalArrowPlan(f *abc.File, parent *abc.Method, pe *methodEntry, pw bo
 	async := stmtsHaveAwait(stmts)
 	stmts = trimArrowTrailingReturn(stmts)
 	retType := methodReturnAnnotation(f, lm, cache, mt)
-	if retType == "any" {
+	if retType == "any" || retType == "void" || async {
+		// Async arrows and void arrows keep the compact unannotated spelling;
+		// class methods are the annotatable surface.
 		retType = ""
 	}
 	arrow := &Arrow{Async: async, Params: params, ParamTypes: paramTypes, ReturnType: retType}

@@ -500,12 +500,11 @@ func propExpr(obj, name string) Expr { return &Prop{Obj: varExpr(obj), Name: nam
 
 func TestInferReceiverIgnoresUserArgumentPropertyAccess(t *testing.T) {
 	// a3 is a user parameter in the fixed three-hidden layout, even when it
-	// is used as a property object. The hidden receiver slot a2 has no
-	// property use here, so no receiver is inferred.
+	// is used as a property object. The hidden receiver slot a2 is unused
+	// here, so no receiver is inferred.
 	m := &abc.Method{Name: "run", Code: &abc.Code{NumArgs: 4}}
 	stmts := []Stmt{
 		&ExprStmt{Value: &Bin{Op: "+", L: varExpr("a1"), R: varExpr("a0")}},
-		&ExprStmt{Value: &Bin{Op: "+", L: varExpr("a1"), R: varExpr("a2")}},
 		&Assign{Target: propExpr("a3", "title"), Value: varExpr("a1")},
 	}
 	if recv, ok := inferReceiver(m, stmts, 4, rawIdentRefs(stmts)); ok {
@@ -622,7 +621,7 @@ func TestRenderMethodBodyDoesNotRewriteCalledArg(t *testing.T) {
 func TestInferReceiverNoCandidate(t *testing.T) {
 	m := &abc.Method{Name: "run", Code: &abc.Code{NumArgs: 3}}
 	stmts := []Stmt{
-		&Return{Value: &Bin{Op: "*", L: intExpr(7), R: varExpr("a2")}},
+		&Return{Value: &Bin{Op: "*", L: intExpr(7), R: varExpr("a0")}},
 		&ExprStmt{Value: &Call{Callee: varExpr("a1"), Args: []Expr{varExpr("a0")}}},
 	}
 	if recv, ok := inferReceiver(m, stmts, 3, rawIdentRefs(stmts)); ok {
@@ -686,7 +685,7 @@ func TestInferReceiverVetoedByRawText(t *testing.T) {
 	m := &abc.Method{Name: "run", Code: &abc.Code{NumArgs: 3}}
 	stmts := []Stmt{
 		&ExprStmt{Value: propExpr("a2", "running")},
-		&ExprStmt{Value: &Raw{Text: "callrest(a2, 0)"}},
+		&ExprStmt{Value: &Raw{Text: "callrest(`${a2}`, 0)"}},
 	}
 	if recv, ok := inferReceiver(m, stmts, 3, rawIdentRefs(stmts)); ok {
 		t.Fatalf("receiver = %d; want none when raw text mentions a2", recv)
@@ -817,7 +816,7 @@ func TestRenderMethodBodySanitizesParamNames(t *testing.T) {
 	}
 }
 
-func TestRenderMethodBodySkipsParamRenameMentionedByRaw(t *testing.T) {
+func TestRenderMethodBodyRewritesParamRenameMentionedByRaw(t *testing.T) {
 	m := &abc.Method{
 		Name:      "measure",
 		Code:      &abc.Code{NumArgs: 2},
@@ -831,7 +830,7 @@ func TestRenderMethodBodySkipsParamRenameMentionedByRaw(t *testing.T) {
 	cache.m[m] = &methodEntry{res: res}
 	var b strings.Builder
 	renderMethodBody(&b, nil, m, cache)
-	want := "    let a0 = args[0], a1 = args[1];\n    helper(a0);\n    return a1;\n"
+	want := "    let count = args[0], name = args[1];\n    helper(count);\n    return name;\n"
 	if b.String() != want {
 		t.Fatalf("got:\n%s\nwant:\n%s", b.String(), want)
 	}
@@ -1138,5 +1137,17 @@ func TestPlanBodyRewriteIgnoresSyntheticArkUIParams(t *testing.T) {
 	}
 	if w := planBodyRewrite(builder, &Result{Stmts: []Stmt{&Return{}}}); w.realParams {
 		t.Fatalf("ArkUI builder hidden params were rendered as source params: %+v", w)
+	}
+}
+
+func TestRenameRawTextPreservesStringsAndProperties(t *testing.T) {
+	in := `helper(a3, obj.a3, "a3", a3 /* a3 */)`
+	got, ok := renameRawText(in, map[string]string{"a3": "arg0"})
+	if !ok {
+		t.Fatal("renameRawText refused a supported expression")
+	}
+	want := `helper(arg0, obj.a3, "a3", arg0 /* a3 */)`
+	if got != want {
+		t.Fatalf("renameRawText = %q, want %q", got, want)
 	}
 }

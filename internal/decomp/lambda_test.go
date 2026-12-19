@@ -548,7 +548,7 @@ func TestStandaloneCaptureInitFromOuterArg(t *testing.T) {
 	)
 	prepareGroupRendering(fx.f, []*abc.Class{fx.c}, fx.cache)
 	out := renderLambdaFixture(fx)
-	if !strings.Contains(out, `arg0.on("message");`) || !strings.Contains(out, "$lambda(arg0: any): any {") {
+	if !strings.Contains(out, `arg0.on("message");`) || !strings.Contains(out, "$lambda(arg0: any): void {") {
 		t.Fatalf("capture init from outer arg was not mapped to its binding:\n%s", out)
 	}
 	if strings.Contains(out, "$capture_a3_e0s1") {
@@ -1049,7 +1049,7 @@ func TestLambdaInlineSimpleRawAndProtocolTargets(t *testing.T) {
 		t.Fatalf("for-of/protocol lambda was not inlined:\n%s", renderLambdaFixture(fx))
 	}
 	out := renderLambdaFixture(fx)
-	for _, want := range []string{"for (const v of p0)", "getIterator(p0);"} {
+	for _, want := range []string{"for (const v of x)", "getIterator(x);"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("missing inline fragment %q:\n%s", want, out)
 		}

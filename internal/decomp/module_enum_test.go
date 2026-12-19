@@ -136,7 +136,7 @@ func TestModuleEnumRenderingWithFunctionsClassAndExports(t *testing.T) {
 	renderModuleLayout(&out, f, c, layout, map[string]int{}, cache, &groupBuild{}, exported, inline)
 	text := out.String()
 	for _, want := range []string{
-		"export function publish(...args: any[]): any {\n",
+		"export function publish(...args: any[]): void {\n",
 		"export enum ProbeState {\n  IDLE = 3,\n  RUNNING = 7,\n  ERROR = \"err\",\n}\n",
 		"export class ProbeStore {\n",
 		"  static state: ProbeState = ProbeState.IDLE;\n",
@@ -305,9 +305,9 @@ func TestModuleLayoutAmbiguousPercentMethodFallsBackAsFunction(t *testing.T) {
 		t.Fatalf("ambiguous method was rendered as enum:\n%s", text)
 	}
 	for _, want := range []string{
-		"function Weird(...args: any[]): any {\n",
+		"function Weird(...args: any[]): void {\n",
 		"userWork();",
-		"function keep(...args: any[]): any {\n",
+		"function keep(...args: any[]): void {\n",
 	} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("missing %q in fallback output:\n%s", want, text)

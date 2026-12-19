@@ -56,15 +56,30 @@ func TestSyntheticParamsWithInferredReceiver(t *testing.T) {
 }
 
 func TestSyntheticParamsRequireAbsentNamesAndSafety(t *testing.T) {
-	t.Run("raw a3 keeps fallback", func(t *testing.T) {
+	t.Run("raw a3 is rewritten with the parameter", func(t *testing.T) {
 		m := &abc.Method{Name: "run", Code: &abc.Code{NumArgs: 4}}
 		res := &Result{Stmts: []Stmt{
 			&ExprStmt{Value: &Raw{Text: "helper(a3)"}},
 			&Return{Value: varExpr("a3")},
 		}}
 		w, body := renderSyntheticMethod(t, m, res)
+		if !w.realParams || w.paramList() != "arg0: any" {
+			t.Fatalf("raw a3 was not renamed: %q (real=%v)", w.paramList(), w.realParams)
+		}
+		if strings.Contains(body, "args[") || !strings.Contains(body, "helper(arg0);") || !strings.Contains(body, "return arg0;") {
+			t.Fatalf("raw a3 was not rewritten:\n%s", body)
+		}
+	})
+
+	t.Run("opaque template raw a3 keeps fallback", func(t *testing.T) {
+		m := &abc.Method{Name: "run", Code: &abc.Code{NumArgs: 4}}
+		res := &Result{Stmts: []Stmt{
+			&ExprStmt{Value: &Raw{Text: "helper(`${a3}`)"}},
+			&Return{Value: varExpr("a3")},
+		}}
+		w, body := renderSyntheticMethod(t, m, res)
 		if w.realParams || !strings.Contains(w.paramList(), "...args") {
-			t.Fatalf("raw a3 was renamed: %q (real=%v)", w.paramList(), w.realParams)
+			t.Fatalf("opaque template raw a3 was renamed: %q (real=%v)", w.paramList(), w.realParams)
 		}
 		if !strings.Contains(body, "let a3 = args[3];") {
 			t.Fatalf("raw a3 alias was dropped:\n%s", body)

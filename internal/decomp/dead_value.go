@@ -95,10 +95,12 @@ func deadValueStore(stmts []Stmt, i int, stats map[string]*tempInfo, raw string)
 		return stmts, false
 	}
 	info := stats[name]
-	if info == nil || info.loads != 0 || info.stores != 1 || strings.Contains(raw, name) {
+	if info == nil || info.loads != 0 || mentionsIdent(raw, name) {
 		return stmts, false
 	}
-	if tempSafe(value) {
+	// A temporary that is never read can have any number of stores: each
+	// store is independently dead and only its evaluation effect must stay.
+	if tempSafe(value) || tempDeadLiteralSafe(value) {
 		info.loads, info.stores = 0, 0
 		deadValueDropLoads(stats, value)
 		return append(stmts[:i], stmts[i+1:]...), true
@@ -109,9 +111,56 @@ func deadValueStore(stmts []Stmt, i int, stats map[string]*tempInfo, raw string)
 		// binding stays. Its fields keep their original evaluation order.
 		return stmts, false
 	}
-	info.loads, info.stores = 0, 0
+	if !tempDeadExprStmt(value) {
+		return stmts, false
+	}
+	info.loads = 0
+	if info.stores > 0 {
+		info.stores--
+	}
 	stmts[i] = &ExprStmt{Value: value}
 	return stmts, true
+}
+
+// tempDeadLiteralSafe reports whether an object or array literal is a pure
+// allocation whose evaluation cannot throw or call user code.
+func tempDeadLiteralSafe(e Expr) bool {
+	switch x := e.(type) {
+	case *ObjectLit:
+		for _, f := range x.Fields {
+			if !tempSafe(f.Value) && !tempDeadLiteralSafe(f.Value) {
+				return false
+			}
+		}
+		return true
+	case *ArrayLit:
+		for i := range x.Elems {
+			if i < len(x.Spread) && x.Spread[i] {
+				return false
+			}
+			if !tempSafe(x.Elems[i]) && !tempDeadLiteralSafe(x.Elems[i]) {
+				return false
+			}
+		}
+		return true
+	case *Cast:
+		return tempSafe(x.X) || tempDeadLiteralSafe(x.X)
+	}
+	return false
+}
+
+// tempDeadExprStmt reports whether an effectful value can be preserved as a
+// standalone expression statement when its temporary binding is removed.
+func tempDeadExprStmt(e Expr) bool {
+	switch x := e.(type) {
+	case *Call, *New, *Await, *Prop, *Index, *Bin, *Ternary, *Raw, *ProtocolExpr:
+		return true
+	case *Un:
+		return true
+	case *Cast:
+		return tempDeadExprStmt(x.X)
+	}
+	return false
 }
 
 // deadValueAlias propagates a temporary that copies a plain variable into its
@@ -130,7 +179,7 @@ func deadValueAlias(stmts []Stmt, i int, stats map[string]*tempInfo, raw string)
 		return stmts, false
 	}
 	info := stats[name]
-	if info == nil || info.loads != 1 || info.stores != 1 || strings.Contains(raw, name) {
+	if info == nil || info.loads != 1 || info.stores != 1 || mentionsIdent(raw, name) {
 		return stmts, false
 	}
 	for j := i + 1; j < len(stmts); j++ {

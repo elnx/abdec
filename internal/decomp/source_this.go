@@ -3,6 +3,7 @@ package decomp
 import (
 	"fmt"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -103,9 +104,9 @@ func planBodyRewriteImpl(m *abc.Method, r *Result, graph *closureGraph, e *metho
 			if i == recv {
 				continue
 			}
-			if raw[argVarName(i)] {
-				// Raw text is rendered verbatim, so an argument mentioned
-				// there cannot be renamed safely.
+			if rawArgBlocked(r.Stmts, raw, argVarName(i)) {
+				// Raw text that cannot be rewritten safely keeps the
+				// argument from being renamed.
 				hasParams = false
 				break
 			}
@@ -119,9 +120,9 @@ func planBodyRewriteImpl(m *abc.Method, r *Result, graph *closureGraph, e *metho
 		if bindings, ok := readArgLocals(m, hidden, reserved); ok {
 			safe := true
 			for i := hidden; i < n; i++ {
-				if raw[argVarName(i)] {
-					// Raw text renders verbatim, so this argument cannot be
-					// moved into a named signature parameter.
+				if rawArgBlocked(r.Stmts, raw, argVarName(i)) {
+					// Raw text that cannot be rewritten safely keeps this
+					// argument out of a named signature parameter.
 					safe = false
 					break
 				}
@@ -139,7 +140,7 @@ func planBodyRewriteImpl(m *abc.Method, r *Result, graph *closureGraph, e *metho
 					if i == recv {
 						continue
 					}
-					if refs[argVarName(i)] || raw[argVarName(i)] {
+					if refs[argVarName(i)] || rawArgBlocked(r.Stmts, raw, argVarName(i)) {
 						safe = false
 						break
 					}
@@ -155,7 +156,7 @@ func planBodyRewriteImpl(m *abc.Method, r *Result, graph *closureGraph, e *metho
 		if bindings, ok := closureArgParamBindings(m, hidden, r, graph); ok {
 			safe := true
 			for i := hidden; i < n; i++ {
-				if raw[argVarName(i)] {
+				if rawArgBlocked(r.Stmts, raw, argVarName(i)) {
 					safe = false
 					break
 				}
@@ -172,7 +173,7 @@ func planBodyRewriteImpl(m *abc.Method, r *Result, graph *closureGraph, e *metho
 					if i == recv {
 						continue
 					}
-					if refs[argVarName(i)] || raw[argVarName(i)] {
+					if refs[argVarName(i)] || rawArgBlocked(r.Stmts, raw, argVarName(i)) {
 						safe = false
 						break
 					}
@@ -190,7 +191,7 @@ func planBodyRewriteImpl(m *abc.Method, r *Result, graph *closureGraph, e *metho
 	// evidence: ambiguous, conflicting or shadowed recovered names must keep
 	// failing closed to the variadic args signature.
 	if !hasParams && !useReal && hidden == 3 && n >= hidden &&
-		!debugArgNameEvidence(m, hidden) && !closureArgNameEvidence(graph, m) &&
+		!debugArgNameEvidence(m, hidden) && !closureSynthesisBlocked(graph, m, hidden, r) &&
 		!closureCapturesHiddenArg(graph, m, hidden, recv) {
 		if bindings, ok := syntheticArgParamBindings(m, hidden, recv, r,
 			namesOf(r.Stmts), raw, bodyIdentsOf(r.Stmts)); ok {
@@ -215,7 +216,7 @@ func planBodyRewriteImpl(m *abc.Method, r *Result, graph *closureGraph, e *metho
 		w.renames[argVarName(recv)] = "this"
 		w.skipArg = recv
 		for alias, idx := range receiverAliases(r.Stmts, n) {
-			if idx != recv || raw[alias] || alias == argVarName(recv) {
+			if idx != recv || rawArgBlocked(r.Stmts, raw, alias) || alias == argVarName(recv) {
 				continue
 			}
 			if w.aliases == nil {
@@ -541,6 +542,110 @@ func closureArgNameEvidence(graph *closureGraph, m *abc.Method) bool {
 	return false
 }
 
+// closureSynthesisBlocked reports whether closure-derived argument names
+// prevent using synthesized parameter names. Recovered closure names remain
+// preferred (closureArgParamBindings runs first); synthesis only proceeds when
+// conflicting or shadowed evidence is either unused by the body or already
+// bound there through an explicit alias assignment from the argument.
+func closureSynthesisBlocked(graph *closureGraph, m *abc.Method, hidden int, r *Result) bool {
+	if graph == nil || m == nil || m.Code == nil {
+		return false
+	}
+	n := int(m.Code.NumArgs)
+	if names, ok := graph.argNames[m.ID]; ok {
+		if len(names) == 0 {
+			// deriveArgNames removed conflicting entries and kept an empty
+			// map, which is a fail-closed ambiguity marker.
+			return true
+		}
+		for arg, name := range names {
+			if arg < hidden || arg >= n {
+				continue
+			}
+			if !synthesisNameSafe(r, arg, name) {
+				return true
+			}
+		}
+	}
+	for key, info := range graph.ownSlots {
+		if key.method != m.ID {
+			continue
+		}
+		if graph.slotArgBad[key] {
+			return true
+		}
+		if info.name == "args" || info.name == "arguments" {
+			return true
+		}
+		arg, ok := graph.slotArgs[key]
+		if !ok || arg < hidden || arg >= n {
+			continue
+		}
+		if info.bad {
+			return true
+		}
+		if info.name == "" || info.flags&lexNameGeneric != 0 {
+			continue
+		}
+		if !synthesisNameSafe(r, arg, info.name) {
+			return true
+		}
+	}
+	return false
+}
+
+// synthesisNameSafe reports whether ignoring a recovered closure argument name
+// for synthesized parameters leaves the rendered body valid: the name must not
+// be declared as a different local, and when the body refers to it the body
+// must already bind it from the corresponding argument register.
+func synthesisNameSafe(r *Result, arg int, name string) bool {
+	if r == nil || name == "" {
+		return true
+	}
+	if strings.HasPrefix(name, "$") || name == "this" || name == "args" || name == "arguments" {
+		return false
+	}
+	declared, alias := false, false
+	argName := argVarName(arg)
+	forEachStmt(r.Stmts, func(s Stmt) {
+		switch x := s.(type) {
+		case *Let:
+			if x.Name == name {
+				declared = true
+			}
+		case *ForOf:
+			if x.Decl == name {
+				declared = true
+			}
+		case *Try:
+			for _, c := range x.Catches {
+				if c.Param == name {
+					declared = true
+				}
+			}
+		case *Assign:
+			if v, ok := x.Target.(*Var); ok && v.Name == name {
+				if val, ok := x.Value.(*Var); ok && val.Name == argName {
+					alias = true
+				}
+			}
+		}
+	})
+	if declared {
+		return false
+	}
+	referenced := referencedNames(r.Stmts)[name]
+	if !referenced {
+		if slices.Contains(r.Decls, name) {
+			referenced = true
+		}
+	}
+	if !referenced {
+		return true
+	}
+	return alias
+}
+
 // closureCapturesHiddenArg reports whether a closure slot in m carries a
 // hidden argument (function object, new target or the arguments/args binding)
 // other than the inferred receiver. Such a capture has no rendered binding when
@@ -586,7 +691,7 @@ func syntheticArgParamBindings(m *abc.Method, hidden, recv int, r *Result, refs,
 		return nil, false
 	}
 	for i := hidden; i < n; i++ {
-		if raw[argVarName(i)] {
+		if rawArgBlocked(r.Stmts, raw, argVarName(i)) {
 			return nil, false
 		}
 	}
@@ -594,7 +699,7 @@ func syntheticArgParamBindings(m *abc.Method, hidden, recv int, r *Result, refs,
 		if i == recv {
 			continue
 		}
-		if refs[argVarName(i)] || raw[argVarName(i)] {
+		if refs[argVarName(i)] || rawArgBlocked(r.Stmts, raw, argVarName(i)) {
 			return nil, false
 		}
 	}
@@ -716,7 +821,7 @@ func inferReceiver(m *abc.Method, stmts []Stmt, n int, raw map[string]bool) (int
 	hidden := hiddenArgCount(m, n)
 	called := argDirectCallees(stmts, n)
 	if idx, ok := debugThisArg(m, n); ok {
-		if idx >= n || (hidden == 3 && idx >= hidden) || called[idx] || raw[argVarName(idx)] {
+		if idx >= n || (hidden == 3 && idx >= hidden) || called[idx] || rawArgBlocked(stmts, raw, argVarName(idx)) {
 			return 0, false
 		}
 		return idx, true
@@ -750,10 +855,50 @@ func inferReceiver(m *abc.Method, stmts []Stmt, n int, raw map[string]bool) (int
 			best = 2
 		}
 	}
-	if best < 0 || raw[argVarName(best)] {
+	if best < 0 && hidden == 3 && 2 < n && !called[2] && !rawArgBlocked(stmts, raw, "a2") {
+		// Any remaining plain reference to the hidden receiver slot is still
+		// this, even when the body passes it as a value instead of using a
+		// property or index on it. An assignment to the slot disproves a
+		// read-only receiver and keeps the variadic fallback.
+		if refs := referencedNames(stmts); refs["a2"] && !argAssigned(stmts, "a2") {
+			best = 2
+		}
+	}
+	if best < 0 || rawArgBlocked(stmts, raw, argVarName(best)) {
 		return 0, false
 	}
 	return best, true
+}
+
+// argAssigned reports whether the body writes a bare argument register.
+func argAssigned(stmts []Stmt, name string) bool {
+	found := false
+	forEachStmt(stmts, func(s Stmt) {
+		if found {
+			return
+		}
+		switch x := s.(type) {
+		case *Let:
+			if x.Name == name {
+				found = true
+			}
+		case *Assign:
+			if v, ok := x.Target.(*Var); ok && v.Name == name {
+				found = true
+			}
+		case *ForOf:
+			if x.Decl == name {
+				found = true
+			}
+		case *Try:
+			for _, c := range x.Catches {
+				if c.Param == name {
+					found = true
+				}
+			}
+		}
+	})
+	return found
 }
 
 // receiverAliasFrom reports whether a top-level capture/lex cell is
@@ -1442,6 +1587,11 @@ func renameExpr(e Expr, renames map[string]string) Expr {
 		if text == x.Text && validIdent(text) {
 			if n, ok := renames[text]; ok {
 				return &Raw{Text: n}
+			}
+		}
+		if len(renames) > 0 {
+			if renamed, ok := renameRawText(x.Text, renames); ok && renamed != x.Text {
+				return &Raw{Text: renamed}
 			}
 		}
 		return x

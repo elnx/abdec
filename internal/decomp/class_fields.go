@@ -932,10 +932,16 @@ func syntheticConstructor(f *abc.File, m *abc.Method, cache *methodCache) bool {
 		return false
 	}
 	n := int(m.Code.NumArgs)
-	if hidden := hiddenArgCount(m, n); hidden > 0 && n > hidden {
+	stmts := e.normalizedStmts(f, m, cache)
+	hasSuperForward := false
+	for _, s := range stmts {
+		if es, ok := s.(*ExprStmt); ok && isSuperArgumentsForward(es.Value) {
+			hasSuperForward = true
+		}
+	}
+	if hidden := hiddenArgCount(m, n); hidden > 0 && n > hidden && !hasSuperForward {
 		return false
 	}
-	stmts := e.normalizedStmts(f, m, cache)
 	for _, s := range stmts {
 		if !trivialConstructorStmt(s, n) {
 			return false
@@ -982,6 +988,27 @@ func trivialConstructorStmt(s Stmt, n int) bool {
 			}
 		}
 		return false
+	case *ExprStmt:
+		// A derived class without an explicit source constructor forwards
+		// all arguments through super(...arguments). Omitting it is
+		// equivalent to the implicit derived default constructor.
+		return isSuperArgumentsForward(x.Value)
+	}
+	return false
+}
+
+func isSuperArgumentsForward(e Expr) bool {
+	switch x := e.(type) {
+	case *Raw:
+		t := strings.TrimSpace(x.Text)
+		return t == "super(...arguments)" || t == "super(...args)"
+	case *Call:
+		callee, ok := x.Callee.(*Var)
+		if !ok || callee.Name != "super" || len(x.Args) != 1 {
+			return false
+		}
+		arg := strings.TrimSpace(exprString(x.Args[0]))
+		return arg == "...arguments" || arg == "...args"
 	}
 	return false
 }

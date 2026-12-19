@@ -2565,7 +2565,7 @@ func buildInlinedArrow(f *abc.File, caller *abc.Method, ce *methodEntry, w bodyR
 	rawRefsForRename := rawIdentRefs(stmts)
 	var declTypeOverrides map[string]string
 	for _, name := range collisions {
-		if free[name] || rawRefsForRename[name] {
+		if free[name] || rawArgBlocked(stmts, rawRefsForRename, name) {
 			return nil, false
 		}
 		fresh := freshLambdaBoundName(name, params, free, boundFlat, globals, callerEnv, w, stmts)
@@ -3115,6 +3115,11 @@ func alphaRenameExpr(e Expr, old, fresh string) Expr {
 			return x
 		}
 		return &Cast{X: inner, Type: x.Type}
+	case *Raw:
+		if renamed, ok := renameRawText(x.Text, map[string]string{old: fresh}); ok && renamed != x.Text {
+			return &Raw{Text: renamed}
+		}
+		return x
 	case *ProtocolExpr:
 		target := alphaRenameExpr(x.Target, old, fresh)
 		if target == x.Target {

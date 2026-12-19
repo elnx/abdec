@@ -73,7 +73,7 @@ func foldOrderedAccList(stmts []Stmt, uses map[string]int, raw string) []Stmt {
 							remaining--
 						}
 						uses[l.Name] = remaining
-						if remaining == 0 && tempSafe(tern) && !strings.Contains(raw, l.Name) {
+						if remaining == 0 && tempSafe(tern) && !mentionsIdent(raw, l.Name) {
 							i += 2
 							continue
 						}
@@ -123,7 +123,7 @@ func foldAccBoolList(stmts []Stmt, uses map[string]int, raw string) []Stmt {
 			if l, ok := stmts[i].(*Let); ok && l.Value == nil && strings.HasPrefix(l.Name, "$acc") {
 				if branch, ok := stmts[i+1].(*If); ok {
 					if nextIf, ok := stmts[i+2].(*If); ok {
-						if uses[l.Name] == 1 && !strings.Contains(raw, l.Name) {
+						if uses[l.Name] == 1 && !mentionsIdent(raw, l.Name) {
 							if repl, ok := foldAccBoolBranch(l.Name, branch, nextIf, raw); ok &&
 								countTempLets(stmts, l.Name, l) == 0 {
 								uses[l.Name] = 0
@@ -529,7 +529,7 @@ func inlineMovableTempsList(stmts []Stmt, uses map[string]int, raw string) []Stm
 	for i := 0; i < len(stmts); {
 		if i+1 < len(stmts) {
 			if l, ok := stmts[i].(*Let); ok && l.Value != nil && tempName(l.Name) &&
-				!strings.Contains(raw, l.Name) && optExprUses(l.Value, l.Name) == 0 &&
+				!mentionsIdent(raw, l.Name) && optExprUses(l.Value, l.Name) == 0 &&
 				movableTempExpr(l.Value) {
 				next := stmts[i+1]
 				if optStmtUses(next, l.Name) == 1 && !conditionalUseStmt(next, l.Name) &&

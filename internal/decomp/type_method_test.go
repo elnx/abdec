@@ -209,3 +209,16 @@ func TestTypeInferBranchJoinAndNarrowing(t *testing.T) {
 		})
 	}
 }
+
+func TestInferMethodReturnVoidForms(t *testing.T) {
+	m := &abc.Method{Name: "run", Code: &abc.Code{NumVRegs: 2, NumArgs: 1}}
+	if got := inferMethodTypes(nil, m, []Stmt{&ExprStmt{Value: varExpr("a0")}}, nil).Return; got != "void" {
+		t.Fatalf("no-return method type = %q, want void", got)
+	}
+	if got := inferMethodTypes(nil, m, []Stmt{&Return{Value: varExpr("undefined")}}, nil).Return; got != "void" {
+		t.Fatalf("undefined-return method type = %q, want void", got)
+	}
+	if got := inferMethodTypes(nil, m, []Stmt{&Return{Value: varExpr("a0")}}, nil).Return; got != "" {
+		t.Fatalf("unknown-return method type = %q, want empty", got)
+	}
+}

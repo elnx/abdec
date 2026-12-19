@@ -289,6 +289,11 @@ type methodCache struct {
 	enumMu      sync.Mutex
 	enumDecls   map[*abc.Method]moduleEnumResult
 	enumMembers map[*abc.Class]map[string]map[string]bool
+	// fieldPlans holds the recovered class field plan for classes rendered in
+	// this group, used to widen return inference during rendering.
+	fieldPlans       map[*abc.Class]*classFieldPlan
+	methodFieldPlans map[*abc.Method]*classFieldPlan
+	fieldTypeCache   map[*classFieldPlan]map[string]string
 }
 
 func newMethodCache() *methodCache {
@@ -981,6 +986,7 @@ func renderClass(b *strings.Builder, f *abc.File, c *abc.Class, seen map[string]
 
 	fieldPlan := buildClassFieldPlan(f, c, cache, names)
 	applyModuleFieldDecorators(f, c, fieldPlan)
+	cache.setClassFieldPlan(c, fieldPlan)
 	renderClassFieldsWithPlan(b, fieldPlan)
 
 	for _, m := range c.Methods {
@@ -1513,16 +1519,23 @@ func renderMethodBodyWithRewrite(b *strings.Builder, f *abc.File, m *abc.Method,
 // unknown/conflicting returns and for async or generator methods whose source
 // type is a Promise/Generator rather than the yielded value type.
 func methodReturnAnnotation(f *abc.File, m *abc.Method, cache *methodCache, mt methodTypes) string {
-	if mt.Return == "" {
-		return "any"
+	ret := mt.Return
+	if ret == "" {
+		ret = inferReturnWithFieldTypes(f, m, cache, mt)
 	}
-	if methodHasAwait(f, m, cache) {
+	if ret == "" {
 		return "any"
 	}
 	if e := cache.get(f, m); e.res != nil && stmtsHaveYield(e.res.Stmts) {
 		return "any"
 	}
-	return mt.Return
+	if methodHasAwait(f, m, cache) {
+		if strings.HasPrefix(ret, "Promise") {
+			return "Promise"
+		}
+		return "Promise<" + ret + ">"
+	}
+	return ret
 }
 
 func stmtsHaveYield(stmts []Stmt) bool {

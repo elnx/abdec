@@ -11,12 +11,12 @@ export class _GLOBAL {
     return new BetaModel();
   }
 
-  format(): any {
+  format(): string {
     // source: structure_beta.ts:10
     return this.title;
   }
 
-  summary(): any {
+  summary(): string {
     // source: structure_beta.ts:26
     return this.title;
   }
@@ -26,7 +26,7 @@ export class _GLOBAL {
     return "model";
   }
 
-  nickname(): any {
+  nickname(): string {
     // source: structure_beta.ts:18
     return this.title;
   }

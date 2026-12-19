@@ -89,7 +89,7 @@ func fuseBoolAccPair(diamond, use Stmt, uses map[string]int, raw string) (Stmt, 
 	if !ok || acc2 != acc || !strings.HasPrefix(acc, "$acc") {
 		return nil, false
 	}
-	if uses[acc] != 1 || strings.Contains(raw, acc) ||
+	if uses[acc] != 1 || mentionsIdent(raw, acc) ||
 		countUsesInExpr(d.Cond, acc) > 0 ||
 		countUsesInExpr(thenVal, acc) > 0 || countUsesInExpr(elseVal, acc) > 0 {
 		return nil, false

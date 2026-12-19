@@ -234,7 +234,7 @@ func (c *typeInfer) inferMethodReturnType(stmts []Stmt) string {
 			switch x := s.(type) {
 			case *Return:
 				seen = true
-				if x.Value == nil {
+				if x.Value == nil || returnExprIsUndefined(x.Value) {
 					sawBare = true
 					continue
 				}
@@ -284,16 +284,20 @@ func (c *typeInfer) inferMethodReturnType(stmts []Stmt) string {
 	}
 	walk(stmts, nil)
 	if !seen {
-		return seedType(c.returnType())
-	}
-	if sawBare && !sawValue && !sawRaw {
-		// Every return is a bare `return;`, so no value can escape. A
-		// conflicting prototype return stays unknown rather than claiming a
-		// type that contradicts the metadata. Arrow lambdas keep the compact
-		// unannotated arrow spelling instead of adding `: void`.
-		if methodIsLambda(c.m) {
+		if proto := seedType(c.returnType()); proto != "" {
+			return proto
+		}
+		if sawRaw || len(stmts) == 0 {
 			return ""
 		}
+		// A body with statements and no value return falls through with
+		// undefined, which is conservatively void.
+		return "void"
+	}
+	if sawBare && !sawValue && !sawRaw {
+		// Every return is a bare or undefined return, so no value can escape.
+		// A conflicting prototype return stays unknown rather than claiming a
+		// type that contradicts the metadata.
 		if proto := seedType(c.returnType()); proto != "" {
 			return ""
 		}
@@ -312,6 +316,16 @@ func (c *typeInfer) inferMethodReturnType(stmts []Stmt) string {
 		return ""
 	}
 	return ret
+}
+
+func returnExprIsUndefined(e Expr) bool {
+	switch x := e.(type) {
+	case *Const:
+		return strings.TrimSpace(x.Text) == "undefined"
+	case *Var:
+		return x.Name == "undefined"
+	}
+	return false
 }
 
 func mergeNarrow(base, extra map[string]string) map[string]string {
@@ -391,6 +405,10 @@ type typeInfer struct {
 	uses    map[string][]string
 	acc     map[string]*typeAccum
 	accBase *typeAccFrame
+
+	// fieldTypes maps a receiver class's field names to recovered declaration
+	// types from the class field plan, filling gaps left by ABC field metadata.
+	fieldTypes map[string]string
 
 	thisDone bool
 	thisCls  *abc.Class
@@ -689,7 +707,12 @@ func (c *typeInfer) propType(p *Prop, depth int) string {
 	if cls == nil {
 		return ""
 	}
-	field := c.findField(cls, p.Name)
+	if len(c.fieldTypes) > 0 && cls == c.thisClass() {
+		if typ := c.fieldTypes[p.Name]; typ != "" {
+			return typ
+		}
+	}
+	field, _ := c.findField(cls, p.Name)
 	if field == nil {
 		return ""
 	}
@@ -760,18 +783,18 @@ func (c *typeInfer) thisClass() *abc.Class {
 	return nil
 }
 
-func (c *typeInfer) findField(cls *abc.Class, name string) *abc.Field {
+func (c *typeInfer) findField(cls *abc.Class, name string) (*abc.Field, *abc.Class) {
 	seen := make(map[*abc.Class]bool, 2)
 	for cls != nil && !seen[cls] {
 		seen[cls] = true
 		for _, f := range cls.Fields {
 			if f != nil && f.Name == name {
-				return f
+				return f, cls
 			}
 		}
 		cls = c.superClass(cls)
 	}
-	return nil
+	return nil, nil
 }
 
 func (c *typeInfer) superClass(cls *abc.Class) *abc.Class {

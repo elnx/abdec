@@ -84,7 +84,12 @@ func (c *typeInfer) indexReadType(x *Index, depth int) string {
 	}
 	if key, ok := stringKey(x.Idx); ok {
 		if cls := c.classOf(x.Obj, depth+1); cls != nil {
-			if field := c.findField(cls, key); field != nil {
+			if field, owner := c.findField(cls, key); field != nil {
+				if len(c.fieldTypes) > 0 && owner != nil && owner == c.thisClass() {
+					if typ := c.fieldTypes[field.Name]; typ != "" {
+						return typ
+					}
+				}
 				return seedType(field.TypeText)
 			}
 		}
