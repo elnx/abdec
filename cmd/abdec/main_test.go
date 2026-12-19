@@ -69,6 +69,11 @@ func TestAuditSummaryAndReportFields(t *testing.T) {
 
 	out := t.TempDir()
 	w := project.New(out)
+	summary := &decomp.AuditSummary{
+		Total:    3,
+		Kinds:    []decomp.AuditKindSummary{{Kind: decomp.AuditFreeIdentifier, Count: 1, TopNames: []decomp.AuditNameCount{{Name: "$t0", Count: 1}}}},
+		TopFiles: []decomp.AuditFileSummary{{File: "entry/src/main/ets/Index.ets", Warnings: 3, Methods: 2, IRMethods: 1, FallbackMethods: 1}},
+	}
 	rep := report{
 		Tool: "abdec",
 		ABC: []abcReport{{
@@ -78,6 +83,7 @@ func TestAuditSummaryAndReportFields(t *testing.T) {
 				File: "entry/src/main/ets/Index.ets", Method: "probe",
 				Kind: decomp.AuditUninitializedCapture, Detail: "$capture_a2 is read without an initializer",
 			}},
+			AuditSummary: summary,
 		}},
 	}
 	if err := writeReport(w, &rep); err != nil {
@@ -96,6 +102,7 @@ func TestAuditSummaryAndReportFields(t *testing.T) {
 				Kind   string `json:"kind"`
 				Detail string `json:"detail"`
 			} `json:"audit_warnings"`
+			Summary *decomp.AuditSummary `json:"audit_summary"`
 		} `json:"abc"`
 	}
 	if err := json.Unmarshal(raw, &doc); err != nil {
@@ -109,13 +116,17 @@ func TestAuditSummaryAndReportFields(t *testing.T) {
 		doc.ABC[0].Warning[0].Kind != decomp.AuditUninitializedCapture {
 		t.Fatalf("report warnings = %+v", doc.ABC[0].Warning)
 	}
+	if doc.ABC[0].Summary == nil || doc.ABC[0].Summary.Total != 3 ||
+		len(doc.ABC[0].Summary.TopFiles) != 1 || doc.ABC[0].Summary.TopFiles[0].FallbackMethods != 1 {
+		t.Fatalf("report summary = %+v", doc.ABC[0].Summary)
+	}
 
 	empty := report{Tool: "abdec", ABC: []abcReport{{Source: "y.abc"}}}
 	raw, err = json.Marshal(empty)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(raw), "audit_warning") {
+	if strings.Contains(string(raw), "audit_warning") || strings.Contains(string(raw), "audit_summary") {
 		t.Fatalf("empty audit fields were not omitted: %s", raw)
 	}
 }
@@ -159,5 +170,9 @@ func TestRunPrintsAuditSummary(t *testing.T) {
 	if len(rep.ABC) != 1 || rep.ABC[0].AuditWarningCounts == nil ||
 		rep.ABC[0].AuditWarningCounts.FreeIdentifier != 2 || len(rep.ABC[0].AuditWarnings) == 0 {
 		t.Fatalf("report missing audit fields: %+v", rep.ABC)
+	}
+	if rep.ABC[0].AuditSummary == nil || rep.ABC[0].AuditSummary.Total != 2 ||
+		len(rep.ABC[0].AuditSummary.TopFiles) == 0 {
+		t.Fatalf("report missing audit summary: %+v", rep.ABC[0].AuditSummary)
 	}
 }

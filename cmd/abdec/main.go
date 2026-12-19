@@ -35,6 +35,7 @@ type abcReport struct {
 	Warnings              []string                   `json:"warnings,omitempty"`
 	AuditWarningCounts    *decomp.AuditWarningCounts `json:"audit_warning_counts,omitempty"`
 	AuditWarnings         []decomp.AuditWarning      `json:"audit_warnings,omitempty"`
+	AuditSummary          *decomp.AuditSummary       `json:"audit_summary,omitempty"`
 }
 
 type report struct {
@@ -143,6 +144,7 @@ func decompileABC(data []byte, name string, w *project.Writer, rep *report, modu
 		Warnings:           warnings,
 		AuditWarningCounts: auditCounts,
 		AuditWarnings:      stats.AuditWarnings,
+		AuditSummary:       stats.AuditSummary,
 	})
 	fmt.Printf("abdec: decompiled %s (abc %s): %d classes, %d methods (%d via IR)\n", name, f.Header.VersionString(), stats.Classes, stats.Methods, stats.IRMethods)
 	return nil

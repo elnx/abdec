@@ -46,6 +46,9 @@ type BuildStats struct {
 	// source. AuditWarnings holds a bounded, deterministic sample of details.
 	AuditWarningCounts AuditWarningCounts
 	AuditWarnings      []AuditWarning
+	// AuditSummary holds complete top-offender and per-file confidence
+	// summaries derived from every warning before detail quotas apply.
+	AuditSummary *AuditSummary
 }
 
 type sourceGroup struct {
@@ -417,6 +420,7 @@ type groupBuild struct {
 	unknownOpcodeComments int
 	auditWarnings         []AuditWarning
 	auditCounts           AuditWarningCounts
+	auditSummary          *auditSummaryState
 }
 
 // BuildProject groups records by their SOURCE_FILE tag and renders one ArkTS
@@ -503,6 +507,7 @@ func BuildProjectWithWorkers(f *abc.File, abcName, defaultModule string, workers
 	var stats BuildStats
 	var warnings []string
 	auditSamples := make([][]AuditWarning, 0, len(results))
+	auditSummary := newAuditSummaryBuilder()
 	out := make([]SourceFile, 0, len(paths))
 	for i := range results {
 		r := &results[i]
@@ -516,11 +521,13 @@ func BuildProjectWithWorkers(f *abc.File, abcName, defaultModule string, workers
 		if len(r.auditWarnings) > 0 {
 			auditSamples = append(auditSamples, r.auditWarnings)
 		}
+		auditSummary.addFile(paths[i], r.methods, r.irMethods, r.auditCounts, r.auditSummary)
 		stats.NativeImports = appendUniqueImports(stats.NativeImports, r.native)
 		warnings = append(warnings, r.warnings...)
 		out = append(out, r.file)
 	}
 	stats.AuditWarnings = selectAuditWarnings(auditSamples)
+	stats.AuditSummary = auditSummary.build()
 	return out, stats, warnings
 }
 
@@ -640,6 +647,7 @@ func buildGroup(f *abc.File, g *sourceGroup, abcName string, workers int) groupB
 	st.unsupportedComments, st.unknownOpcodeComments = countGeneratedDiagnostics(body.String())
 	if cache.audit != nil {
 		st.auditWarnings, st.auditCounts = cache.audit.result()
+		st.auditSummary = cache.audit.summarySnapshot()
 		offsetAuditWarningLines(st.auditWarnings, bodyLineOffset)
 		if st.unsupportedComments > st.auditCounts.UnsupportedOpcode {
 			st.auditCounts.UnsupportedOpcode = st.unsupportedComments
@@ -657,48 +665,6 @@ func buildGroup(f *abc.File, g *sourceGroup, abcName string, workers int) groupB
 // strings or identifiers that contain the word "unsupported".
 func countGeneratedDiagnostics(text string) (unsupported, unknownOpcode int) {
 	return strings.Count(text, "// unsupported "), strings.Count(text, "// unknown opcode ")
-}
-
-func collectNativeImports(f *abc.File, classes []*abc.Class) []NativeImport {
-	var out []NativeImport
-	seen := map[string]bool{}
-	for _, c := range classes {
-		md := f.ModuleDataForClass(c)
-		if md == nil {
-			continue
-		}
-		nativeLocals := map[string]bool{}
-		for _, imp := range md.NativeImports() {
-			key := imp.LocalName + "\x00" + imp.Request
-			nativeLocals[imp.LocalName] = true
-			if seen[key] {
-				continue
-			}
-			seen[key] = true
-			out = append(out, NativeImport{
-				Local:     imp.LocalName,
-				Import:    imp.ImportName,
-				Request:   imp.Request,
-				Namespace: imp.Namespace,
-			})
-		}
-		if len(nativeLocals) == 0 {
-			continue
-		}
-		// Recover property names called on the native import. This is the
-		// ArkTS/NAPI boundary: the implementation itself lives in the .so.
-		used := nativeUsedNames(f, c, md, nativeLocals)
-		for i := range out {
-			if names, ok := used[out[i].Local]; ok {
-				out[i].Used = append(out[i].Used, names...)
-			}
-		}
-	}
-	for i := range out {
-		out[i].Used = uniqueStrings(out[i].Used)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Local < out[j].Local })
-	return out
 }
 
 // collectModuleData gathers the regular (non-native) imports and module
@@ -828,47 +794,6 @@ func localExportLine(local, exported string) string {
 	return fmt.Sprintf("export { %s as %s };", local, exported)
 }
 
-func nativeUsedNames(f *abc.File, c *abc.Class, md *abc.ModuleData, nativeLocals map[string]bool) map[string][]string {
-	slots := md.ExternalModuleNames()
-	out := map[string][]string{}
-	for _, m := range c.Methods {
-		if m.Code == nil {
-			continue
-		}
-		insts := decodedInsts(m)
-		for i := range insts {
-			if insts[i].Insn == nil || insts[i].Insn.Mnemonic != "ldexternalmodulevar" {
-				continue
-			}
-			slot := uint8(firstImm(&insts[i]))
-			local := slots[slot]
-			if local == "" || !nativeLocals[local] {
-				continue
-			}
-			// The compiler loads the module namespace object, then a property.
-			for j := i + 1; j < len(insts) && j <= i+10; j++ {
-				if insts[j].Insn == nil {
-					break
-				}
-				mn := insts[j].Insn.Mnemonic
-				if mn == "ldobjbyname" || mn == "tryldglobalbyname" {
-					if name := stringOperand(f, m, &insts[j]); name != "" {
-						out[local] = append(out[local], name)
-					}
-					break
-				}
-				if strings.HasPrefix(mn, "call") || insts[j].Insn.Jump || isTerminator(insts[j]) {
-					break
-				}
-			}
-		}
-	}
-	for k := range out {
-		out[k] = uniqueStrings(out[k])
-	}
-	return out
-}
-
 func uniqueStrings(in []string) []string {
 	if len(in) == 0 {
 		return nil
@@ -884,16 +809,20 @@ func uniqueStrings(in []string) []string {
 }
 
 func appendUniqueImports(dst, src []NativeImport) []NativeImport {
-	seen := map[string]bool{}
-	for _, x := range dst {
-		seen[x.Local+"\x00"+x.Request] = true
+	seen := map[string]int{}
+	for i, x := range dst {
+		seen[x.Local+"\x00"+x.Request] = i
 	}
 	for _, x := range src {
 		k := x.Local + "\x00" + x.Request
-		if !seen[k] {
-			seen[k] = true
-			dst = append(dst, x)
+		if i, ok := seen[k]; ok {
+			if len(x.Used) > 0 {
+				dst[i].Used = uniqueStrings(append(dst[i].Used, x.Used...))
+			}
+			continue
 		}
+		seen[k] = len(dst)
+		dst = append(dst, x)
 	}
 	return dst
 }

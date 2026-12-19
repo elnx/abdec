@@ -220,6 +220,16 @@ func (s *auditScope) has(name string) bool {
 	return s != nil && s.names[name]
 }
 
+// auditWarningOrigin identifies which validator path emitted a warning. It is
+// used only for per-file confidence summaries, never to hide warnings.
+type auditWarningOrigin uint8
+
+const (
+	auditOriginAST auditWarningOrigin = iota
+	auditOriginRaw
+	auditOriginRendered
+)
+
 // auditSession collects validation warnings for one generated source file.
 type auditSession struct {
 	file         string
@@ -228,6 +238,7 @@ type auditSession struct {
 	warnings     []AuditWarning
 	kindRetained map[string]int
 	counts       AuditWarningCounts
+	summary      auditSummaryState
 }
 
 func newAuditSession(file string, scope *auditScope) *auditSession {
@@ -269,10 +280,15 @@ func (s *auditSession) add(method, kind, detail string) {
 }
 
 func (s *auditSession) addAt(method string, line int, kind, detail string) {
+	s.addAtOrigin(method, line, kind, detail, auditOriginAST)
+}
+
+func (s *auditSession) addAtOrigin(method string, line int, kind, detail string, origin auditWarningOrigin) {
 	if s == nil || kind == "" {
 		return
 	}
 	s.counts.add(kind, 1)
+	s.summary.record(method, kind, detail, origin)
 	if len(s.warnings) >= maxAuditWarningsPerFile {
 		return
 	}
@@ -573,6 +589,7 @@ type auditAnalyzer struct {
 	checkedConds map[Expr]bool
 	labels       map[string]bool
 	gotos        []string
+	rawDepth     int
 	comments     []*Comment
 	notes        []*Label
 }
@@ -836,7 +853,11 @@ func (a *auditAnalyzer) add(kind, detail string) {
 	if a == nil {
 		return
 	}
-	a.session.addAt(a.method, a.line, kind, detail)
+	origin := auditOriginAST
+	if a.rawDepth > 0 {
+		origin = auditOriginRaw
+	}
+	a.session.addAtOrigin(a.method, a.line, kind, detail, origin)
 }
 
 func cloneInit(state map[string]bool) map[string]bool {
@@ -1184,6 +1205,8 @@ func (a *auditAnalyzer) readIdentifier(name string, state map[string]bool) {
 // reported as free). Capture/lex cells are checked for initialization using
 // simple `name =` assignment detection.
 func (a *auditAnalyzer) scanRaw(text string, state map[string]bool) {
+	a.rawDepth++
+	defer func() { a.rawDepth-- }()
 	scanRawTokens(text, func(tok string, prev, next byte, assignment bool) {
 		if prev == '.' {
 			return
@@ -1392,20 +1415,20 @@ func (s *auditSession) auditRenderedTextAt(method, text string, baseLine int) {
 			}
 			warned[tok] = true
 			if declared[tok] {
-				s.addAt(method, lineNo, AuditUninitializedCapture, fmt.Sprintf("%s is read without an initializer (rendered text)", tok))
+				s.addAtOrigin(method, lineNo, AuditUninitializedCapture, fmt.Sprintf("%s is read without an initializer (rendered text)", tok), auditOriginRendered)
 			} else {
-				s.addAt(method, lineNo, AuditUnboundCapture, fmt.Sprintf("%s is read without a declaration or assignment (rendered text)", tok))
+				s.addAtOrigin(method, lineNo, AuditUnboundCapture, fmt.Sprintf("%s is read without a declaration or assignment (rendered text)", tok), auditOriginRendered)
 			}
 		})
 	}
 	for _, m := range markers {
 		switch {
 		case m.unsupported:
-			s.addAt(method, m.line, AuditUnsupportedOpcode, m.text)
+			s.addAtOrigin(method, m.line, AuditUnsupportedOpcode, m.text, auditOriginRendered)
 		case m.unknown:
-			s.addAt(method, m.line, AuditUnknownOpcode, m.text)
+			s.addAtOrigin(method, m.line, AuditUnknownOpcode, m.text, auditOriginRendered)
 		case m.unstructured:
-			s.addAt(method, m.line, AuditUnstructuredControlFlow, m.text)
+			s.addAtOrigin(method, m.line, AuditUnstructuredControlFlow, m.text, auditOriginRendered)
 		}
 	}
 	missing := map[string]bool{}
@@ -1414,6 +1437,6 @@ func (s *auditSession) auditRenderedTextAt(method, text string, baseLine int) {
 			continue
 		}
 		missing[target.name] = true
-		s.addAt(method, target.line, AuditUnresolvedLabel, fmt.Sprintf("goto %s has no matching label", target.name))
+		s.addAtOrigin(method, target.line, AuditUnresolvedLabel, fmt.Sprintf("goto %s has no matching label", target.name), auditOriginRendered)
 	}
 }
