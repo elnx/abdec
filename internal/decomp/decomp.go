@@ -942,6 +942,40 @@ func (d *dctx) emitConditional(b *block, i, hi int, lp *loop, last isa.Inst) int
 		d.setAcc(undefinedExpr())
 		return f
 	}
+	// A guard inside a try whose fallthrough arm is terminal and whose
+	// target is the try's normal continuation is the source-level early-exit
+	// guard around a return inside try/catch (for example
+	// `if (cond) return value;`). The target block is reached by falling off
+	// the protected body after the terminal arm, so structuring the if keeps
+	// both edges without a jump across the catch handler.
+	if t > hi && f == i+1 && f < hi && !d.emitted[f] && d.immediateTerminal(f) &&
+		!isIteratorCloseGuard(cond) && !deadCloseFlag(cond) {
+		if reg := d.tryContinuationGuardRegion(i, f, t); reg != nil {
+			saved := d.env.clone()
+			body := d.capture(func() { d.emitBlock(d.cfg.blocks[f], false) })
+			d.env = saved
+			d.emitted[f] = true
+			d.emit(&If{Cond: negate(cond), Then: body})
+			d.setAcc(undefinedExpr())
+			return hi
+		}
+	}
+	// A guard whose fallthrough arm [f,t) is a closed terminal region (for
+	// example a self-contained try/catch whose normal and catch paths both
+	// return) is an early-exit branch: if (!cond) { arm }, then control
+	// continues at the taken target t. This generalizes the single-block
+	// early-exit guard above to arms containing try/catch or several blocks
+	// that never fall through to t.
+	if lp == nil && t > f && t <= hi && f < len(d.cfg.blocks) && !d.emitted[f] {
+		if d.terminalArmRange(i, f, t) {
+			saved := d.env.clone()
+			body := d.capture(func() { d.emitRange(f, t, lp) })
+			d.env = saved
+			d.emit(&If{Cond: negate(cond), Then: body})
+			d.setAcc(undefinedExpr())
+			return t
+		}
+	}
 	// A forward branch that leaves the current emission range to a normal
 	// outer target keeps the condition visible as an explicit guard. The
 	// linearFlow stays in this range and the target is emitted by the
@@ -1080,6 +1114,84 @@ func (d *dctx) take() []Stmt {
 	return s
 }
 
+// terminalArmRange reports whether [f,t) is a closed early-exit arm for the
+// conditional at i: every reachable block stays inside the range, no normal
+// edge enters from outside except the guard, every exit is terminal, and every
+// contained try lies wholly inside the arm. The arm can then be emitted inside
+// if (!cond) without leaving an unstructured jump.
+func (d *dctx) terminalArmRange(i, f, t int) bool {
+	if d == nil || d.cfg == nil || f <= i || t <= f || t > len(d.cfg.blocks) {
+		return false
+	}
+	blocks := d.cfg.blocks
+	for b := f; b < t; b++ {
+		if !d.cfg.reachable[b] {
+			continue
+		}
+		if d.emitted[b] {
+			return false
+		}
+		for _, p := range blocks[b].pred {
+			if p >= f && p < t {
+				continue
+			}
+			if p == i {
+				continue
+			}
+			if p >= 0 && p < len(d.cfg.reachable) && d.cfg.reachable[p] {
+				return false
+			}
+		}
+		for _, s := range blocks[b].succ {
+			if s < f || s >= t {
+				return false
+			}
+		}
+		if len(blocks[b].succ) == 0 && !d.cfg.blockEndsTerminal(b) {
+			return false
+		}
+	}
+	for ti := range d.cfg.tries {
+		reg := &d.cfg.tries[ti]
+		protectedOverlap := reg.blockStart < t && reg.blockEnd > f
+		if protectedOverlap && (reg.blockStart < f || reg.blockEnd > t) {
+			// Only an enclosing try that covers the whole arm and keeps its
+			// handlers outside can continue to surround it.
+			if !(reg.blockStart <= f && reg.blockEnd >= t) {
+				return false
+			}
+		}
+		for _, h := range reg.catches {
+			end := d.cfg.handlerBodyEnd(h)
+			if h.start >= t || end <= f {
+				continue
+			}
+			// A handler entry reachable through normal control flow is shared
+			// continuation code rather than an exception-only catch; keep the
+			// explicit diagnostic instead of folding it into an if arm.
+			if h.start >= f && h.start < t {
+				for _, p := range blocks[h.start].pred {
+					if p >= 0 && p < len(d.cfg.reachable) && d.cfg.reachable[p] {
+						return false
+					}
+				}
+			}
+			contained := reg.blockStart >= f && reg.blockEnd <= t &&
+				h.start >= reg.blockEnd && h.start >= f && end <= t
+			if contained {
+				continue
+			}
+			if protectedOverlap || (reg.blockStart >= f && reg.blockEnd <= t) {
+				return false
+			}
+			if !(reg.blockStart <= f && reg.blockEnd >= t) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // armBlockSet returns the blocks in [start, stop) reachable from start via
 // normal CFG edges without leaving that range. A conditional arm must not
 // linearly emit blocks that belong only to the other arm, so the caller hides
@@ -1106,7 +1218,7 @@ func (d *dctx) armBlockSet(start, stop int) map[int]bool {
 			}
 		}
 		for _, s := range d.cfg.exceptionSuccessors(x) {
-			if s >= start && s < stop {
+			if s >= start && s < stop && d.armOwnsHandler(s, start, stop) {
 				stack = append(stack, s)
 			}
 		}
@@ -1115,6 +1227,23 @@ func (d *dctx) armBlockSet(start, stop int) map[int]bool {
 		return nil
 	}
 	return set
+}
+
+// armOwnsHandler reports whether a handler entry belongs to a try fully
+// contained in the arm [start,stop). Handlers of enclosing protected ranges
+// are owned by that range's try emitter; emitting them inside one conditional
+// arm would duplicate the catch and leave the outer try without a handler.
+func (d *dctx) armOwnsHandler(handlerBlock, start, stop int) bool {
+	hidx, ok := d.cfg.handlerAt[handlerBlock]
+	if !ok || hidx < 0 || hidx >= len(d.cfg.handlers) {
+		return false
+	}
+	h := d.cfg.handlers[hidx]
+	if h.tryIndex < 0 || h.tryIndex >= len(d.cfg.tries) {
+		return false
+	}
+	reg := &d.cfg.tries[h.tryIndex]
+	return reg.blockStart >= start && reg.blockEnd <= stop
 }
 
 // armCrossesInto reports whether the arm starting at start reaches any block

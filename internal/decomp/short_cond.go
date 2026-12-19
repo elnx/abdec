@@ -475,8 +475,7 @@ func (d *dctx) shortCondBranchSet(start, other, stop int) (map[int]bool, bool) {
 			continue
 		}
 		seen[x] = true
-		succ := append(append([]int(nil), blocks[x].succ...), d.cfg.exceptionSuccessors(x)...)
-		for _, s := range succ {
+		for _, s := range blocks[x].succ {
 			if s == stop {
 				continue
 			}
@@ -485,6 +484,15 @@ func (d *dctx) shortCondBranchSet(start, other, stop int) (map[int]bool, bool) {
 			}
 			if s < start || s >= stop {
 				continue
+			}
+			stack = append(stack, s)
+		}
+		for _, s := range d.cfg.exceptionSuccessors(x) {
+			if s < start || s >= stop || !d.armOwnsHandler(s, start, stop) {
+				continue
+			}
+			if s == other {
+				return nil, false
 			}
 			stack = append(stack, s)
 		}

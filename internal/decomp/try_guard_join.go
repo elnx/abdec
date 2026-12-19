@@ -1,5 +1,7 @@
 package decomp
 
+import "slices"
+
 import "strings"
 
 // guardArmJoin recognizes a conditional guard whose fallthrough arm is a
@@ -48,6 +50,7 @@ func (d *dctx) guardArmJoin(i, t, f, hi int) int {
 		}
 	}
 	sawTry := false
+	var enclosing []*tryRegion
 	for ti := range d.cfg.tries {
 		reg := &d.cfg.tries[ti]
 		if reg.blockStart >= f && reg.blockStart < t {
@@ -62,7 +65,7 @@ func (d *dctx) guardArmJoin(i, t, f, hi int) int {
 				if d.handlerSharedWithNormal(h, reg) {
 					return -1
 				}
-				end := d.handlerEnd(h)
+				end := d.cfg.handlerBodyEnd(h)
 				if h.start < reg.blockEnd || h.start >= t || end <= h.start || end > t {
 					return -1
 				}
@@ -73,11 +76,21 @@ func (d *dctx) guardArmJoin(i, t, f, hi int) int {
 			continue
 		}
 		if reg.blockStart < f && reg.blockEnd > f {
-			// An enclosing try must cover the whole arm. If it ends inside or
-			// places a handler in the arm, the guard boundary cuts a try range.
 			if reg.blockEnd < t {
-				return -1
+				// The guard sits inside the protected body of an enclosing try
+				// and jumps to that try's normal continuation. Falling out of
+				// the try body reaches the same continuation, so the guard can
+				// be structured as an if whose arm stays in the protected body
+				// while the handler spans are excluded from the arm.
+				if !d.guardArmTryContinuation(reg, i, f, t) {
+					return -1
+				}
+				sawTry = true
+				enclosing = append(enclosing, reg)
+				continue
 			}
+			// An enclosing try must cover the whole arm. If it places a
+			// handler in the arm, the guard boundary cuts a try range.
 			for _, h := range reg.catches {
 				if h.start >= f && h.start < t {
 					return -1
@@ -95,6 +108,16 @@ func (d *dctx) guardArmJoin(i, t, f, hi int) int {
 		return -1
 	}
 	handlerBlocks := d.guardArmHandlerBlocks(f, t)
+	for _, reg := range enclosing {
+		for _, h := range reg.catches {
+			end := d.cfg.handlerBodyEnd(h)
+			for b := h.start; b < end; b++ {
+				if b >= f && b < t {
+					handlerBlocks[b] = true
+				}
+			}
+		}
+	}
 	seen := map[int]bool{f: true}
 	stack := []int{f}
 	reachesT := false
@@ -141,6 +164,109 @@ func (d *dctx) guardArmJoin(i, t, f, hi int) int {
 	return t
 }
 
+// tryContinuationGuardRegion returns the enclosing try region whose protected
+// body contains the guard at i and whose normal continuation is t, when the
+// guard arm [f,t) can skip the handler spans and rejoin after the try.
+func (d *dctx) tryContinuationGuardRegion(i, f, t int) *tryRegion {
+	if d == nil || d.cfg == nil {
+		return nil
+	}
+	for ti := range d.cfg.tries {
+		reg := &d.cfg.tries[ti]
+		if d.guardArmTryContinuation(reg, i, f, t) {
+			return reg
+		}
+	}
+	return nil
+}
+
+// guardArmTryContinuation reports whether reg is an enclosing try whose
+// protected body contains the guard at i, ends before the guard target t, and
+// places every handler and completion block before t in a closed region that
+// either stays inside itself or continues at t. The guard arm [f,t) may then
+// skip those handler blocks and rejoin the post-try continuation.
+func (d *dctx) guardArmTryContinuation(reg *tryRegion, i, f, t int) bool {
+	n := len(d.cfg.blocks)
+	if d == nil || d.cfg == nil || reg == nil || t <= f || t > n {
+		return false
+	}
+	if i < reg.blockStart || i >= reg.blockEnd || reg.blockEnd <= f || reg.blockEnd >= t {
+		return false
+	}
+	if len(reg.catches) == 0 {
+		return false
+	}
+	insideHandler := map[int]bool{}
+	for _, h := range reg.catches {
+		end := d.cfg.handlerBodyEnd(h)
+		if h.start < reg.blockEnd || h.start >= t || end <= h.start || end > t {
+			return false
+		}
+		for b := h.start; b < end; b++ {
+			if b < 0 || b >= n || !d.cfg.reachable[b] || d.emitted[b] || insideHandler[b] {
+				return false
+			}
+			insideHandler[b] = true
+			for _, p := range d.cfg.blocks[b].pred {
+				if p >= h.start && p < end {
+					continue
+				}
+				if p >= 0 && p < len(d.cfg.reachable) && d.cfg.reachable[p] {
+					return false
+				}
+			}
+			for _, s := range d.cfg.blocks[b].succ {
+				if s >= h.start && s < end {
+					continue
+				}
+				if s == t {
+					continue
+				}
+				return false
+			}
+		}
+	}
+	// Every block between the protected body and the continuation must be a
+	// handler block or a straight completion block that can only reach t.
+	for b := reg.blockEnd; b < t; b++ {
+		if insideHandler[b] {
+			continue
+		}
+		if b < 0 || b >= n || !d.cfg.reachable[b] {
+			continue
+		}
+		if d.emitted[b] {
+			return false
+		}
+		if _, ok := d.cfg.tryAt[b]; ok {
+			return false
+		}
+		if _, ok := d.cfg.handlerAt[b]; ok {
+			return false
+		}
+		if d.cfg.blockEndsConditional(b) {
+			return false
+		}
+		for _, s := range d.cfg.blocks[b].succ {
+			if s != b+1 && s != t {
+				return false
+			}
+		}
+	}
+	// The continuation must be reachable from the try: either the body tail
+	// or one of the handlers continues there.
+	reaches := false
+	for b := reg.blockStart; b < t && !reaches; b++ {
+		if !d.cfg.reachable[b] || (b >= reg.blockEnd && !insideHandler[b]) {
+			continue
+		}
+		if slices.Contains(d.cfg.blocks[b].succ, t) {
+			reaches = true
+		}
+	}
+	return reaches
+}
+
 // guardArmHandlerClosed verifies that a catch handler body lies inside the
 // guard arm and cannot escape except to the arm itself or its join target.
 func (d *dctx) guardArmHandlerClosed(lo, hi, f, t int) bool {
@@ -179,7 +305,7 @@ func (d *dctx) guardArmHandlerBlocks(f, t int) map[int]bool {
 			continue
 		}
 		for _, h := range reg.catches {
-			end := d.handlerEnd(h)
+			end := d.cfg.handlerBodyEnd(h)
 			for b := h.start; b < end && b < t; b++ {
 				if b >= f {
 					out[b] = true

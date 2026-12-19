@@ -433,11 +433,34 @@ func (d *dctx) pureReturnUndefinedTarget(t int) bool {
 	if _, ok := d.cfg.handlerAt[t]; ok {
 		return false
 	}
-	b := d.cfg.blocks[t]
-	if b == nil || len(b.insts) != 1 || b.insts[0].Insn == nil || b.insts[0].Unknown {
+	return pureUndefinedReturnBlock(d.cfg.blocks[t])
+}
+
+// pureUndefinedReturnBlock recognizes blocks that only return undefined. In
+// addition to the single returnundefined instruction, async lowering emits
+// ldundefined followed by asyncfunctionresolve and return; both forms have no
+// side effects and can be expressed as an inline early return.
+func pureUndefinedReturnBlock(b *block) bool {
+	if b == nil || len(b.insts) == 0 || len(b.insts) > 3 {
 		return false
 	}
-	return b.insts[0].Insn.Mnemonic == "returnundefined"
+	for i := range b.insts {
+		in := &b.insts[i]
+		if in.Insn == nil || in.Unknown {
+			return false
+		}
+	}
+	mnemonics := make([]string, len(b.insts))
+	for i := range b.insts {
+		mnemonics[i] = baseMnemonic(b.insts[i].Insn.Mnemonic)
+	}
+	switch len(mnemonics) {
+	case 1:
+		return mnemonics[0] == "returnundefined"
+	case 3:
+		return mnemonics[0] == "ldundefined" && mnemonics[1] == "asyncfunctionresolve" && mnemonics[2] == "return"
+	}
+	return false
 }
 
 // capturePureReturnValueTarget returns a structured early-exit branch for a
@@ -452,9 +475,10 @@ func (d *dctx) capturePureReturnValueTarget(t, f int) ([]Stmt, bool) {
 	if d == nil || d.cfg == nil || t < 0 || t >= len(d.cfg.blocks) || !d.cfg.reachable[t] {
 		return nil, false
 	}
-	if t <= f || d.emitted[t] {
+	if t <= f {
 		return nil, false
 	}
+	alreadyEmitted := d.emitted[t]
 	if !d.normalOuterTarget(t) || d.cfg.blockEndsTerminal(f) {
 		return nil, false
 	}
@@ -530,7 +554,11 @@ func (d *dctx) capturePureReturnValueTarget(t, f int) ([]Stmt, bool) {
 		d.tempN = savedTemp
 		return nil, false
 	}
-	if crossTry {
+	if crossTry || alreadyEmitted {
+		// An already emitted target may only be duplicated when it is a
+		// single pure value return: re-emitting side-effecting setup would run
+		// it twice, while a constant or register return is idempotent and
+		// keeps both guard edges visible without a label jump.
 		if len(body) != 1 || !pureReturnAtom(ret.Value) {
 			d.tempN = savedTemp
 			return nil, false
@@ -1003,6 +1031,51 @@ func (d *dctx) forwardSuspendGuardBlock(b int) bool {
 	return false
 }
 
+// forwardTryOwnsNested reports whether every other touching try is fully
+// contained in the candidate's protected body or one of its catch handlers, so
+// the candidate's try emitter owns both its own and the nested exception
+// regions.
+func (d *dctx) forwardTryOwnsNested(reg *tryRegion, ti int, touching []int) bool {
+	if reg == nil || len(reg.catches) == 0 {
+		return false
+	}
+	spans := []emitRangeSpan{{lo: reg.blockStart, hi: reg.blockEnd}}
+	for _, h := range reg.catches {
+		end := d.cfg.handlerBodyEnd(h)
+		if end <= h.start {
+			continue
+		}
+		spans = append(spans, emitRangeSpan{lo: h.start, hi: end})
+	}
+	for _, idx := range touching {
+		if idx == ti {
+			continue
+		}
+		other := &d.cfg.tries[idx]
+		contained := false
+		for _, sp := range spans {
+			if other.blockStart >= sp.lo && other.blockEnd <= sp.hi {
+				inner := true
+				for _, h := range other.catches {
+					end := d.cfg.handlerBodyEnd(h)
+					if h.start < sp.lo || end > sp.hi {
+						inner = false
+						break
+					}
+				}
+				if inner {
+					contained = true
+					break
+				}
+			}
+		}
+		if !contained {
+			return false
+		}
+	}
+	return true
+}
+
 // forwardTryBodyOnly reports whether [lo,hi) is one self-contained guarded
 // try statement: the protected range starts at lo or after a straight guard
 // prefix, its handlers tile the body or share the continuation at hi, and the
@@ -1015,7 +1088,7 @@ func (d *dctx) forwardTryBodyOnly(lo, hi int) bool {
 	if lo < 0 || hi <= lo || hi > len(d.cfg.blocks) {
 		return false
 	}
-	ti := -1
+	var touching []int
 	for idx := range d.cfg.tries {
 		if d.tryEmitted[idx] {
 			// An enclosing try that is already being emitted owns its
@@ -1033,17 +1106,37 @@ func (d *dctx) forwardTryBodyOnly(lo, hi int) bool {
 			// inside it; only the innermost try starting at lo is emitted.
 			continue
 		}
-		// A second try touching the body (partially overlapping protected or
-		// handler ranges) makes ownership ambiguous.
-		if ti >= 0 {
-			return false
+		touching = append(touching, idx)
+	}
+	if len(touching) == 0 {
+		return false
+	}
+	ti := -1
+	for _, cand := range touching {
+		reg := &d.cfg.tries[cand]
+		if reg.blockStart < lo || reg.blockStart >= hi || reg.blockEnd <= reg.blockStart || reg.blockEnd > hi || len(reg.catches) == 0 {
+			continue
 		}
-		ti = idx
+		// Nested tries fully contained in the candidate's protected body or
+		// catch handler spans are emitted by the candidate's own try emitter;
+		// they do not compete for ownership of the guard body.
+		if d.forwardTryOwnsNested(reg, cand, touching) {
+			if ti >= 0 {
+				return false
+			}
+			ti = cand
+		}
 	}
 	if ti < 0 {
 		return false
 	}
 	reg := &d.cfg.tries[ti]
+	nested := map[int]bool{}
+	for _, idx := range touching {
+		if idx != ti {
+			nested[idx] = true
+		}
+	}
 	// The body starts at the protected range or at a guard prefix that flows
 	// into it, and holds at least one handler, otherwise the emitted try
 	// would not be self-contained.
@@ -1059,7 +1152,7 @@ func (d *dctx) forwardTryBodyOnly(lo, hi int) bool {
 	spans := make([]emitRangeSpan, 1, len(reg.catches)+1)
 	spans[0] = emitRangeSpan{lo: reg.blockStart, hi: reg.blockEnd}
 	for _, h := range reg.catches {
-		end := d.handlerEnd(h)
+		end := d.cfg.handlerBodyEnd(h)
 		if h.start >= reg.blockEnd && h.start == hi && d.handlerSharedWithNormal(h, reg) {
 			// The handler entry is the shared continuation the guard jumps
 			// to. A shared handler is emitted as an empty catch clause and its
@@ -1093,15 +1186,17 @@ func (d *dctx) forwardTryBodyOnly(lo, hi int) bool {
 		return false
 	}
 	for b := lo; b < hi; b++ {
-		if idx, ok := d.cfg.tryAt[b]; ok && (b != reg.blockStart || idx != ti) {
+		if idx, ok := d.cfg.tryAt[b]; ok && (b != reg.blockStart || idx != ti) && !nested[idx] {
 			return false
 		}
 		if hidx, ok := d.cfg.handlerAt[b]; ok {
 			if hidx < 0 || hidx >= len(d.cfg.handlers) {
 				return false
 			}
-			// Foreign and shared handler entries are not owned by this try.
-			if h := d.cfg.handlers[hidx]; h.tryIndex != ti || h.start != b {
+			// Foreign and shared handler entries are not owned by this try;
+			// handlers of contained nested tries are emitted by those tries.
+			h := d.cfg.handlers[hidx]
+			if (h.tryIndex != ti || h.start != b) && !nested[h.tryIndex] {
 				return false
 			}
 		}

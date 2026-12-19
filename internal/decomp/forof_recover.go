@@ -458,11 +458,47 @@ func forOfStartsWithCloseNoise(stmts []Stmt, proto *forOfProtocol) bool {
 			return proto.closeProtocolTry(x)
 		case *Throw:
 			return proto.protocolStmt(x, "")
+		case *Let:
+			return forOfCloseStagingValue(x.Value, proto)
+		case *Assign:
+			if v, ok := x.Target.(*Var); ok {
+				return forOfCloseNoiseName(v.Name) && forOfCloseStagingValue(x.Value, proto)
+			}
+			return false
+		case *ExprStmt:
+			return forOfCloseStagingValue(x.Value, proto)
 		default:
 			return false
 		}
 	}
-	return false
+	return true
+}
+
+// forOfCloseNoiseName reports a compiler register or temporary name used by
+// iterator-close handler staging. Source bindings and arguments do not match.
+func forOfCloseNoiseName(name string) bool {
+	return strings.HasPrefix(name, "$") || forLooksLikeTemp(name)
+}
+
+// forOfCloseStagingValue recognizes pure values the compiler stages in close
+// handlers: the caught exception, proven protocol values, and literal close
+// flags such as !!false.
+func forOfCloseStagingValue(e Expr, proto *forOfProtocol) bool {
+	if e == nil {
+		return true
+	}
+	switch x := e.(type) {
+	case *Var:
+		return x.Name == "$exception" || proto.tempName(x.Name) || forLooksLikeTemp(x.Name)
+	case *Const:
+		return true
+	case *Un:
+		if x.Op == "!" || x.Op == "!!" {
+			return forOfCloseStagingValue(x.X, proto)
+		}
+		return false
+	}
+	return proto.protocolValue(e)
 }
 
 // forOfDoneGuard recognizes `if (result.done) break;` and its `!!` form.
