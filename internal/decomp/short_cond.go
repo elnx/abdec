@@ -3,6 +3,8 @@ package decomp
 import (
 	"fmt"
 	"maps"
+	"strconv"
+	"strings"
 
 	"github.com/elnx/abdec/internal/isa"
 )
@@ -38,11 +40,6 @@ func (d *dctx) recoverShortCircuitCond(i, hi int, lp *loop, last isa.Inst) (int,
 	}
 	if _, ok := d.cfg.handlerAt[i]; ok {
 		return 0, false
-	}
-	if anonymousLambdaMethod(d.m) {
-		if _, ok := d.cfg.tryAt[i]; ok {
-			return 0, false
-		}
 	}
 
 	b1 := blocks[i]
@@ -185,10 +182,33 @@ func (d *dctx) recoverShortCircuitCond(i, hi int, lp *loop, last isa.Inst) (int,
 	if d.cfg.ipdom != nil {
 		join = d.cfg.ipdom[i]
 	}
-	if join > hi || (join >= 0 && join <= i) {
+	if join >= 0 && join <= i {
 		return 0, false
 	}
+	trueTerm := d.immediateTerminal(trueBlk)
+	falseTerm := d.immediateTerminal(falseBlk)
+	if join < 0 && !trueTerm && !falseTerm {
+		// A branch arm that contains early returns has no single
+		// postdominator, so ipdom is unavailable. Recover a forward join
+		// when both short-circuit outcomes have closed arms that either
+		// terminate or reach the same merge block.
+		if j := d.shortCondJoinFallback(i, trueBlk, falseBlk); j > i {
+			join = j
+		}
+	}
 	useJoin := join > i && join <= hi && join < n
+	if useJoin == false && join > hi && join < n && trueBlk < hi && falseBlk < hi {
+		// A nested try start can split the enclosing try body just before a
+		// short-circuit pair whose join lies in the outer range. Allow the
+		// pair to own that full span only when the enclosing range owns the
+		// join, mirroring guardArmJoin's nested-try split handling.
+		if len(d.ranges) >= 2 {
+			outer := d.ranges[len(d.ranges)-2]
+			if join > outer.lo && join <= outer.hi {
+				useJoin = true
+			}
+		}
+	}
 	if lp != nil && (!useJoin || join >= lp.end) {
 		return 0, false
 	}
@@ -198,8 +218,6 @@ func (d *dctx) recoverShortCircuitCond(i, hi int, lp *loop, last isa.Inst) (int,
 	if useJoin && (trueBlk > join || falseBlk > join) {
 		return 0, false
 	}
-	trueTerm := d.immediateTerminal(trueBlk)
-	falseTerm := d.immediateTerminal(falseBlk)
 	if !useJoin {
 		if !trueTerm && !falseTerm {
 			return 0, false
@@ -281,10 +299,6 @@ func (d *dctx) shortCondOperand(b *block, allowStmts bool) (shortCondTest, []Stm
 		if norm == "" || d.env.acc == nil {
 			return shortCondTest{}, nil, false
 		}
-	} else if anonymousLambdaMethod(d.m) {
-		if last := body[len(body)-1].Insn; last == nil || (last.Acc != isa.AccOut && last.Acc != isa.AccInOut) {
-			return shortCondTest{}, nil, false
-		}
 	}
 	prevInline := d.inlineCalls
 	d.inlineCalls = !allowStmts
@@ -319,6 +333,86 @@ func (d *dctx) shortCondOperand(b *block, allowStmts bool) (shortCondTest, []Stm
 		return shortCondTest{}, nil, false
 	}
 	return shortCondTest{operand: d.acc(), jumpTruth: jumpTruth}, emitted, true
+}
+
+// shortCondJoinFallback finds a forward merge block for a short-circuit pair
+// whose ipdom is unavailable because an arm contains early exits. Both outcomes
+// must have closed arms: every normal edge stays forward inside the arm or
+// reaches join, and an arm either terminates or reaches join. The search is
+// deliberately conservative and declines at the first violating edge.
+func (d *dctx) shortCondJoinFallback(i, trueBlk, falseBlk int) int {
+	if d == nil || d.cfg == nil {
+		return -1
+	}
+	n := len(d.cfg.blocks)
+	reach := func(start int) map[int]bool {
+		seen := map[int]bool{}
+		stack := []int{start}
+		for len(stack) > 0 {
+			x := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			if x < 0 || x >= n || seen[x] || !d.cfg.reachable[x] {
+				continue
+			}
+			seen[x] = true
+			for _, s := range d.cfg.blocks[x].succ {
+				stack = append(stack, s)
+			}
+		}
+		return seen
+	}
+	ra, rb := reach(trueBlk), reach(falseBlk)
+	for j := i + 1; j < n; j++ {
+		if j == trueBlk || j == falseBlk || !ra[j] || !rb[j] || !d.cfg.reachable[j] {
+			continue
+		}
+		if !d.shortCondArmClosed(i, trueBlk, falseBlk, j) ||
+			!d.shortCondArmClosed(i, falseBlk, trueBlk, j) {
+			continue
+		}
+		return j
+	}
+	return -1
+}
+
+// shortCondArmClosed reports whether every normal path from start either
+// terminates or reaches join without crossing the sibling outcome or leaving
+// the forward region (i, join).
+func (d *dctx) shortCondArmClosed(i, start, other, join int) bool {
+	n := len(d.cfg.blocks)
+	seen := map[int]bool{}
+	stack := []int{start}
+	for len(stack) > 0 {
+		x := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if x == join {
+			continue
+		}
+		if x <= i || x >= join || x == other || x >= n {
+			return false
+		}
+		if seen[x] {
+			continue
+		}
+		if !d.cfg.reachable[x] {
+			continue
+		}
+		seen[x] = true
+		succ := d.cfg.blocks[x].succ
+		if len(succ) == 0 {
+			continue
+		}
+		for _, s := range succ {
+			if s == join {
+				continue
+			}
+			if s == other || s <= i || s >= join || s <= x {
+				return false
+			}
+			stack = append(stack, s)
+		}
+	}
+	return seen[start]
 }
 
 // emitShortCondJoin emits a two-outcome If whose branches meet at join.
@@ -562,6 +656,15 @@ func simplifyBoolCond(e Expr) Expr {
 		cond := simplifyBoolCond(x.Cond)
 		then := simplifyBoolCond(x.Then)
 		els := simplifyBoolCond(x.Else)
+		if v, ok := constCondition(cond); ok {
+			if v {
+				return then
+			}
+			return els
+		}
+		if exprEqual(then, els) && tempSafe(cond) {
+			return then
+		}
 		if isBoolConstExpr(then, false) && isBoolConstExpr(els, true) {
 			return negateTruthiness(cond)
 		}
@@ -597,6 +700,15 @@ func simplifyBoolValue(e Expr) Expr {
 		cond := simplifyBoolCond(x.Cond)
 		then := simplifyBoolValue(x.Then)
 		els := simplifyBoolValue(x.Else)
+		if v, ok := constCondition(cond); ok {
+			if v {
+				return then
+			}
+			return els
+		}
+		if exprEqual(then, els) && tempSafe(cond) {
+			return then
+		}
 		if isBoolConstExpr(then, false) && isBoolConstExpr(els, true) {
 			return negateBoolValue(cond)
 		}
@@ -735,4 +847,338 @@ func isBoolConstExpr(e Expr, v bool) bool {
 		return c.Text == "true"
 	}
 	return c.Text == "false"
+}
+
+// constValue is a primitive literal value used only for provable condition
+// folding. Runtime references, property reads, calls and conversions are never
+// treated as constants.
+type constValue struct {
+	kind uint8
+	b    bool
+	num  float64
+	str  string
+}
+
+const (
+	constUndefined uint8 = iota
+	constNull
+	constBool
+	constNumber
+	constString
+)
+
+func (v constValue) truthy() bool {
+	switch v.kind {
+	case constUndefined, constNull:
+		return false
+	case constBool:
+		return v.b
+	case constNumber:
+		return v.num != 0
+	case constString:
+		return v.str != ""
+	}
+	return false
+}
+
+func (v constValue) typeName() string {
+	switch v.kind {
+	case constUndefined:
+		return "undefined"
+	case constNull:
+		return "object"
+	case constBool:
+		return "boolean"
+	case constNumber:
+		return "number"
+	case constString:
+		return "string"
+	}
+	return ""
+}
+
+func unquoteConstString(text string) (string, bool) {
+	if len(text) < 2 || (text[0] != '"' && text[0] != '\'') || text[len(text)-1] != text[0] {
+		return "", false
+	}
+	if text[0] == '\'' {
+		text = `"` + strings.ReplaceAll(text[1:len(text)-1], `"`, `\"`) + `"`
+	}
+	s, err := strconv.Unquote(text)
+	if err != nil {
+		return "", false
+	}
+	return s, true
+}
+
+func parseConstValue(e Expr) (constValue, bool) {
+	c, ok := e.(*Const)
+	if !ok {
+		return constValue{}, false
+	}
+	switch c.Text {
+	case "undefined":
+		return constValue{kind: constUndefined}, true
+	case "null":
+		return constValue{kind: constNull}, true
+	case "true":
+		return constValue{kind: constBool, b: true}, true
+	case "false":
+		return constValue{kind: constBool, b: false}, true
+	}
+	if s, ok := unquoteConstString(c.Text); ok {
+		return constValue{kind: constString, str: s}, true
+	}
+	if c.Text != "" && strings.ContainsRune("0123456789+-.", rune(c.Text[0])) {
+		if f, err := strconv.ParseFloat(c.Text, 64); err == nil {
+			return constValue{kind: constNumber, num: f}, true
+		}
+	}
+	return constValue{}, false
+}
+
+// evalConstExpr evaluates an expression built only from literal primitives and
+// operators whose result is independent of runtime bindings. Short-circuit
+// operators may fold when their decisive left operand is known, because the
+// unneeded right operand is not evaluated at runtime either.
+func evalConstExpr(e Expr) (constValue, bool) {
+	switch x := e.(type) {
+	case *Const:
+		return parseConstValue(x)
+	case *Un:
+		switch strings.TrimSpace(x.Op) {
+		case "!":
+			v, ok := evalConstExpr(x.X)
+			if !ok {
+				return constValue{}, false
+			}
+			return constValue{kind: constBool, b: !v.truthy()}, true
+		case "!!":
+			v, ok := evalConstExpr(x.X)
+			if !ok {
+				return constValue{}, false
+			}
+			return constValue{kind: constBool, b: v.truthy()}, true
+		case "-":
+			v, ok := evalConstExpr(x.X)
+			if !ok || v.kind != constNumber {
+				return constValue{}, false
+			}
+			return constValue{kind: constNumber, num: -v.num}, true
+		case "+":
+			v, ok := evalConstExpr(x.X)
+			if !ok {
+				return constValue{}, false
+			}
+			if v.kind == constNumber {
+				return v, true
+			}
+			return constValue{}, false
+		case "typeof":
+			v, ok := evalConstExpr(x.X)
+			if !ok {
+				return constValue{}, false
+			}
+			return constValue{kind: constString, str: v.typeName()}, true
+		case "void":
+			if _, ok := evalConstExpr(x.X); !ok {
+				return constValue{}, false
+			}
+			return constValue{kind: constUndefined}, true
+		}
+	case *Bin:
+		switch x.Op {
+		case "&&":
+			l, ok := evalConstExpr(x.L)
+			if !ok {
+				return constValue{}, false
+			}
+			if !l.truthy() {
+				return l, true
+			}
+			return evalConstExpr(x.R)
+		case "||":
+			l, ok := evalConstExpr(x.L)
+			if !ok {
+				return constValue{}, false
+			}
+			if l.truthy() {
+				return l, true
+			}
+			return evalConstExpr(x.R)
+		case "===", "!==", "==", "!=":
+			l, lok := evalConstExpr(x.L)
+			r, rok := evalConstExpr(x.R)
+			if !lok || !rok {
+				return constValue{}, false
+			}
+			eq, ok := constEqual(l, r, x.Op == "==" || x.Op == "!=")
+			if !ok {
+				return constValue{}, false
+			}
+			if x.Op == "!==" || x.Op == "!=" {
+				eq = !eq
+			}
+			return constValue{kind: constBool, b: eq}, true
+		case "<", "<=", ">", ">=":
+			l, lok := evalConstExpr(x.L)
+			r, rok := evalConstExpr(x.R)
+			if !lok || !rok {
+				return constValue{}, false
+			}
+			if l.kind == constNumber && r.kind == constNumber {
+				switch x.Op {
+				case "<":
+					return constValue{kind: constBool, b: l.num < r.num}, true
+				case "<=":
+					return constValue{kind: constBool, b: l.num <= r.num}, true
+				case ">":
+					return constValue{kind: constBool, b: l.num > r.num}, true
+				case ">=":
+					return constValue{kind: constBool, b: l.num >= r.num}, true
+				}
+			}
+			if l.kind == constString && r.kind == constString {
+				switch x.Op {
+				case "<":
+					return constValue{kind: constBool, b: l.str < r.str}, true
+				case "<=":
+					return constValue{kind: constBool, b: l.str <= r.str}, true
+				case ">":
+					return constValue{kind: constBool, b: l.str > r.str}, true
+				case ">=":
+					return constValue{kind: constBool, b: l.str >= r.str}, true
+				}
+			}
+		}
+	}
+	return constValue{}, false
+}
+
+// constEqual implements equality for literal primitives. Loose equality
+// covers the same-kind and null/undefined cases; unsupported coercions stay
+// unknown instead of guessing.
+func constEqual(l, r constValue, loose bool) (bool, bool) {
+	if !loose {
+		if l.kind != r.kind {
+			return false, true
+		}
+		switch l.kind {
+		case constUndefined, constNull:
+			return true, true
+		case constBool:
+			return l.b == r.b, true
+		case constNumber:
+			return l.num == r.num, true
+		case constString:
+			return l.str == r.str, true
+		}
+	}
+	if l.kind == constNull && r.kind == constUndefined || l.kind == constUndefined && r.kind == constNull {
+		return true, true
+	}
+	if l.kind != r.kind {
+		return false, false
+	}
+	switch l.kind {
+	case constUndefined, constNull:
+		return true, true
+	case constBool:
+		return l.b == r.b, true
+	case constNumber:
+		return l.num == r.num, true
+	case constString:
+		return l.str == r.str, true
+	}
+	return false, false
+}
+
+func constCondition(e Expr) (bool, bool) {
+	v, ok := evalConstExpr(e)
+	if !ok {
+		return false, false
+	}
+	return v.truthy(), true
+}
+
+// stmtsHaveControlFlow reports whether any nested statement defines a jump
+// label or transfers control. Pruning a constant branch that carries such a
+// statement could leave a goto without its target or drop audit-visible
+// protected-body code, so those branches stay unchanged.
+func stmtsHaveControlFlow(stmts []Stmt) bool {
+	found := false
+	forEachStmt(stmts, func(s Stmt) {
+		switch s.(type) {
+		case *Label, *Goto, *Throw, *Return, *Break, *Continue:
+			found = true
+		}
+	})
+	return found
+}
+
+// simplifyBranchShapes folds provably constant If conditions and removes
+// empty then branches without dropping condition evaluation. An
+// if/then/else whose then arm is empty becomes the negated condition around
+// the else arm; a lone empty then arm becomes the evaluated condition
+// statement (which the later no-op pass drops when it is pure).
+func simplifyBranchShapes(stmts []Stmt) []Stmt {
+	out := make([]Stmt, 0, len(stmts))
+	for _, s := range stmts {
+		switch x := s.(type) {
+		case *If:
+			x.Then = simplifyBranchShapes(x.Then)
+			x.Else = simplifyBranchShapes(x.Else)
+			if v, ok := constCondition(x.Cond); ok {
+				if v && !stmtsHaveControlFlow(x.Else) {
+					out = append(out, x.Then...)
+					continue
+				}
+				if !v && !stmtsHaveControlFlow(x.Then) {
+					out = append(out, x.Else...)
+					continue
+				}
+			}
+			if len(x.Then) == 0 {
+				if len(x.Else) == 0 {
+					if !tempSafe(x.Cond) {
+						out = append(out, &ExprStmt{Value: x.Cond})
+					}
+					continue
+				}
+				x.Cond = negateTruthiness(x.Cond)
+				x.Then = x.Else
+				x.Else = nil
+			}
+			out = append(out, x)
+		case *While:
+			x.Body = simplifyBranchShapes(x.Body)
+			out = append(out, x)
+		case *DoWhile:
+			x.Body = simplifyBranchShapes(x.Body)
+			out = append(out, x)
+		case *For:
+			x.Init = simplifyBranchShapes(x.Init)
+			x.Post = simplifyBranchShapes(x.Post)
+			x.Body = simplifyBranchShapes(x.Body)
+			out = append(out, x)
+		case *ForOf:
+			x.Body = simplifyBranchShapes(x.Body)
+			out = append(out, x)
+		case *Switch:
+			for i := range x.Cases {
+				x.Cases[i].Body = simplifyBranchShapes(x.Cases[i].Body)
+			}
+			out = append(out, x)
+		case *Try:
+			x.Body = simplifyBranchShapes(x.Body)
+			for i := range x.Catches {
+				x.Catches[i].Body = simplifyBranchShapes(x.Catches[i].Body)
+			}
+			x.Finally = simplifyBranchShapes(x.Finally)
+			out = append(out, x)
+		default:
+			out = append(out, s)
+		}
+	}
+	return out
 }

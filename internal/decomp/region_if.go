@@ -32,7 +32,9 @@ func (d *dctx) emitRegionIf(r *region, i, hi int, lp *loop) (int, bool) {
 	// accumulator temporary because nothing merges at the join; keep that
 	// shape so the guard does not gain bookkeeping locals.
 	if t == r.join && r.then == nil && d.regionArmIsTerminal(r.els, f) {
+		saved := d.env.clone()
 		body := d.capture(func() { d.emitBlock(d.cfg.blocks[f], false) })
+		d.env = saved
 		d.emitted[f] = true
 		d.emit(&If{Cond: negate(cond), Then: body})
 		d.setAcc(undefinedExpr())

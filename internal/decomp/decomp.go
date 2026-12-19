@@ -130,6 +130,11 @@ type dctx struct {
 	// region arm owns that edge; the generic fallback keeps terminal targets on
 	// the diagnostic path so iterator-close and rethrow recovery can see them.
 	allowTerminalExit bool
+	// entryEnv records the environment of a forward edge that the linear walk
+	// will resume at a later block. The walk restores it when the previous block
+	// did not fall through, so a branch body's register writes cannot leak into
+	// a sibling arm emitted later in layout order.
+	entryEnv map[int]*env
 
 	// switchPlanHi carries the enclosing protected-range end into a split
 	// emitTryBody subrange so switch dispatch chains that cross a nested try
@@ -610,6 +615,46 @@ func (d *dctx) emitBlock(b *block, skipLast bool) {
 	}
 }
 
+// firstUnemittedBefore returns the first unemitted reachable block in
+// [lo, next), or next when none remains. A structured conditional can finish
+// at a join while blocks between the branch and that join are owned by another
+// edge (for example a sibling dispatch chain reached through a goto); scanning
+// them in layout order keeps their environment connected instead of leaving
+// them to the flat fallback.
+func (d *dctx) firstUnemittedBefore(lo, next, hi int) int {
+	if next > hi {
+		next = hi
+	}
+	for x := lo; x < next && x < len(d.cfg.blocks); x++ {
+		if d.cfg.reachable[x] && !d.emitted[x] {
+			return x
+		}
+	}
+	return next
+}
+
+// saveEntryEnv records the current environment as the entry state of a forward
+// target that may be resumed by the linear block walk.
+func (d *dctx) saveEntryEnv(target int) {
+	if d == nil || target < 0 || target >= len(d.cfg.blocks) {
+		return
+	}
+	if d.entryEnv == nil {
+		d.entryEnv = map[int]*env{}
+	}
+	d.entryEnv[target] = d.env.clone()
+}
+
+// restoreEntryEnv installs the saved entry state for target when available.
+func (d *dctx) restoreEntryEnv(target int) {
+	if d == nil || d.entryEnv == nil {
+		return
+	}
+	if e := d.entryEnv[target]; e != nil {
+		d.env = e.clone()
+	}
+}
+
 func (d *dctx) emitRange(lo, hi int, lp *loop) {
 	if d.depth > maxEmitDepth {
 		if lo < len(d.cfg.blocks) {
@@ -625,6 +670,7 @@ func (d *dctx) emitRange(lo, hi int, lp *loop) {
 		d.depth--
 		d.ranges = d.ranges[:len(d.ranges)-1]
 	}()
+	linearFlow := true
 	for i := lo; i < hi; {
 		if i < 0 || i >= len(d.cfg.blocks) {
 			break
@@ -636,16 +682,22 @@ func (d *dctx) emitRange(lo, hi int, lp *loop) {
 			} else {
 				i++
 			}
+			linearFlow = true
 			continue
 		}
 		if hidx, ok := d.cfg.handlerAt[i]; ok && !d.handled[i] {
 			d.emitUnstructuredCatch(d.cfg.handlers[hidx])
 			i++
+			linearFlow = false
 			continue
 		}
 		if d.emitted[i] || !d.cfg.reachable[i] {
 			i++
 			continue
+		}
+		if !linearFlow {
+			d.restoreEntryEnv(i)
+			linearFlow = true
 		}
 		// Region-driven structured emission. Each hook only claims its own
 		// region kind and declines otherwise, so the specialized emitters below
@@ -656,6 +708,7 @@ func (d *dctx) emitRange(lo, hi int, lp *loop) {
 			} else {
 				i++
 			}
+			linearFlow = true
 			continue
 		}
 		if next, ok := d.emitRegionLoopAt(i, hi, lp); ok {
@@ -664,6 +717,7 @@ func (d *dctx) emitRange(lo, hi int, lp *loop) {
 			} else {
 				i++
 			}
+			linearFlow = true
 			continue
 		}
 		if next, ok := d.emitRegionSwitchAt(i, hi, lp); ok {
@@ -672,6 +726,7 @@ func (d *dctx) emitRange(lo, hi int, lp *loop) {
 			} else {
 				i++
 			}
+			linearFlow = true
 			continue
 		}
 		if next, ok := d.emitRegionTryAt(i, hi, lp); ok {
@@ -680,6 +735,7 @@ func (d *dctx) emitRange(lo, hi int, lp *loop) {
 			} else {
 				i++
 			}
+			linearFlow = true
 			continue
 		}
 		if next, ok := d.recoverSwitch(i, hi, lp); ok {
@@ -688,11 +744,13 @@ func (d *dctx) emitRange(lo, hi int, lp *loop) {
 			} else {
 				i++
 			}
+			linearFlow = true
 			continue
 		}
 		if l := d.cfg.loops[i]; l != nil && l != lp && l.end > i && (l.end <= hi || d.loopCrossesSplitTry(l, hi)) {
 			d.emitLoop(l)
 			i = l.end
+			linearFlow = true
 			continue
 		}
 		b := d.cfg.blocks[i]
@@ -700,13 +758,16 @@ func (d *dctx) emitRange(lo, hi int, lp *loop) {
 		if last.Insn != nil && last.Insn.Jump && last.Insn.Cond {
 			next := d.emitConditional(b, i, hi, lp, last)
 			if next > i && next <= hi {
-				i = next
+				adv := d.firstUnemittedBefore(i+1, next, hi)
+				linearFlow = adv == next
+				i = adv
 			} else {
 				if next > hi && d.forwardExitFor(next) != nil {
 					for _, st := range d.forwardExitStmts(next) {
 						d.emit(st)
 					}
 				}
+				linearFlow = next <= i || next == i+1
 				i++
 			}
 			continue
@@ -716,6 +777,9 @@ func (d *dctx) emitRange(lo, hi int, lp *loop) {
 			d.emitBlock(b, true)
 			d.emitted[i] = true
 			t := d.cfg.blockAtOffset(last.Target)
+			if t > i && t != i+1 {
+				d.saveEntryEnv(t)
+			}
 			switch {
 			case t < 0:
 				d.emit(&Comment{Text: fmt.Sprintf("bad jump target %d", last.Target)})
@@ -757,11 +821,14 @@ func (d *dctx) emitRange(lo, hi int, lp *loop) {
 				d.emit(&Comment{Text: fmt.Sprintf("unstructured jump to block %d", t)})
 				d.emit(d.gotoStmt(t))
 			}
+			linearFlow = t == i+1
 			i++
 			continue
 		}
 		d.emitBlock(b, false)
 		d.emitted[i] = true
+		last = b.insts[len(b.insts)-1]
+		linearFlow = last.Insn != nil && !isTerminator(last)
 		i++
 	}
 }
@@ -785,6 +852,9 @@ func (d *dctx) emitConditional(b *block, i, hi int, lp *loop, last isa.Inst) int
 		d.emit(&Comment{Text: fmt.Sprintf("bad jump target %d", last.Target)})
 		return -1
 	}
+	if t > i {
+		d.saveEntryEnv(t)
+	}
 	if normal, keep, ok := d.tryGeneratorResumeGuard(i, cond, t, f); ok {
 		keepGeneratorMode = keep
 		return normal
@@ -798,7 +868,9 @@ func (d *dctx) emitConditional(b *block, i, hi int, lp *loop, last isa.Inst) int
 		_, isTry := d.cfg.tryAt[t]
 		_, isHandler := d.cfg.handlerAt[t]
 		if !isTry && !isHandler {
+			saved := d.env.clone()
 			body := d.capture(func() { d.emitBlock(d.cfg.blocks[t], false) })
+			d.env = saved
 			d.emit(&If{Cond: cond, Then: body})
 			d.setAcc(undefinedExpr())
 			return f
@@ -839,14 +911,18 @@ func (d *dctx) emitConditional(b *block, i, hi int, lp *loop, last isa.Inst) int
 	// Early-exit guard: one successor returns/throws and the other falls
 	// through. This shape is common for error checks and try/catch entry.
 	if t == f+1 && f < hi && !d.emitted[f] && d.immediateTerminal(f) {
+		saved := d.env.clone()
 		body := d.capture(func() { d.emitBlock(d.cfg.blocks[f], false) })
+		d.env = saved
 		d.emitted[f] = true
 		d.emit(&If{Cond: negate(cond), Then: body})
 		d.setAcc(undefinedExpr())
 		return t
 	}
 	if f == t+1 && t < hi && !d.emitted[t] && d.immediateTerminal(t) {
+		saved := d.env.clone()
 		body := d.capture(func() { d.emitBlock(d.cfg.blocks[t], false) })
+		d.env = saved
 		d.emitted[t] = true
 		d.emit(&If{Cond: cond, Then: body})
 		d.setAcc(undefinedExpr())
@@ -854,7 +930,7 @@ func (d *dctx) emitConditional(b *block, i, hi int, lp *loop, last isa.Inst) int
 	}
 	// A forward branch that leaves the current emission range to a normal
 	// outer target keeps the condition visible as an explicit guard. The
-	// fallthrough stays in this range and the target is emitted by the
+	// linearFlow stays in this range and the target is emitted by the
 	// enclosing walk or the coverage pass. An enclosing forward-conditional
 	// region also supplies the target's merged register/accumulator state.
 	armJoin := -1
@@ -1060,9 +1136,9 @@ func (d *dctx) armCrossesInto(start, thenLo, join int) bool {
 	return false
 }
 
-// emitSharedTargetArm emits the fallthrough arm of a conditional whose target
+// emitSharedTargetArm emits the linearFlow arm of a conditional whose target
 // t is shared with that arm: the branch taken edge lands on t, and the
-// fallthrough arm can also reach t. The guard covers only [f,t); the enclosing
+// linearFlow arm can also reach t. The guard covers only [f,t); the enclosing
 // walk resumes at t so the shared continuation is emitted once with the merged
 // environment. It returns false when the shape is not this shared-target form.
 func (d *dctx) emitSharedTargetArm(cond Expr, i, t, f, join, hi int, lp *loop) (int, bool) {
