@@ -1740,7 +1740,12 @@ func resolveCaptureAliasTarget(name string, caller *abc.Method, callerEnv map[st
 		if i, ok := argIndex(src, n); ok {
 			if i < hiddenArgCount(caller, n) && w.realParams {
 				// Hidden arguments have no rendered binding when the caller
-				// uses a recovered parameter list instead of `...args`.
+				// uses a recovered parameter list instead of `...args`. The
+				// inferred receiver is the exception: it renders as this and
+				// the caller's rewrite renames its argument register.
+				if i == w.skipArg {
+					return src, true
+				}
 				return "", false
 			}
 			return src, true

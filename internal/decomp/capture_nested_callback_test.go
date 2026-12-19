@@ -64,7 +64,7 @@ func TestNamedObjectLiteralCallbackInlinesCaptureOrigin(t *testing.T) {
 		t.Fatalf("named object-literal callback was not inlined:\n%s", StmtsToString(cache.get(f, c.Methods[1]).res.Stmts))
 	}
 	parentOut := StmtsToString(cache.get(f, c.Methods[1]).res.Stmts)
-	if !strings.Contains(parentOut, "onMessage: (arg0, arg1) => a4") {
+	if !strings.Contains(parentOut, "onMessage: (arg0_2, arg1_2) => a4") {
 		t.Fatalf("callback did not bind to parent a4 binding:\n%s", parentOut)
 	}
 	if strings.Contains(parentOut, "$capture_") {

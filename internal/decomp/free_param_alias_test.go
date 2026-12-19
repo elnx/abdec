@@ -61,7 +61,7 @@ func TestInlinedLambdaChildBindsShadowedOuterParam(t *testing.T) {
 	if !strings.Contains(out, "outer_capture_a4") || !strings.Contains(out, "= () => outer_capture_a4") {
 		t.Fatalf("child arrow did not bind the shadowed outer parameter:\n%s", out)
 	}
-	if !strings.Contains(out, "let outer_capture_a4 = a4;") {
+	if !strings.Contains(out, "let outer_capture_a4 = arg1;") {
 		t.Fatalf("outer alias initialization missing:\n%s", out)
 	}
 }

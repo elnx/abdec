@@ -324,6 +324,12 @@ func cleanupModuleMainStmts(f *abc.File, c *abc.Class, m *abc.Method, cache *met
 	}
 	e.res.Stmts = out
 	e.invalidateNormalized()
+	// The cached signature rewrite and inferred types were computed from the
+	// unstripped statements, where compiler scaffolding still referenced
+	// hidden arguments. Recompute them from the cleaned body so the emitted
+	// signature no longer falls back to a variadic args list.
+	e.rewrite = nil
+	e.types = nil
 }
 
 type moduleMainPendingTemp struct {

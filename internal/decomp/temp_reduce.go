@@ -35,6 +35,7 @@ func (d *dctx) reduceTemps(stmts []Stmt) []Stmt {
 		stmts = tempDropDead(stmts, dead)
 	}
 	stmts = tempFreshen(stmts, stats, raw)
+	stmts = fuseBoolAccDiamonds(stmts, raw)
 	// tempFreshen changes which temporaries are read, so the dead-value sweep
 	// recomputes the use summary instead of trusting the stale one above.
 	return deadValueReduce(stmts)

@@ -185,3 +185,38 @@ func TestSyntheticParamsWhenDebugInfoHasNoArgNames(t *testing.T) {
 		t.Fatalf("body did not use synthesized parameter:\n%s", body)
 	}
 }
+
+func TestSyntheticParamsAllowCapturedRawUserArg(t *testing.T) {
+	m := &abc.Method{ID: 7, Name: "#~@0>#run", Code: &abc.Code{NumArgs: 5}}
+	key := lexOwnSlotKey{method: m.ID, off: 0, slot: 0}
+	graph := &closureGraph{
+		ownSlots:   map[lexOwnSlotKey]lexSlotNameInfo{key: {name: "a4", flags: lexNameGeneric, seen: true}},
+		slotArgs:   map[lexOwnSlotKey]int{key: 4},
+		slotArgBad: map[lexOwnSlotKey]bool{},
+		argNames:   map[uint32]map[int]string{},
+	}
+	res := &Result{Stmts: []Stmt{&Return{Value: varExpr("a4")}}}
+	w := planBodyRewriteWithGraph(m, res, graph)
+	if !w.realParams || w.paramList() != "arg0: any, arg1: any" {
+		t.Fatalf("signature = %q (real=%v), want arg0/arg1", w.paramList(), w.realParams)
+	}
+	if w.renames["a4"] != "arg1" {
+		t.Fatalf("captured arg rename = %v, want a4 -> arg1", w.renames)
+	}
+}
+
+func TestSyntheticParamsRejectCapturedHiddenArg(t *testing.T) {
+	m := &abc.Method{ID: 8, Name: "#~@0>#run", Code: &abc.Code{NumArgs: 5}}
+	key := lexOwnSlotKey{method: m.ID, off: 0, slot: 0}
+	graph := &closureGraph{
+		ownSlots:   map[lexOwnSlotKey]lexSlotNameInfo{key: {name: "args", seen: true}},
+		slotArgs:   map[lexOwnSlotKey]int{key: 0},
+		slotArgBad: map[lexOwnSlotKey]bool{},
+		argNames:   map[uint32]map[int]string{},
+	}
+	res := &Result{Stmts: []Stmt{&Return{Value: varExpr("a4")}}}
+	w := planBodyRewriteWithGraph(m, res, graph)
+	if w.realParams || !strings.Contains(w.paramList(), "...args") {
+		t.Fatalf("hidden capture kept real params: %q", w.paramList())
+	}
+}

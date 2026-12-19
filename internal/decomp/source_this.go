@@ -190,7 +190,8 @@ func planBodyRewriteImpl(m *abc.Method, r *Result, graph *closureGraph, e *metho
 	// evidence: ambiguous, conflicting or shadowed recovered names must keep
 	// failing closed to the variadic args signature.
 	if !hasParams && !useReal && hidden == 3 && n >= hidden &&
-		!debugArgNameEvidence(m, hidden) && !closureArgNameEvidence(graph, m) {
+		!debugArgNameEvidence(m, hidden) && !closureArgNameEvidence(graph, m) &&
+		!closureCapturesHiddenArg(graph, m, hidden, recv) {
 		if bindings, ok := syntheticArgParamBindings(m, hidden, recv, r,
 			namesOf(r.Stmts), raw, bodyIdentsOf(r.Stmts)); ok {
 			// The argument layout is proven even when names were
@@ -522,12 +523,45 @@ func closureArgNameEvidence(graph *closureGraph, m *abc.Method) bool {
 			continue
 		}
 		if graph.slotArgBad[key] {
+			// Conflicting capture slots make the argument origin ambiguous.
 			return true
 		}
 		if arg, ok := graph.slotArgs[key]; ok && arg >= hidden && arg < n {
-			// A captured user argument is later referenced by raw register
-			// name inside the closure; renaming the caller's parameter would
-			// break that mapping, so keep the fallback signature.
+			// A slot name that is not a plain register placeholder is real
+			// source-name evidence; ambiguous conflict slots (info.bad) also
+			// fail closed. A generic aN cell only captures the raw argument,
+			// which is renamed together with the synthesized parameter, so it
+			// does not block a fixed signature on its own.
+			info, hasInfo := graph.ownSlots[key]
+			if !hasInfo || info.bad || info.name != "" && info.flags&lexNameGeneric == 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// closureCapturesHiddenArg reports whether a closure slot in m carries a
+// hidden argument (function object, new target or the arguments/args binding)
+// other than the inferred receiver. Such a capture has no rendered binding when
+// the signature uses fixed parameters, so the variadic fallback must stay.
+func closureCapturesHiddenArg(graph *closureGraph, m *abc.Method, hidden, recv int) bool {
+	if graph == nil || m == nil {
+		return false
+	}
+	for key, info := range graph.ownSlots {
+		if key.method != m.ID {
+			continue
+		}
+		if info.name == "args" || info.name == "arguments" {
+			return true
+		}
+		if arg, ok := graph.slotArgs[key]; ok && arg >= 0 && arg < hidden && arg != recv {
+			// The last hidden slot is the compiler receiver, which renders as
+			// this even when the method body no longer touches its register.
+			if hidden == 3 && arg == 2 {
+				continue
+			}
 			return true
 		}
 	}
