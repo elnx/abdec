@@ -1859,11 +1859,46 @@ func buildInlinedArrow(f *abc.File, caller *abc.Method, ce *methodEntry, w bodyR
 	}
 	// Parameter/local bindings must not collide with the caller's recoverable
 	// parameter names, otherwise invalidating and recomputing the caller's
-	// rewrite could lose source parameter recovery.
+	// rewrite could lose source parameter recovery. A binding that is wholly
+	// local to the lambda (never used free) can instead be alpha-renamed to a
+	// fresh name, keeping the inline safe while preserving both the caller's
+	// source parameter and the lambda's binding.
+	var collisions []string
 	for name := range boundFlat {
 		if callerEnvReserved(name, caller, w, ce) {
+			collisions = append(collisions, name)
+		}
+	}
+	sort.Strings(collisions)
+	rawRefsForRename := rawIdentRefs(stmts)
+	var declTypeOverrides map[string]string
+	for _, name := range collisions {
+		if free[name] || rawRefsForRename[name] {
 			return nil, false
 		}
+		fresh := freshLambdaBoundName(name, params, free, boundFlat, globals, callerEnv, w, stmts)
+		if fresh == "" {
+			return nil, false
+		}
+		stmts = alphaRenameLambdaStmts(stmts, name, fresh)
+		for i := range params {
+			if params[i] == name {
+				params[i] = fresh
+			}
+		}
+		for i, d := range declNames {
+			if d == name {
+				declNames[i] = fresh
+				if typ := le.res.DeclTypes[name]; typ != "" {
+					if declTypeOverrides == nil {
+						declTypeOverrides = map[string]string{}
+					}
+					declTypeOverrides[fresh] = typ
+				}
+			}
+		}
+		delete(boundFlat, name)
+		boundFlat[fresh] = true
 	}
 	names := make([]string, 0, len(free))
 	for name := range free {
@@ -1914,6 +1949,9 @@ func buildInlinedArrow(f *abc.File, caller *abc.Method, ce *methodEntry, w bodyR
 			continue
 		}
 		if strings.HasPrefix(name, "$") {
+			if globals[name] {
+				continue
+			}
 			return nil, false
 		}
 		if raw, exists := callerEnv[name]; exists {
@@ -1937,7 +1975,7 @@ func buildInlinedArrow(f *abc.File, caller *abc.Method, ce *methodEntry, w bodyR
 			}
 			continue
 		}
-		if globals[name] {
+		if globals[name] || knownGlobalNames[name] {
 			continue
 		}
 		if callerAllowsCapturePassThrough(f, caller, ce, name) {
@@ -1954,7 +1992,11 @@ func buildInlinedArrow(f *abc.File, caller *abc.Method, ce *methodEntry, w bodyR
 	if len(declNames) > 0 {
 		prefix := make([]Stmt, 0, len(declNames))
 		for _, d := range declNames {
-			prefix = append(prefix, &Let{Name: d, Type: le.res.DeclTypes[d], Decl: true})
+			typ := le.res.DeclTypes[d]
+			if t, ok := declTypeOverrides[d]; ok {
+				typ = t
+			}
+			prefix = append(prefix, &Let{Name: d, Type: typ, Decl: true})
 		}
 		combined := make([]Stmt, 0, len(prefix)+len(stmts))
 		combined = append(combined, prefix...)
@@ -2051,6 +2093,364 @@ func callerEnvReserved(name string, caller *abc.Method, w bodyRewrite, ce *metho
 		}
 	}
 	return false
+}
+
+// freshLambdaBoundName picks an identifier for alpha-renaming a lambda-bound
+// name so it cannot collide with any name visible at the inline site or inside
+// the lambda body.
+func freshLambdaBoundName(old string, params []string, free, boundFlat, globals map[string]bool,
+	callerEnv map[string]string, w bodyRewrite, stmts []Stmt) string {
+	used := map[string]bool{}
+	for name := range free {
+		used[name] = true
+	}
+	for name := range boundFlat {
+		used[name] = true
+	}
+	for name := range globals {
+		used[name] = true
+	}
+	for _, name := range params {
+		used[name] = true
+	}
+	for rendered, raw := range callerEnv {
+		used[rendered] = true
+		used[raw] = true
+	}
+	for raw, rendered := range w.renames {
+		used[raw] = true
+		used[rendered] = true
+	}
+	for _, p := range w.params {
+		used[p.name] = true
+	}
+	for name := range bodyIdentNames(stmts) {
+		used[name] = true
+	}
+	base := strings.TrimLeft(old, "$")
+	if base == "" {
+		base = "value"
+	}
+	for i := 2; i < 1000; i++ {
+		candidate := base + "_" + strconv.Itoa(i)
+		if used[candidate] || isReservedWord(candidate) || candidate == "this" ||
+			candidate == "arguments" || candidate == "args" || isArgVarName(candidate) ||
+			!validIdent(candidate) {
+			continue
+		}
+		return candidate
+	}
+	return ""
+}
+
+// alphaRenameLambdaStmts renames every occurrence of old to fresh in a lambda
+// body. Callers only use it when old is bound inside the body and never read
+// free, so all declarations and references form one alpha-equivalent binding
+// graph even when an inner scope shadows the outer binding.
+func alphaRenameLambdaStmts(stmts []Stmt, old, fresh string) []Stmt {
+	if old == "" || fresh == "" || old == fresh || len(stmts) == 0 {
+		return stmts
+	}
+	return alphaRenameStmtList(stmts, old, fresh)
+}
+
+func alphaRenameStmtList(stmts []Stmt, old, fresh string) []Stmt {
+	var out []Stmt
+	for i, s := range stmts {
+		ns := alphaRenameStmt(s, old, fresh)
+		if ns != s && out == nil {
+			out = make([]Stmt, len(stmts))
+			copy(out, stmts[:i])
+		}
+		if out != nil {
+			out[i] = ns
+		}
+	}
+	if out == nil {
+		return stmts
+	}
+	return out
+}
+
+func alphaRenameStmt(s Stmt, old, fresh string) Stmt {
+	switch x := s.(type) {
+	case *Let:
+		name := x.Name
+		if name == old {
+			name = fresh
+		}
+		val := alphaRenameExpr(x.Value, old, fresh)
+		if name == x.Name && val == x.Value {
+			return x
+		}
+		return &Let{Name: name, Type: x.Type, Value: val, Decl: x.Decl}
+	case *Assign:
+		target := alphaRenameExpr(x.Target, old, fresh)
+		val := alphaRenameExpr(x.Value, old, fresh)
+		if target == x.Target && val == x.Value {
+			return x
+		}
+		return &Assign{Target: target, Value: val}
+	case *ExprStmt:
+		val := alphaRenameExpr(x.Value, old, fresh)
+		if val == x.Value {
+			return x
+		}
+		return &ExprStmt{Value: val}
+	case *Return:
+		val := alphaRenameExpr(x.Value, old, fresh)
+		if val == x.Value {
+			return x
+		}
+		return &Return{Value: val}
+	case *If:
+		cond := alphaRenameExpr(x.Cond, old, fresh)
+		then := alphaRenameStmtList(x.Then, old, fresh)
+		els := alphaRenameStmtList(x.Else, old, fresh)
+		if cond == x.Cond && sameStmtSlice(then, x.Then) && sameStmtSlice(els, x.Else) {
+			return x
+		}
+		return &If{Cond: cond, Then: then, Else: els}
+	case *While:
+		cond := alphaRenameExpr(x.Cond, old, fresh)
+		body := alphaRenameStmtList(x.Body, old, fresh)
+		if cond == x.Cond && sameStmtSlice(body, x.Body) {
+			return x
+		}
+		return &While{Cond: cond, Body: body}
+	case *DoWhile:
+		cond := alphaRenameExpr(x.Cond, old, fresh)
+		body := alphaRenameStmtList(x.Body, old, fresh)
+		if cond == x.Cond && sameStmtSlice(body, x.Body) {
+			return x
+		}
+		return &DoWhile{Cond: cond, Body: body}
+	case *For:
+		init := alphaRenameStmtList(x.Init, old, fresh)
+		cond := alphaRenameExpr(x.Cond, old, fresh)
+		post := alphaRenameStmtList(x.Post, old, fresh)
+		body := alphaRenameStmtList(x.Body, old, fresh)
+		if cond == x.Cond && sameStmtSlice(init, x.Init) && sameStmtSlice(post, x.Post) && sameStmtSlice(body, x.Body) {
+			return x
+		}
+		return &For{Init: init, Cond: cond, Post: post, Body: body}
+	case *ForOf:
+		decl := x.Decl
+		if decl == old {
+			decl = fresh
+		}
+		iter := alphaRenameExpr(x.Iterable, old, fresh)
+		body := alphaRenameStmtList(x.Body, old, fresh)
+		if decl == x.Decl && iter == x.Iterable && sameStmtSlice(body, x.Body) {
+			return x
+		}
+		return &ForOf{Decl: decl, Key: x.Key, Iterable: iter, Body: body}
+	case *Switch:
+		disc := alphaRenameExpr(x.Discriminant, old, fresh)
+		changed := disc != x.Discriminant
+		cases := make([]SwitchCase, len(x.Cases))
+		for i, c := range x.Cases {
+			value := alphaRenameExpr(c.Value, old, fresh)
+			body := alphaRenameStmtList(c.Body, old, fresh)
+			if value != c.Value || !sameStmtSlice(body, c.Body) {
+				changed = true
+			}
+			cases[i] = SwitchCase{Value: value, Body: body}
+		}
+		if !changed {
+			return x
+		}
+		return &Switch{Discriminant: disc, Cases: cases}
+	case *Throw:
+		val := alphaRenameExpr(x.Value, old, fresh)
+		if val == x.Value {
+			return x
+		}
+		return &Throw{Value: val}
+	case *Try:
+		body := alphaRenameStmtList(x.Body, old, fresh)
+		changed := !sameStmtSlice(body, x.Body)
+		catches := make([]Catch, len(x.Catches))
+		for i, c := range x.Catches {
+			param := c.Param
+			if param == old {
+				param = fresh
+			}
+			nb := alphaRenameStmtList(c.Body, old, fresh)
+			if param != c.Param || !sameStmtSlice(nb, c.Body) {
+				changed = true
+			}
+			catches[i] = Catch{Type: c.Type, Param: param, Body: nb}
+		}
+		finally := alphaRenameStmtList(x.Finally, old, fresh)
+		if !sameStmtSlice(finally, x.Finally) {
+			changed = true
+		}
+		if !changed {
+			return x
+		}
+		return &Try{Body: body, Catches: catches, Finally: finally}
+	}
+	return s
+}
+
+func alphaRenameExpr(e Expr, old, fresh string) Expr {
+	switch x := e.(type) {
+	case nil:
+		return nil
+	case *Var:
+		if x.Name == old {
+			return &Var{Name: fresh}
+		}
+		return x
+	case *Prop:
+		obj := alphaRenameExpr(x.Obj, old, fresh)
+		if obj == x.Obj {
+			return x
+		}
+		return &Prop{Obj: obj, Name: x.Name}
+	case *Index:
+		obj := alphaRenameExpr(x.Obj, old, fresh)
+		idx := alphaRenameExpr(x.Idx, old, fresh)
+		if obj == x.Obj && idx == x.Idx {
+			return x
+		}
+		return &Index{Obj: obj, Idx: idx}
+	case *Call:
+		callee := alphaRenameExpr(x.Callee, old, fresh)
+		args := alphaRenameExprs(x.Args, old, fresh)
+		if callee == x.Callee && sameExprSlice(args, x.Args) {
+			return x
+		}
+		return &Call{Callee: callee, Args: args}
+	case *New:
+		callee := alphaRenameExpr(x.Callee, old, fresh)
+		args := alphaRenameExprs(x.Args, old, fresh)
+		if callee == x.Callee && sameExprSlice(args, x.Args) {
+			return x
+		}
+		return &New{Callee: callee, Args: args}
+	case *Bin:
+		l := alphaRenameExpr(x.L, old, fresh)
+		r := alphaRenameExpr(x.R, old, fresh)
+		if l == x.L && r == x.R {
+			return x
+		}
+		return &Bin{Op: x.Op, L: l, R: r}
+	case *Un:
+		inner := alphaRenameExpr(x.X, old, fresh)
+		if inner == x.X {
+			return x
+		}
+		return &Un{Op: x.Op, X: inner}
+	case *Ternary:
+		cond := alphaRenameExpr(x.Cond, old, fresh)
+		then := alphaRenameExpr(x.Then, old, fresh)
+		els := alphaRenameExpr(x.Else, old, fresh)
+		if cond == x.Cond && then == x.Then && els == x.Else {
+			return x
+		}
+		return &Ternary{Cond: cond, Then: then, Else: els}
+	case *ObjectLit:
+		changed := false
+		fields := make([]ObjectField, len(x.Fields))
+		for i, f := range x.Fields {
+			value := alphaRenameExpr(f.Value, old, fresh)
+			if value != f.Value {
+				changed = true
+			}
+			fields[i] = ObjectField{Key: f.Key, Value: value}
+		}
+		if !changed {
+			return x
+		}
+		return &ObjectLit{Fields: fields}
+	case *ArrayLit:
+		elems := alphaRenameExprs(x.Elems, old, fresh)
+		if sameExprSlice(elems, x.Elems) {
+			return x
+		}
+		return &ArrayLit{Elems: elems, Spread: x.Spread}
+	case *Await:
+		inner := alphaRenameExpr(x.X, old, fresh)
+		if inner == x.X {
+			return x
+		}
+		return &Await{X: inner}
+	case *Cast:
+		inner := alphaRenameExpr(x.X, old, fresh)
+		if inner == x.X {
+			return x
+		}
+		return &Cast{X: inner, Type: x.Type}
+	case *ProtocolExpr:
+		target := alphaRenameExpr(x.Target, old, fresh)
+		if target == x.Target {
+			return x
+		}
+		cp := *x
+		cp.Target = target
+		return &cp
+	case *Arrow:
+		params := x.Params
+		if slices.Contains(params, old) {
+			params = append([]string(nil), params...)
+			for i, p := range params {
+				if p == old {
+					params[i] = fresh
+				}
+			}
+		}
+		if x.Result != nil {
+			res := alphaRenameExpr(x.Result, old, fresh)
+			if res == x.Result && sameStringSlice(params, x.Params) {
+				return x
+			}
+			cp := *x
+			cp.Params = params
+			cp.Result = res
+			return &cp
+		}
+		body := alphaRenameStmtList(x.Body, old, fresh)
+		if sameStmtSlice(body, x.Body) && sameStringSlice(params, x.Params) {
+			return x
+		}
+		cp := *x
+		cp.Params = params
+		cp.Body = body
+		return &cp
+	}
+	return e
+}
+
+func alphaRenameExprs(list []Expr, old, fresh string) []Expr {
+	var out []Expr
+	for i, e := range list {
+		ne := alphaRenameExpr(e, old, fresh)
+		if ne != e && out == nil {
+			out = make([]Expr, len(list))
+			copy(out, list[:i])
+		}
+		if out != nil {
+			out[i] = ne
+		}
+	}
+	if out == nil {
+		return list
+	}
+	return out
+}
+
+func sameStringSlice(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // resolveClosureOwnCells resolves method-owned lexical cells (IR/legacy $lex

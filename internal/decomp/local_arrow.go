@@ -867,6 +867,9 @@ func buildLocalArrowPlan(f *abc.File, parent *abc.Method, pe *methodEntry, pw bo
 			continue
 		}
 		if strings.HasPrefix(fname, "$") {
+			if globals[fname] {
+				continue
+			}
 			return nil, false
 		}
 		if siblings[fname] {
@@ -905,7 +908,7 @@ func buildLocalArrowPlan(f *abc.File, parent *abc.Method, pe *methodEntry, pw bo
 			hasLocalRef = true
 			continue
 		}
-		if globals[fname] {
+		if globals[fname] || knownGlobalNames[fname] {
 			continue
 		}
 		if callerAllowsCapturePassThrough(f, parent, pe, fname) {

@@ -262,6 +262,36 @@ func TestLocalArrowShadowingFailsClosed(t *testing.T) {
 	})
 }
 
+func TestLocalArrowAllowsAmbientGlobalReference(t *testing.T) {
+	callerBody := []Stmt{
+		&Let{Name: "p", Decl: true, Value: intExpr(0)},
+		callStmt("bump"),
+		&Return{},
+	}
+	lambdaBody := []Stmt{
+		&Assign{Target: varExpr("p"), Value: &Bin{Op: "+", L: varExpr("p"), R: intExpr(1)}},
+		&ExprStmt{Value: &Call{
+			Callee: &Prop{Obj: varExpr("console"), Name: "log"},
+			Args:   []Expr{&Prop{Obj: varExpr("Color"), Name: "Red"}},
+		}},
+		&Return{},
+	}
+	fx := newLocalArrowFixture(t, "run", 0, callerBody, []localLambdaSpec{
+		{name: "#*@0*#bump", args: 3, body: lambdaBody},
+	})
+	prepareGroupRendering(fx.f, []*abc.Class{fx.c}, fx.cache)
+	if !fx.cache.inlined[fx.c.Methods[1]] {
+		t.Fatalf("ambient-global local arrow was not reconstructed:\n%s", renderLambdaFixture(fx))
+	}
+	out := renderLambdaFixture(fx)
+	if !strings.Contains(out, "let bump = () => {") || !strings.Contains(out, "console.log(Color.Red);") {
+		t.Fatalf("ambient global reference missing from local arrow:\n%s", out)
+	}
+	if strings.Contains(out, "bump(...") {
+		t.Fatalf("reconstructed local arrow definition was not suppressed:\n%s", out)
+	}
+}
+
 func TestPromiseExecutorCapturesInline(t *testing.T) {
 	callerBody := []Stmt{
 		&Let{Name: "samgr", Decl: true, Value: &Call{Callee: varExpr("getContextObject")}},

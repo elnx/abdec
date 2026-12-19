@@ -845,3 +845,122 @@ func TestEmitCapturedLocalSurvivesCleanup(t *testing.T) {
 		t.Fatalf("captured local stores were dropped:\n%s", got)
 	}
 }
+
+func TestLambdaInlineAlphaRenamesNestedArrowBindingCollision(t *testing.T) {
+	fx := newLambdaFixture(t, "#~@0>#run", "$lambda", 4, 5,
+		[]Stmt{
+			&Let{Name: "promise", Type: "any", Decl: true},
+			&Assign{Target: varExpr("promise"), Value: &Call{Callee: varExpr("send")}},
+			&Return{Value: &New{Callee: varExpr("Promise"), Args: []Expr{varExpr("$lambda")}}},
+		},
+		[]Stmt{
+			&ExprStmt{Value: &Call{
+				Callee: &Prop{Obj: varExpr("promise"), Name: "then"},
+				Args: []Expr{&Arrow{
+					Params: []string{"arg0"},
+					Body:   []Stmt{callStmt("a3", varExpr("arg0"))},
+				}},
+			}},
+			&Return{},
+		},
+		nil,
+	)
+	fx.c.Methods[0].DebugInfo = &abc.DebugInfo{Locals: []abc.LocalVariable{{Name: "arg0", Register: 3, Type: "any"}}}
+	prepareGroupRendering(fx.f, []*abc.Class{fx.c}, fx.cache)
+	if !fx.cache.inlined[fx.c.Methods[1]] {
+		t.Fatalf("lambda with shadowed nested binding was not inlined:\n%s", renderLambdaFixture(fx))
+	}
+	out := renderLambdaFixture(fx)
+	for _, want := range []string{
+		"run(arg0: any)",
+		"new Promise((arg0_1, arg1) => {",
+		"promise.then((arg0_2) => {",
+		"arg0_1(arg0_2);",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing alpha-renamed inline fragment %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "$lambda(") || strings.Contains(out, "(arg0) =>") {
+		t.Fatalf("standalone lambda or shadowed binding leaked:\n%s", out)
+	}
+}
+
+func TestLambdaInlineAlphaRenamesHoistedLocalCollision(t *testing.T) {
+	fx := newLambdaFixture(t, "#~@0>#run", "$lambda", 4, 5,
+		[]Stmt{
+			&Return{Value: &New{Callee: varExpr("Promise"), Args: []Expr{varExpr("$lambda")}}},
+		},
+		[]Stmt{
+			&Assign{Target: varExpr("arg0"), Value: intExpr(1)},
+			&Return{},
+		},
+		nil,
+	)
+	fx.c.Methods[0].DebugInfo = &abc.DebugInfo{Locals: []abc.LocalVariable{{Name: "arg0", Register: 3, Type: "any"}}}
+	fx.cache.m[fx.c.Methods[1]].res.Decls = []string{"arg0"}
+	fx.cache.m[fx.c.Methods[1]].res.DeclTypes = map[string]string{"arg0": "number"}
+	prepareGroupRendering(fx.f, []*abc.Class{fx.c}, fx.cache)
+	if !fx.cache.inlined[fx.c.Methods[1]] {
+		t.Fatalf("lambda with colliding hoisted local was not inlined:\n%s", renderLambdaFixture(fx))
+	}
+	out := renderLambdaFixture(fx)
+	if !strings.Contains(out, "let arg0_2: number;") || !strings.Contains(out, "arg0_2 = 1;") {
+		t.Fatalf("hoisted local was not alpha-renamed with its type:\n%s", out)
+	}
+	if strings.Contains(out, "$lambda(") || strings.Contains(out, "let arg0: number;") {
+		t.Fatalf("standalone lambda or colliding declaration leaked:\n%s", out)
+	}
+}
+
+func TestLambdaInlineCollidingFreeAndBoundFailsClosed(t *testing.T) {
+	fx := newLambdaFixture(t, "#~@0>#run", "$lambda", 4, 5,
+		[]Stmt{
+			&Return{Value: &New{Callee: varExpr("Promise"), Args: []Expr{varExpr("$lambda")}}},
+		},
+		[]Stmt{
+			&ExprStmt{Value: &Call{Callee: varExpr("consume"), Args: []Expr{varExpr("arg0")}}},
+			&ExprStmt{Value: &Arrow{
+				Params: []string{"arg0"},
+				Body:   []Stmt{callStmt("a3", varExpr("arg0"))},
+			}},
+			&Return{},
+		},
+		nil,
+	)
+	fx.c.Methods[0].DebugInfo = &abc.DebugInfo{Locals: []abc.LocalVariable{{Name: "arg0", Register: 3, Type: "any"}}}
+	prepareGroupRendering(fx.f, []*abc.Class{fx.c}, fx.cache)
+	if len(fx.cache.inlined) != 0 {
+		t.Fatalf("ambiguous free/bound collision was inlined: %v", fx.cache.inlined)
+	}
+	out := renderLambdaFixture(fx)
+	if !strings.Contains(out, "new Promise($lambda)") || !strings.Contains(out, "$lambda(arg0_1") {
+		t.Fatalf("ambiguous collision did not fail closed:\n%s", out)
+	}
+}
+
+func TestLambdaInlineAllowsAmbientGlobalReference(t *testing.T) {
+	fx := newLambdaFixture(t, "#~@0>#run", "$lambda", 4, 4,
+		[]Stmt{
+			&Let{Name: "promise", Decl: true, Value: &Call{Callee: varExpr("send")}},
+			&Return{Value: &New{Callee: varExpr("Promise"), Args: []Expr{varExpr("$lambda")}}},
+		},
+		[]Stmt{
+			&ExprStmt{Value: &Call{Callee: &Prop{Obj: varExpr("console"), Name: "log"}, Args: []Expr{&Prop{Obj: varExpr("Color"), Name: "Red"}}}},
+			&ExprStmt{Value: &Call{Callee: varExpr("a3"), Args: []Expr{varExpr("promise")}}},
+			&Return{},
+		},
+		nil,
+	)
+	prepareGroupRendering(fx.f, []*abc.Class{fx.c}, fx.cache)
+	if !fx.cache.inlined[fx.c.Methods[1]] {
+		t.Fatalf("ambient-global lambda was not inlined:\n%s", renderLambdaFixture(fx))
+	}
+	out := renderLambdaFixture(fx)
+	if !strings.Contains(out, "console.log(Color.Red);") || !strings.Contains(out, "arg0_2(promise);") {
+		t.Fatalf("ambient global or captured local missing after inline:\n%s", out)
+	}
+	if strings.Contains(out, "$lambda(") {
+		t.Fatalf("inlined lambda definition was not suppressed:\n%s", out)
+	}
+}
