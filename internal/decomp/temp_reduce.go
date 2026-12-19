@@ -845,6 +845,23 @@ func tempFoldDiamond(stmts []Stmt, i int, stats map[string]*tempInfo, raw string
 	if countUsesInExpr(thenVal, l.Name) > 0 || countUsesInExpr(elseVal, l.Name) > 0 {
 		return stmts, false
 	}
+	if exprEqual(thenVal, elseVal) {
+		if !tempSafe(ternCond) {
+			return stmts, false
+		}
+		if info.loads == 0 {
+			if tempSafe(thenVal) {
+				info.loads, info.stores = 0, 0
+				return append(stmts[:i], stmts[i+2:]...), true
+			}
+			info.stores = 1
+			stmts[i] = tempStore(l.Name, l.Decl, thenVal)
+			return append(stmts[:i+1], stmts[i+2:]...), true
+		}
+		info.stores = 1
+		stmts[i] = tempStore(l.Name, l.Decl, thenVal)
+		return append(stmts[:i+1], stmts[i+2:]...), true
+	}
 	tern := &Ternary{Cond: ternCond, Then: thenVal, Else: elseVal}
 	if info.loads == 0 {
 		// The accumulator is never read. Keep the conditional evaluation only

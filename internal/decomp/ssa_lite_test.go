@@ -225,7 +225,7 @@ func TestFoldBranchValuesSynthetic(t *testing.T) {
 			want: "let x: number = f();\nx = x ? x + 1 : x - 1;\n",
 		},
 		{
-			name: "both arms write same value keeps condition",
+			name: "both arms write same value keeps effectful condition",
 			in: []Stmt{
 				&If{
 					Cond: optCall("check"),
@@ -233,7 +233,18 @@ func TestFoldBranchValuesSynthetic(t *testing.T) {
 					Else: []Stmt{branchAssign("x", intExpr(1))},
 				},
 			},
-			want: "x = check() ? 1 : 1;\n",
+			want: "if (check()) {\n  x = 1;\n} else {\n  x = 1;\n}\n",
+		},
+		{
+			name: "both arms write same value folds pure condition",
+			in: []Stmt{
+				&If{
+					Cond: varExpr("c"),
+					Then: []Stmt{branchAssign("x", intExpr(1))},
+					Else: []Stmt{branchAssign("x", intExpr(1))},
+				},
+			},
+			want: "x = 1;\n",
 		},
 		{
 			name: "goto between binding and if",

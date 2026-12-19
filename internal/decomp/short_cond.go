@@ -3,6 +3,7 @@ package decomp
 import (
 	"fmt"
 	"maps"
+	"math/big"
 	"strconv"
 	"strings"
 
@@ -693,6 +694,17 @@ func simplifyBoolCond(e Expr) Expr {
 				}
 				return r
 			}
+			if v, ok := evalConstExpr(r); ok {
+				if x.Op == "&&" && v.truthy() {
+					return l
+				}
+				if x.Op == "||" && !v.truthy() {
+					return l
+				}
+				if tempSafe(l) {
+					return r
+				}
+			}
 			return &Bin{Op: x.Op, L: l, R: r}
 		}
 	}
@@ -876,6 +888,7 @@ type constValue struct {
 	b    bool
 	num  float64
 	str  string
+	big  *big.Int
 }
 
 const (
@@ -884,6 +897,7 @@ const (
 	constBool
 	constNumber
 	constString
+	constBigInt
 )
 
 func (v constValue) truthy() bool {
@@ -896,6 +910,8 @@ func (v constValue) truthy() bool {
 		return v.num != 0
 	case constString:
 		return v.str != ""
+	case constBigInt:
+		return v.big != nil && v.big.Sign() != 0
 	}
 	return false
 }
@@ -912,6 +928,8 @@ func (v constValue) typeName() string {
 		return "number"
 	case constString:
 		return "string"
+	case constBigInt:
+		return "bigint"
 	}
 	return ""
 }
@@ -948,6 +966,12 @@ func parseConstValue(e Expr) (constValue, bool) {
 	if s, ok := unquoteConstString(c.Text); ok {
 		return constValue{kind: constString, str: s}, true
 	}
+	if text := strings.TrimSpace(c.Text); len(text) >= 2 && text[len(text)-1] == 'n' &&
+		strings.ContainsRune("0123456789+-", rune(text[0])) {
+		if b, ok := new(big.Int).SetString(text[:len(text)-1], 0); ok {
+			return constValue{kind: constBigInt, big: b}, true
+		}
+	}
 	if c.Text != "" && strings.ContainsRune("0123456789+-.", rune(c.Text[0])) {
 		if f, err := strconv.ParseFloat(c.Text, 64); err == nil {
 			return constValue{kind: constNumber, num: f}, true
@@ -980,16 +1004,22 @@ func evalConstExpr(e Expr) (constValue, bool) {
 			return constValue{kind: constBool, b: v.truthy()}, true
 		case "-":
 			v, ok := evalConstExpr(x.X)
-			if !ok || v.kind != constNumber {
+			if !ok {
 				return constValue{}, false
 			}
-			return constValue{kind: constNumber, num: -v.num}, true
+			if v.kind == constNumber {
+				return constValue{kind: constNumber, num: -v.num}, true
+			}
+			if v.kind == constBigInt && v.big != nil {
+				return constValue{kind: constBigInt, big: new(big.Int).Neg(v.big)}, true
+			}
+			return constValue{}, false
 		case "+":
 			v, ok := evalConstExpr(x.X)
 			if !ok {
 				return constValue{}, false
 			}
-			if v.kind == constNumber {
+			if v.kind == constNumber || v.kind == constBigInt {
 				return v, true
 			}
 			return constValue{}, false
@@ -1057,6 +1087,19 @@ func evalConstExpr(e Expr) (constValue, bool) {
 					return constValue{kind: constBool, b: l.num >= r.num}, true
 				}
 			}
+			if l.kind == constBigInt && r.kind == constBigInt && l.big != nil && r.big != nil {
+				cmp := l.big.Cmp(r.big)
+				switch x.Op {
+				case "<":
+					return constValue{kind: constBool, b: cmp < 0}, true
+				case "<=":
+					return constValue{kind: constBool, b: cmp <= 0}, true
+				case ">":
+					return constValue{kind: constBool, b: cmp > 0}, true
+				case ">=":
+					return constValue{kind: constBool, b: cmp >= 0}, true
+				}
+			}
 			if l.kind == constString && r.kind == constString {
 				switch x.Op {
 				case "<":
@@ -1091,10 +1134,16 @@ func constEqual(l, r constValue, loose bool) (bool, bool) {
 			return l.num == r.num, true
 		case constString:
 			return l.str == r.str, true
+		case constBigInt:
+			return l.big != nil && r.big != nil && l.big.Cmp(r.big) == 0, true
 		}
 	}
-	if l.kind == constNull && r.kind == constUndefined || l.kind == constUndefined && r.kind == constNull {
-		return true, true
+	// Loose equality with null/undefined only matches null/undefined. Any
+	// other primitive literal is never loosely equal to either.
+	if (l.kind == constNull || l.kind == constUndefined) || (r.kind == constNull || r.kind == constUndefined) {
+		ln := l.kind == constNull || l.kind == constUndefined
+		rn := r.kind == constNull || r.kind == constUndefined
+		return ln && rn, true
 	}
 	if l.kind != r.kind {
 		return false, false
@@ -1108,6 +1157,8 @@ func constEqual(l, r constValue, loose bool) (bool, bool) {
 		return l.num == r.num, true
 	case constString:
 		return l.str == r.str, true
+	case constBigInt:
+		return l.big != nil && r.big != nil && l.big.Cmp(r.big) == 0, true
 	}
 	return false, false
 }
@@ -1120,15 +1171,17 @@ func constCondition(e Expr) (bool, bool) {
 	return v.truthy(), true
 }
 
-// stmtsHaveControlFlow reports whether any nested statement defines a jump
-// label or transfers control. Pruning a constant branch that carries such a
-// statement could leave a goto without its target or drop audit-visible
-// protected-body code, so those branches stay unchanged.
+// stmtsHaveControlFlow reports whether any nested statement defines or uses an
+// unresolved label, or hides raw text that may reference one. Pruning a
+// constant branch that carries such a statement could leave a goto without its
+// target, so those branches stay unchanged. Plain control transfers
+// (break/continue/return/throw) are local to the dead branch and do not block
+// folding a provably constant condition.
 func stmtsHaveControlFlow(stmts []Stmt) bool {
 	found := false
 	forEachStmt(stmts, func(s Stmt) {
 		switch s.(type) {
-		case *Label, *Goto, *Throw, *Return, *Break, *Continue:
+		case *Label, *Goto, *RawStmt, *Throw:
 			found = true
 		}
 	})

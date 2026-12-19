@@ -281,6 +281,23 @@ func orderedAccDiamondTernary(l *Let, ifStmt *If) (Expr, bool) {
 	if optExprUses(thenVal, l.Name) > 0 || optExprUses(elseVal, l.Name) > 0 {
 		return nil, false
 	}
+	if exprEqual(thenVal, elseVal) {
+		if !tempSafe(ifStmt.Cond) && !tempSafe(l.Value) {
+			return nil, false
+		}
+		cond := ifStmt.Cond
+		if v, ok := ifStmt.Cond.(*Var); ok && v.Name == l.Name {
+			cond = l.Value
+		} else if exprEqual(ifStmt.Cond, l.Value) && tempSafe(l.Value) {
+			cond = l.Value
+		} else if !tempSafe(l.Value) || !tempPure(ifStmt.Cond) || optExprUses(ifStmt.Cond, l.Name) != 0 {
+			return nil, false
+		}
+		if !tempSafe(cond) {
+			return nil, false
+		}
+		return thenVal, true
+	}
 	var cond Expr
 	named := !strings.HasPrefix(l.Name, "$")
 	if v, ok := ifStmt.Cond.(*Var); ok && v.Name == l.Name {

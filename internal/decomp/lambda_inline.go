@@ -1479,6 +1479,10 @@ func captureAliasesSafe(stmts []Stmt, aliases map[string]bool) bool {
 	return safe
 }
 
+// dropCaptureDecls removes capture-cell placeholder declarations and writes
+// to the listed aliases. Nested statement nodes are cloned before their child
+// lists are rewritten so speculative callers (lambda inlining and local arrow
+// planning) can discard their result without mutating the cached method tree.
 func dropCaptureDecls(stmts []Stmt, aliases map[string]bool) []Stmt {
 	if len(aliases) == 0 || len(stmts) == 0 {
 		return stmts
@@ -1495,28 +1499,44 @@ func dropCaptureDecls(stmts []Stmt, aliases map[string]bool) []Stmt {
 				continue
 			}
 		case *If:
-			x.Then = dropCaptureDecls(x.Then, aliases)
-			x.Else = dropCaptureDecls(x.Else, aliases)
+			cp := *x
+			cp.Then = dropCaptureDecls(x.Then, aliases)
+			cp.Else = dropCaptureDecls(x.Else, aliases)
+			s = &cp
 		case *While:
-			x.Body = dropCaptureDecls(x.Body, aliases)
+			cp := *x
+			cp.Body = dropCaptureDecls(x.Body, aliases)
+			s = &cp
 		case *DoWhile:
-			x.Body = dropCaptureDecls(x.Body, aliases)
+			cp := *x
+			cp.Body = dropCaptureDecls(x.Body, aliases)
+			s = &cp
 		case *For:
-			x.Init = dropCaptureDecls(x.Init, aliases)
-			x.Post = dropCaptureDecls(x.Post, aliases)
-			x.Body = dropCaptureDecls(x.Body, aliases)
+			cp := *x
+			cp.Init = dropCaptureDecls(x.Init, aliases)
+			cp.Post = dropCaptureDecls(x.Post, aliases)
+			cp.Body = dropCaptureDecls(x.Body, aliases)
+			s = &cp
 		case *ForOf:
-			x.Body = dropCaptureDecls(x.Body, aliases)
+			cp := *x
+			cp.Body = dropCaptureDecls(x.Body, aliases)
+			s = &cp
 		case *Switch:
-			for i := range x.Cases {
-				x.Cases[i].Body = dropCaptureDecls(x.Cases[i].Body, aliases)
+			cp := *x
+			cp.Cases = append([]SwitchCase(nil), x.Cases...)
+			for i := range cp.Cases {
+				cp.Cases[i].Body = dropCaptureDecls(cp.Cases[i].Body, aliases)
 			}
+			s = &cp
 		case *Try:
-			x.Body = dropCaptureDecls(x.Body, aliases)
-			for i := range x.Catches {
-				x.Catches[i].Body = dropCaptureDecls(x.Catches[i].Body, aliases)
+			cp := *x
+			cp.Body = dropCaptureDecls(x.Body, aliases)
+			cp.Catches = append([]Catch(nil), x.Catches...)
+			for i := range cp.Catches {
+				cp.Catches[i].Body = dropCaptureDecls(cp.Catches[i].Body, aliases)
 			}
-			x.Finally = dropCaptureDecls(x.Finally, aliases)
+			cp.Finally = dropCaptureDecls(x.Finally, aliases)
+			s = &cp
 		}
 		out = append(out, s)
 	}

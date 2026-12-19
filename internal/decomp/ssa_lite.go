@@ -94,6 +94,12 @@ func foldBranchValueIf(ifStmt *If) (Stmt, bool) {
 	if !ok || elseName != name {
 		return nil, false
 	}
+	if exprEqual(thenVal, elseVal) {
+		if !tempSafe(ifStmt.Cond) {
+			return nil, false
+		}
+		return &Assign{Target: varExpr(name), Value: thenVal}, true
+	}
 	return &Assign{
 		Target: varExpr(name),
 		Value:  &Ternary{Cond: ifStmt.Cond, Then: thenVal, Else: elseVal},
@@ -129,6 +135,15 @@ func foldBranchValueLet(l *Let, ifStmt *If) (Stmt, bool) {
 	// would observe the outer/TDZ binding instead of the value just assigned.
 	if optExprUses(thenVal, l.Name) > 0 || optExprUses(elseVal, l.Name) > 0 {
 		return nil, false
+	}
+	if exprEqual(thenVal, elseVal) {
+		// Identical arms make the branch result unconditional. Drop the
+		// condition only when evaluating it cannot throw or run accessors;
+		// otherwise keep the original if statement so its evaluation stays.
+		if !tempSafe(ifStmt.Cond) || optExprUses(ifStmt.Cond, l.Name) > 0 {
+			return nil, false
+		}
+		return &Let{Name: l.Name, Type: l.Type, Value: thenVal, Decl: l.Decl}, true
 	}
 	ternCond := ifStmt.Cond
 	condFromSeed := false
