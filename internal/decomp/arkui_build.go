@@ -313,6 +313,15 @@ func parseArkUISequence(ctx *arkuiBuildCtx, stmts []Stmt, allowEmptyPopComp stri
 			if s.Decl && s.Value == nil && strings.HasPrefix(s.Name, "$capture_") {
 				continue
 			}
+			// Reconstructed local-arrow bindings are compiler helper closures
+			// consumed by the component lambdas; the page parser resolves their
+			// calls through the original method index.
+			if s.Decl {
+				switch s.Value.(type) {
+				case *Arrow, *Var:
+					continue
+				}
+			}
 			return nil, false
 		case *ExprStmt:
 			call, ok := s.Value.(*Call)
@@ -1279,6 +1288,7 @@ func parseArkUIForEachNode(ctx *arkuiBuildCtx, lm *abc.Method, comp string) (*ar
 		return nil, false
 	}
 	is = stripArkUIParameterAliases(is, rewrite)
+	is = stripArkUIItemAliases(is, rewrite)
 	if renames := captureReceiverRenames(is, ctx.recv); len(renames) > 0 {
 		is = renameStmts(is, renames)
 	}
@@ -1300,6 +1310,40 @@ func parseArkUIForEachNode(ctx *arkuiBuildCtx, lm *abc.Method, comp string) (*ar
 		ForEachKey:    keyExpr,
 		ForEachKeyPar: keyParams,
 	}, true
+}
+
+// stripArkUIItemAliases drops top-level compiler aliases of the item
+// generator's own parameters (for example `let line = _item`) so the rendered
+// ForEach builder tree is parsed uniformly. The captured binding is recreated
+// from the key-generator parameters on the reconstructed ForEach arrow.
+func stripArkUIItemAliases(stmts []Stmt, w bodyRewrite) []Stmt {
+	if len(stmts) == 0 || !w.realParams || len(w.params) == 0 {
+		return stmts
+	}
+	params := make(map[string]bool, len(w.params))
+	for _, p := range w.params {
+		if p.name != "" {
+			params[p.name] = true
+		}
+	}
+	var out []Stmt
+	for i, st := range stmts {
+		if l, ok := st.(*Let); ok && l.Decl && l.Value != nil {
+			if v, ok := l.Value.(*Var); ok && params[v.Name] {
+				if out == nil {
+					out = append([]Stmt(nil), stmts[:i]...)
+				}
+				continue
+			}
+		}
+		if out != nil {
+			out = append(out, st)
+		}
+	}
+	if out == nil {
+		return stmts
+	}
+	return out
 }
 
 // parseArkUIKeyGenerator reconstructs the key-generator arrow from its

@@ -2,6 +2,8 @@ package decomp
 
 import (
 	"fmt"
+	"slices"
+	"sort"
 	"strings"
 
 	"github.com/elnx/abdec/internal/abc"
@@ -44,8 +46,145 @@ func decompileMethodLegacy(f *abc.File, m *abc.Method) (res *Result, err error) 
 	}
 	res = &Result{Stmts: d.stmts, Notes: d.notes, IR: d.ir}
 	res.Decls, res.DeclTypes = d.resultDecls()
+	if graph := methodClosureGraph(f, m); graph != nil {
+		if restoreCapturedArgAliases(m, res, graph) {
+			d.stmts = res.Stmts
+		}
+	}
 	d.annotateTypes(res)
 	return res, nil
+}
+
+// restoreCapturedArgAliases binds a captured argument register under the
+// source/closure name its nested lambdas read. The legacy emitter suppresses
+// the own-slot store when the recovered slot name matches the argument name;
+// when the method renders a variadic prologue instead of a named parameter the
+// slot name can still differ from the raw register (for example a compiler
+// helper whose closure reads `item` while its argument is `a3`). Inserting the
+// local alias keeps the captured name bound and available to local-arrow
+// reconstruction and audit.
+func restoreCapturedArgAliases(m *abc.Method, res *Result, graph *closureGraph) bool {
+	if m == nil || m.Code == nil || res == nil || graph == nil || len(graph.capturedSlots) == 0 {
+		return false
+	}
+	n := int(m.Code.NumArgs)
+	hidden := hiddenArgCount(m, n)
+	w := planBodyRewriteWithGraph(m, res, graph)
+	renderedArg := func(arg int) string {
+		if arg < 0 || arg >= n {
+			return ""
+		}
+		raw := argVarName(arg)
+		if w.realParams {
+			idx := arg - hidden
+			if idx >= 0 && idx < len(w.params) {
+				return w.params[idx].name
+			}
+			return ""
+		}
+		if r := w.renames[raw]; r != "" {
+			return r
+		}
+		return raw
+	}
+	bound := func(name string) bool {
+		if slices.Contains(res.Decls, name) {
+			return true
+		}
+		found := false
+		forEachStmt(res.Stmts, func(s Stmt) {
+			if found {
+				return
+			}
+			switch x := s.(type) {
+			case *Let:
+				if x.Decl && x.Name == name {
+					found = true
+				}
+			case *Assign:
+				if v, ok := x.Target.(*Var); ok && v.Name == name {
+					found = true
+				}
+			case *ForOf:
+				if x.Decl == name {
+					found = true
+				}
+			case *Try:
+				for _, c := range x.Catches {
+					if c.Param == name {
+						found = true
+					}
+				}
+			}
+		})
+		return found
+	}
+	var added []string
+	seen := map[string]bool{}
+	var keys []lexOwnSlotKey
+	for key := range graph.capturedSlots {
+		if key.method == m.ID {
+			keys = append(keys, key)
+		}
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].off != keys[j].off {
+			return keys[i].off < keys[j].off
+		}
+		return keys[i].slot < keys[j].slot
+	})
+	for _, key := range keys {
+		info, ok := graph.ownSlots[key]
+		if !ok || info.bad || info.name == "" || info.flags&lexNameGeneric != 0 {
+			continue
+		}
+		name := info.name
+		if !validIdent(name) || isReservedWord(name) || strings.HasPrefix(name, "$") || !lexSourceName(name) ||
+			name == "this" || name == "args" || name == "arguments" {
+			continue
+		}
+		arg, ok := graph.slotArgs[key]
+		if !ok || graph.slotArgBad[key] || arg < hidden || arg >= n {
+			continue
+		}
+		if renderedArg(arg) == name || seen[name] || bound(name) {
+			continue
+		}
+		seen[name] = true
+		added = append(added, name)
+	}
+	if len(added) == 0 {
+		return false
+	}
+	// Insert in reverse order after sorting so the emitted prefix follows the
+	// slot order.
+	sort.Strings(added)
+	prefix := make([]Stmt, 0, len(added))
+	for _, name := range added {
+		arg := -1
+		for key := range graph.capturedSlots {
+			if key.method == m.ID {
+				if info, ok := graph.ownSlots[key]; ok && info.name == name {
+					if a, ok := graph.slotArgs[key]; ok {
+						arg = a
+						break
+					}
+				}
+			}
+		}
+		if arg < hidden || arg >= n {
+			continue
+		}
+		prefix = append(prefix, &Let{Name: name, Value: varExpr(argVarName(arg)), Decl: true})
+	}
+	if len(prefix) == 0 {
+		return false
+	}
+	stmts := make([]Stmt, 0, len(prefix)+len(res.Stmts))
+	stmts = append(stmts, prefix...)
+	stmts = append(stmts, res.Stmts...)
+	res.Stmts = stmts
+	return true
 }
 
 // methodHasCapturedOwnLocals reports whether m creates a lexical frame with a

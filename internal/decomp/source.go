@@ -546,7 +546,15 @@ func buildGroup(f *abc.File, g *sourceGroup, abcName string, workers int) groupB
 	cache := newMethodCache()
 	defer cleanupGroupCaches(g.classes)
 	prewarmMethods(f, g.classes, cache, workers)
+	// Closure-convert nested class captures while the defining method still
+	// carries its own lexical bindings. Lambda inlining may drop an otherwise
+	// unreferenced parameter that only a nested class reads, so binding the
+	// captured value at the constructor call site first keeps it live.
+	prepareNestedClassCaptures(f, g.classes, cache)
 	prepareGroupRendering(f, g.classes, cache)
+	// Run again after inlining for class groups whose instantiation sites only
+	// became visible in the caller once a lambda body was copied into it.
+	clear(cache.nestedDone)
 	prepareNestedClassCaptures(f, g.classes, cache)
 	nativeImports := collectNativeImports(f, g.classes)
 	imports, exports := collectModuleData(f, g.classes)

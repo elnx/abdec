@@ -122,6 +122,7 @@ func (c *lexCaptureChain) isWeak(level, slot int) bool {
 // defined; slots whose value could not be named unambiguously are absent.
 type closureGraph struct {
 	captures         map[uint32]*lexCaptureChain
+	captureReads     map[uint32]map[lexOwnSlotKey]bool
 	ownSlots         map[lexOwnSlotKey]lexSlotNameInfo
 	moduleCells      map[lexOwnSlotKey]bool
 	capturedSlots    map[lexOwnSlotKey]bool
@@ -207,6 +208,7 @@ type lexScan struct {
 	graph      *closureGraph
 	module     *lexModuleSymbols
 	conflicts  map[uint32]map[lexSlotKey]bool
+	reads      map[uint32]map[lexOwnSlotKey]bool
 	slotNames  map[lexOwnSlotKey]lexSlotNameInfo
 	slotArgs   map[lexOwnSlotKey]int
 	slotArgBad map[lexOwnSlotKey]bool
@@ -335,6 +337,7 @@ func buildClosureGraph(f *abc.File, c *abc.Class) *closureGraph {
 		graph:      graph,
 		module:     newLexModuleSymbols(f, c),
 		conflicts:  map[uint32]map[lexSlotKey]bool{},
+		reads:      map[uint32]map[lexOwnSlotKey]bool{},
 		slotNames:  map[lexOwnSlotKey]lexSlotNameInfo{},
 		slotArgs:   map[lexOwnSlotKey]int{},
 		slotArgBad: map[lexOwnSlotKey]bool{},
@@ -371,6 +374,7 @@ func buildClosureGraph(f *abc.File, c *abc.Class) *closureGraph {
 	}
 	scan.applyNamespaceCaptures()
 	graph.ownSlots = scan.slotNames
+	graph.captureReads = scan.reads
 	graph.capturedSlots = scan.captured
 	graph.writtenSlots = scan.written
 	graph.slotArgs = scan.slotArgs
@@ -807,7 +811,12 @@ func (s *lexScan) scanMethod(dm *lexMethodCode) bool {
 					ref = nil
 				}
 				if ref != nil && ref.method != m.ID {
-					s.captured[lexOwnSlotKey{method: ref.method, off: ref.off, slot: ref.slot}] = true
+					key := lexOwnSlotKey{method: ref.method, off: ref.off, slot: ref.slot}
+					s.captured[key] = true
+					if s.reads[m.ID] == nil {
+						s.reads[m.ID] = map[lexOwnSlotKey]bool{}
+					}
+					s.reads[m.ID][key] = true
 				}
 				if name != "" || ref != nil {
 					acc = lexRegSym{name: name, origin: ref}

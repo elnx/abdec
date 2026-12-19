@@ -318,15 +318,42 @@ func nestedApplyClassCapturePlan(f *abc.File, c *abc.Class, g *moduleClassGroup,
 	if ctorGraph == nil {
 		return false
 	}
-	// The constructor's capture chain is the canonical class-definition
-	// environment. Methods nested inside a class method have a different chain
-	// and are not instance-method captures.
-	ctorChain := ctorGraph.captures[g.ctor.ID]
-	if ctorChain == nil {
+	// The class-definition environment is the capture chain shared by the
+	// class's methods. An empty constructor (the common compiler shape for a
+	// local class used as a callback object) never reads a lexical variable and
+	// therefore has no capture chain, so fall back to the first instance method
+	// that does.
+	var canonicalOrigins []lexFrameOrigin
+	canonicalLevels := 0
+	canonicalFound := false
+	if ctorChain := ctorGraph.captures[g.ctor.ID]; ctorChain != nil {
+		canonicalOrigins = append([]lexFrameOrigin(nil), ctorChain.origins...)
+		canonicalLevels = len(ctorChain.levels)
+		canonicalFound = true
+	}
+	if !canonicalFound {
+		for _, m := range groupMethods {
+			if m == nil || m == g.ctor || cache.inlined[m] {
+				continue
+			}
+			e := nestedMethodEntry(f, m, cache)
+			graph := nestedClosureGraph(f, m, e)
+			if graph == nil {
+				continue
+			}
+			chain := graph.captures[m.ID]
+			if chain == nil || len(chain.origins) == 0 {
+				continue
+			}
+			canonicalOrigins = append([]lexFrameOrigin(nil), chain.origins...)
+			canonicalLevels = len(chain.levels)
+			canonicalFound = true
+			break
+		}
+	}
+	if !canonicalFound {
 		return false
 	}
-	canonicalOrigins := append([]lexFrameOrigin(nil), ctorChain.origins...)
-	canonicalLevels := len(ctorChain.levels)
 
 	isClassMethod := func(m *abc.Method, e *methodEntry) (*closureGraph, *lexCaptureChain, bool) {
 		graph := nestedClosureGraph(f, m, e)
@@ -409,8 +436,15 @@ func nestedApplyClassCapturePlan(f *abc.File, c *abc.Class, g *moduleClassGroup,
 		if e == nil || e.err != nil || e.res == nil {
 			continue
 		}
-		_, chain, ok := isClassMethod(m, e)
+		graph, chain, ok := isClassMethod(m, e)
 		if !ok {
+			continue
+		}
+		reads := graph.captureReads[m.ID]
+		// Real closure graphs record exactly which captured slots each method
+		// reads. A method that reads none (for example an empty constructor)
+		// must not contribute ambient chain slots as capture fields.
+		if graph.captureReads != nil && len(reads) == 0 {
 			continue
 		}
 		for level := range chain.levels {
@@ -422,6 +456,15 @@ func nestedApplyClassCapturePlan(f *abc.File, c *abc.Class, g *moduleClassGroup,
 			for slot, name := range chain.levels[level] {
 				if !needed[name] {
 					continue
+				}
+				if graph.captureReads != nil {
+					if !origin.valid {
+						continue
+					}
+					key := lexOwnSlotKey{method: origin.method, off: origin.off, slot: slot}
+					if !reads[key] {
+						continue
+					}
 				}
 				if free.writes[name] || free.raw[name] {
 					// A direct binding write cannot be represented by a snapshot field
@@ -459,6 +502,24 @@ func nestedApplyClassCapturePlan(f *abc.File, c *abc.Class, g *moduleClassGroup,
 		return false
 	}
 
+	// A compiler-recovered parameter register name (for example a4 for an
+	// unnamed callback argument) carries the generic flag even though the
+	// origin slot is provably initialized from a method argument. Accept it
+	// when the defining slot has a recorded argument binding.
+	captureNameProvable := func(ref chainRef) bool {
+		if !ref.origin.valid {
+			return false
+		}
+		if ref.flags&lexNameWeak != 0 {
+			return false
+		}
+		if ref.flags&lexNameGeneric == 0 {
+			return true
+		}
+		key := lexOwnSlotKey{method: ref.origin.method, off: ref.origin.off, slot: ref.origin.slot}
+		_, ok := ctorGraph.slotArgs[key]
+		return ok && !ctorGraph.slotArgBad[key]
+	}
 	var candidates []string
 	for _, name := range orderNames {
 		refs := refsByName[name]
@@ -466,7 +527,7 @@ func nestedApplyClassCapturePlan(f *abc.File, c *abc.Class, g *moduleClassGroup,
 		originSet := false
 		bad := false
 		for _, ref := range refs {
-			if !ref.origin.valid || ref.flags&(lexNameGeneric|lexNameWeak) != 0 {
+			if !captureNameProvable(ref) {
 				bad = true
 				break
 			}
@@ -493,7 +554,7 @@ func nestedApplyClassCapturePlan(f *abc.File, c *abc.Class, g *moduleClassGroup,
 		var origin nestedCaptureOrigin
 		found := false
 		for _, ref := range refsByName[name] {
-			if !ref.origin.valid || ref.flags&(lexNameGeneric|lexNameWeak) != 0 {
+			if !captureNameProvable(ref) {
 				continue
 			}
 			if !found {
@@ -687,6 +748,15 @@ func nestedApplyClassCapturePlan(f *abc.File, c *abc.Class, g *moduleClassGroup,
 		raw := rawIdentRefs(ctorEntry.res.Stmts)
 		if refs["args"] || refs["arguments"] || raw["args"] || raw["arguments"] {
 			return false
+		}
+		hidden := hiddenArgCount(g.ctor, n)
+		// A compiler-empty constructor commonly returns the hidden receiver
+		// argument (a2). Rewrite that receiver to `this` so the augmented real
+		// parameter list does not drop its only binding.
+		if hidden == 3 && n >= hidden && refs[argVarName(2)] && !raw[argVarName(2)] {
+			ctorEntry.res.Stmts = renameStmts(ctorEntry.res.Stmts, map[string]string{argVarName(2): "this"})
+			refs = referencedNames(ctorEntry.res.Stmts)
+			raw = rawIdentRefs(ctorEntry.res.Stmts)
 		}
 		for i := 0; i < n; i++ {
 			if refs[argVarName(i)] || raw[argVarName(i)] {
