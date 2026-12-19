@@ -123,6 +123,7 @@ func (c *lexCaptureChain) isWeak(level, slot int) bool {
 type closureGraph struct {
 	captures         map[uint32]*lexCaptureChain
 	ownSlots         map[lexOwnSlotKey]lexSlotNameInfo
+	moduleCells      map[lexOwnSlotKey]bool
 	capturedSlots    map[lexOwnSlotKey]bool
 	writtenSlots     map[lexOwnSlotKey]bool
 	slotArgs         map[lexOwnSlotKey]int
@@ -375,6 +376,7 @@ func buildClosureGraph(f *abc.File, c *abc.Class) *closureGraph {
 	graph.slotArgs = scan.slotArgs
 	graph.slotArgBad = scan.slotArgBad
 	graph.propagateOwnSlots()
+	graph.resolveModuleLexCells(f, c)
 	graph.deriveArgNames(byMethod)
 	graph.hasCapturedLocal = map[uint32]bool{}
 	for key := range graph.capturedSlots {

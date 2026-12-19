@@ -311,6 +311,12 @@ func prepareIRLex(d *dctx, c *cfg) (*irLexInfo, bool) {
 				if _, exists := keyEnvIndex[key.id]; !exists {
 					keyEnvIndex[key.id] = frameIdx
 				}
+				if graph != nil && graph.isModuleLexCell(d.m.ID, key.id, slot) {
+					if info, ok := graph.ownSlotInfo(d.m.ID, key.id, slot); ok && info.name != "" {
+						record(key, irLexPref{rank: 110, name: info.name, declare: false})
+						continue
+					}
+				}
 				if names := frameNames[key.id]; names != nil {
 					if name := names[slot]; name != "" && lexSourceName(name) {
 						record(key, irLexPref{rank: 100, name: name, declare: true})
@@ -348,6 +354,10 @@ func prepareIRLex(d *dctx, c *cfg) (*irLexInfo, bool) {
 			}
 			info, ok := graph.ownSlotInfo(d.m.ID, key.id, key.slot)
 			if !ok || info.bad || info.name == "" || info.flags&lexNameWeak != 0 {
+				continue
+			}
+			if graph.isModuleLexCell(d.m.ID, key.id, key.slot) {
+				prefs[key] = irLexPref{rank: 95, name: info.name, declare: false}
 				continue
 			}
 			if info.flags&lexNameGeneric != 0 {

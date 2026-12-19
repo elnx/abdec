@@ -385,12 +385,13 @@ func selectAuditWarnings(files [][]AuditWarning) []AuditWarning {
 }
 
 type auditMethodInput struct {
-	stmts        []Stmt
-	locals       []string
-	argBinds     []string
-	params       []string
-	variadicArgs bool
-	line         int
+	stmts          []Stmt
+	locals         []string
+	argBinds       []string
+	params         []string
+	variadicArgs   bool
+	provenCaptures map[string]bool
+	line           int
 }
 
 func isCaptureName(name string) bool {
@@ -591,6 +592,7 @@ type auditAnalyzer struct {
 	method  string
 	scope   *auditScope
 	line    int
+	proven  map[string]bool
 
 	bound    map[string]bool
 	declared map[string]bool
@@ -617,6 +619,7 @@ func (s *auditSession) auditMethod(m *abc.Method, in auditMethodInput) {
 		method:       s.methodName(m),
 		scope:        s.scope,
 		line:         in.line,
+		proven:       in.provenCaptures,
 		bound:        map[string]bool{"this": true, "arguments": true, "$exception": true, "$item": true},
 		declared:     map[string]bool{},
 		assigned:     map[string]bool{},
@@ -635,6 +638,9 @@ func (s *auditSession) auditMethod(m *abc.Method, in auditMethodInput) {
 		a.bound[name] = true
 		if isCaptureName(name) {
 			a.declared[name] = true
+			if in.provenCaptures[name] {
+				initState[name] = true
+			}
 		}
 	}
 	for _, name := range in.argBinds {
@@ -913,7 +919,7 @@ func (a *auditAnalyzer) walkStmt(s Stmt, state map[string]bool) map[string]bool 
 	case *Let:
 		a.visitExpr(x.Value, state)
 		if isCaptureName(x.Name) && x.Name != "" {
-			if x.Value != nil || !x.Decl {
+			if x.Value != nil || !x.Decl || a.proven[x.Name] {
 				state[x.Name] = true
 			} else {
 				delete(state, x.Name)

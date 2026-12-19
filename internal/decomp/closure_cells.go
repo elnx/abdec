@@ -49,7 +49,8 @@ func (d *dctx) seedOwnLexFrame(frameIdx, off int) {
 				continue
 			}
 		}
-		if !validIdent(name) || isReservedWord(name) || strings.HasPrefix(name, "$") ||
+		moduleCell := graph.isModuleLexCell(d.m.ID, off, slot)
+		if !validIdent(name) || isReservedWord(name) || (!moduleCell && strings.HasPrefix(name, "$")) ||
 			name == "this" || name == "args" || name == "arguments" {
 			continue
 		}

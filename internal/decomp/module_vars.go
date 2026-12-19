@@ -30,6 +30,10 @@ func renderModuleVars(f *abc.File, classes []*abc.Class, cache *methodCache) str
 		if typ == "" {
 			typ = "any"
 		}
+		if d.declOnly {
+			fmt.Fprintf(&b, "let %s: %s;\n", d.name, typ)
+			continue
+		}
 		value := exprString(d.value)
 		if expr := unwrapPerfResourceRefExpr(d.value); expr != d.value {
 			value = exprString(expr)
@@ -48,6 +52,9 @@ type modVarDecl struct {
 	value      Expr
 	mutable    bool
 	moduleSlot bool
+	// declOnly marks a file-scope binding whose initializer stays in
+	// func_main_0 (an unnamed module lexical cell captured by closures).
+	declOnly bool
 }
 
 // modVarValue is the concrete scalar/literal value of a module slot. A nil
@@ -80,14 +87,14 @@ func collectModuleVars(f *abc.File, classes []*abc.Class) []*modVarDecl {
 				continue
 			}
 			for _, d := range moduleVarsForFuncMain(f, c, m) {
-				if d == nil || d.value == nil || d.name == "" {
+				if d == nil || d.name == "" || (d.value == nil && !d.declOnly) {
 					continue
 				}
 				if !validIdent(d.name) || isReservedWord(d.name) || conflict[d.name] {
 					continue
 				}
 				if ex, ok := byName[d.name]; ok {
-					if ex.typ != d.typ || exprString(ex.value) != exprString(d.value) {
+					if ex.typ != d.typ || ex.declOnly != d.declOnly || exprString(ex.value) != exprString(d.value) {
 						conflict[d.name] = true
 						delete(byName, d.name)
 						continue
@@ -142,7 +149,8 @@ func moduleVarsForFuncMain(f *abc.File, c *abc.Class, m *abc.Method) []*modVarDe
 
 func moduleVarsForFuncMainCompute(f *abc.File, c *abc.Class, m *abc.Method) []*modVarDecl {
 	decls, names := moduleInitialDecls(f, c, m)
-	if len(decls) == 0 {
+	extra := moduleLexCellDecls(f, c, m)
+	if len(decls) == 0 && len(extra) == 0 {
 		return nil
 	}
 	mutable := moduleMutableSlots(f, c, names, m)
@@ -158,6 +166,22 @@ func moduleVarsForFuncMainCompute(f *abc.File, c *abc.Class, m *abc.Method) []*m
 		if mutable[d.slot] {
 			d.mutable = true
 		}
+	}
+	for _, d := range extra {
+		if d == nil || d.name == "" {
+			continue
+		}
+		dup := false
+		for _, prev := range decls {
+			if prev != nil && prev.name == d.name {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			continue
+		}
+		decls = append(decls, d)
 	}
 	return decls
 }

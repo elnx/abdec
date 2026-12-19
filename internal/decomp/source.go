@@ -1484,12 +1484,13 @@ func renderMethodBodyWithRewrite(b *strings.Builder, f *abc.File, m *abc.Method,
 			}
 		}
 		cache.audit.auditMethod(m, auditMethodInput{
-			stmts:        stmts,
-			locals:       locals,
-			argBinds:     argBindNames,
-			params:       params,
-			variadicArgs: !rewrite.realParams,
-			line:         methodLine,
+			stmts:          stmts,
+			locals:         locals,
+			argBinds:       argBindNames,
+			params:         params,
+			variadicArgs:   !rewrite.realParams,
+			provenCaptures: provenCaptureBindings(f, m, r),
+			line:           methodLine,
 		})
 	}
 }

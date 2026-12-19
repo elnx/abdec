@@ -236,6 +236,12 @@ func (d *dctx) storeLexCell(idx, slot, level int, in *isa.Inst, value Expr) {
 			}
 			return
 		}
+		// Module lexical cells live at file scope so lifted functions share
+		// the same binding; an own store updates the file-scope variable.
+		if isModuleLexCellName(name) {
+			d.emit(&Assign{Target: varExpr(name), Value: value})
+			return
+		}
 		// Own environment cell: declare on first bind, update afterwards.
 		if d.ownSlotArgAlias(idx, slot, name) {
 			return
