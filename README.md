@@ -10,25 +10,37 @@
 ## 构建
 
 ```bash
-make update         # 从 GitCode 拉取最新 isa.yaml 并重新生成 ISA 表
+make update         # 拉取最新 isa.yaml 并重新生成 ISA 表
 make build          # 自动先执行 update，输出 bin/abdec
 make test           # 单元测试
-make dist           # 自动先执行 update，输出 dist/ 下多平台二进制
+make vet            # go vet
+make fmt            # gofmt
+make dist           # 自动先执行 update，输出 dist/ 下 6 个平台二进制
+make linux          # 单独构建 dist/abdec-linux-x64、dist/abdec-linux-arm64
+make darwin         # 单独构建 dist/abdec-darwin-x64、dist/abdec-darwin-arm64
+make windows        # 单独构建 dist/abdec-windows-x64.exe、dist/abdec-windows-arm64.exe
+make bench POC=/path/to/corpus
+make clean          # 清理 bin/ 和 dist/
 
 # 离线构建（跳过 update）
 UPDATE=0 make build
+UPDATE=0 make dist
 
 # 覆盖 ISA 来源 / 输出
 ISA_URL=/path/to/isa.yaml make update
 ```
 
-`make update` 默认从：
+`make update` 依次尝试以下来源：
 
 ```text
 https://raw.gitcode.com/openharmony/arkcompiler_runtime_core/raw/master/isa/isa.yaml
+https://api.gitcode.com/api/v5/repos/openharmony/arkcompiler_runtime_core/raw/isa/isa.yaml
+https://gitcode.com/api/v5/repos/openharmony/arkcompiler_runtime_core/raw/isa/isa.yaml
 ```
 
-下载 `isa.yaml` 到 `tmp/isa.yaml`，用 `tools/genisa.py` 生成 `internal/isa/table_gen.go`。该步骤需要 `curl` 和 `python3`；生成的表已提交，程序运行和普通构建不依赖 Python。
+下载并校验 `isa.yaml` 后，用 `tools/genisa.py` 生成 `internal/isa/table_gen.go`（经 gofmt 格式化，内容变化时才覆盖），并把 `isa.yaml` 保存到 `tmp/isa.yaml`。该步骤需要 `curl`、`python3` 和 PyYAML（`python3 -m pip install pyyaml`）；上游不可达或响应无效时打印警告并沿用现有文件。生成的表已提交，程序运行和普通构建不依赖 Python。
+
+`.github/workflows/daily-release.yml` 每天北京时间 00:00 以及 push 到 `master` 时自动执行 `make update`：ISA 表有变化（或 push 事件）时以 `vX.Y.Z-YYYYMMDD` 为版本构建全部平台二进制，提交变更、打 tag 并发布 Release，随后清理旧 Release。
 
 ## 使用
 
