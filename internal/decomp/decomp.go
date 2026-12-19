@@ -63,8 +63,12 @@ type dctx struct {
 	cfg   *cfg
 	env   *env
 	stmts []Stmt
-	decls map[string]bool
-	need  map[string]bool
+	// inlineCalls renders calls directly as expressions instead of hoisting
+	// them into temporaries. Short-circuit operand probing uses it for the
+	// second test so the condition keeps its short-circuit evaluation order.
+	inlineCalls bool
+	decls       map[string]bool
+	need        map[string]bool
 	// declValued records names that were declared with a non-nil initializer.
 	// A closed-scope placeholder declaration without a value is not a real
 	// competing binding and may be replaced by a fresh source-local Let.
@@ -530,6 +534,9 @@ func (d *dctx) callWithReceiver(callee, recv Expr, args []Expr) Expr {
 }
 
 func (d *dctx) call(callee Expr, args []Expr) Expr {
+	if d.inlineCalls {
+		return &Call{Callee: callee, Args: args}
+	}
 	name := d.temp()
 	d.setLet(name, &Call{Callee: callee, Args: args})
 	return varExpr(name)

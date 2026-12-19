@@ -73,20 +73,31 @@ func (d *dctx) recoverShortCircuitCond(i, hi int, lp *loop, last isa.Inst) (int,
 		return 0, false
 	}
 
-	// Probe the two test blocks in a scratch context: their non-branch
-	// instructions must be side-effect free, so the operands can move into
-	// the condition.
+	// Probe the two test blocks in a scratch context. The first test runs
+	// unconditionally, so its prologue statements (such as a hoisted call
+	// temporary) can be emitted before the conditional. The second test only
+	// runs when the first does not short-circuit, so it must stay a pure
+	// expression inlined into the condition.
 	probe := *d
 	probe.env = d.env.clone()
 	probe.stmts = nil
+	probe.notes = append([]string(nil), d.notes...)
 	probe.used = maps.Clone(d.used)
 	probe.decls = maps.Clone(d.decls)
 	probe.need = maps.Clone(d.need)
-	test1, ok := probe.shortCondOperand(b1)
+	probe.declValued = maps.Clone(d.declValued)
+	probe.scopeStack = append([]int(nil), d.scopeStack...)
+	if d.scopeDecls != nil {
+		probe.scopeDecls = make(map[string][]int, len(d.scopeDecls))
+		for name, scopes := range d.scopeDecls {
+			probe.scopeDecls[name] = append([]int(nil), scopes...)
+		}
+	}
+	test1, prologue, ok := probe.shortCondOperand(b1, true)
 	if !ok {
 		return 0, false
 	}
-	test2, ok := probe.shortCondOperand(b2)
+	test2, _, ok := probe.shortCondOperand(b2, false)
 	if !ok {
 		return 0, false
 	}
@@ -192,10 +203,18 @@ func (d *dctx) recoverShortCircuitCond(i, hi int, lp *loop, last isa.Inst) (int,
 		}
 	}
 
-	// Recognition is final: adopt the probed environment (it holds the
-	// prologue register copies) and emit.
+	// Recognition is final: adopt the probed environment and its first-test
+	// prologue, then emit.
 	d.env = probe.env
 	d.env.acc = undefinedExpr()
+	d.stmts = append(d.stmts, prologue...)
+	d.tempN = probe.tempN
+	d.decls = probe.decls
+	d.need = probe.need
+	d.declValued = probe.declValued
+	d.notes = probe.notes
+	d.scopeDecls = probe.scopeDecls
+	d.scopeStack = probe.scopeStack
 	for r := range probe.used {
 		d.used[r] = true
 	}
@@ -212,18 +231,21 @@ func (d *dctx) recoverShortCircuitCond(i, hi int, lp *loop, last isa.Inst) (int,
 }
 
 // shortCondOperand executes the non-branch part of a test block in a scratch
-// context and reports the tested operand and the branch polarity. The final
-// istrue/isfalse conversion is folded into the polarity instead of the
-// expression so the source operator stays bare.
-func (d *dctx) shortCondOperand(b *block) (shortCondTest, bool) {
+// context and reports the tested operand, any unconditional prologue
+// statements, and the branch polarity. The first test may emit prologue
+// statements; the second test must stay expression-only so it can be inlined
+// after the short-circuit operator. The final istrue/isfalse conversion is
+// folded into the polarity instead of the expression so the source operator
+// stays bare.
+func (d *dctx) shortCondOperand(b *block, allowStmts bool) (shortCondTest, []Stmt, bool) {
 	insts := b.insts
 	if len(insts) < 2 {
-		return shortCondTest{}, false
+		return shortCondTest{}, nil, false
 	}
 	body := insts[:len(insts)-1]
 	lastBranch := insts[len(insts)-1].Insn
 	if lastBranch == nil || !lastBranch.Jump || !lastBranch.Cond {
-		return shortCondTest{}, false
+		return shortCondTest{}, nil, false
 	}
 	branch := baseMnemonic(lastBranch.Mnemonic)
 	norm := ""
@@ -234,30 +256,35 @@ func (d *dctx) shortCondOperand(b *block) (shortCondTest, bool) {
 		}
 	}
 	if len(body) == 0 {
-		return shortCondTest{}, false
+		// The test only normalizes the incoming accumulator; the operand was
+		// produced by the predecessor blocks.
+		if norm == "" || d.env.acc == nil {
+			return shortCondTest{}, nil, false
+		}
+	} else if last := body[len(body)-1].Insn; last == nil || (last.Acc != isa.AccOut && last.Acc != isa.AccInOut) {
+		return shortCondTest{}, nil, false
 	}
-	// The operand itself must be produced in this block.
-	if last := body[len(body)-1].Insn; last == nil || (last.Acc != isa.AccOut && last.Acc != isa.AccInOut) {
-		return shortCondTest{}, false
-	}
+	prevInline := d.inlineCalls
+	d.inlineCalls = !allowStmts
+	defer func() { d.inlineCalls = prevInline }()
 	saved := d.stmts
 	d.stmts = nil
 	for idx := range body {
 		in := &body[idx]
-		if in.Insn == nil || in.Unknown || in.Insn.Jump {
+		if in.Insn == nil || in.Unknown || in.Insn.Jump || in.Insn.Return {
 			d.stmts = saved
-			return shortCondTest{}, false
+			return shortCondTest{}, nil, false
 		}
-		if !shortCondPure(baseMnemonic(in.Insn.Mnemonic)) {
+		if m := baseMnemonic(in.Insn.Mnemonic); m == "throw" || m == "rethrow" {
 			d.stmts = saved
-			return shortCondTest{}, false
+			return shortCondTest{}, nil, false
 		}
 		d.exec(in)
 	}
 	emitted := d.stmts
 	d.stmts = saved
-	if len(emitted) != 0 {
-		return shortCondTest{}, false
+	if !allowStmts && len(emitted) != 0 {
+		return shortCondTest{}, nil, false
 	}
 
 	var jumpTruth bool
@@ -267,21 +294,9 @@ func (d *dctx) shortCondOperand(b *block) (shortCondTest, bool) {
 	case "jeqz", "jstricteqz":
 		jumpTruth = norm == "callruntime.isfalse"
 	default:
-		return shortCondTest{}, false
+		return shortCondTest{}, nil, false
 	}
-	return shortCondTest{operand: d.acc(), jumpTruth: jumpTruth}, true
-}
-
-// shortCondPure reports whether an instruction only computes a value: these
-// are safe to move into a condition expression.
-func shortCondPure(m string) bool {
-	switch m {
-	case "nop", "mov", "sta", "lda", "ldai", "fldai", "lda.str",
-		"lda.null", "lda.undefined", "ldtrue", "ldfalse", "ldnull",
-		"ldhole", "ldnan", "ldinfinity":
-		return true
-	}
-	return false
+	return shortCondTest{operand: d.acc(), jumpTruth: jumpTruth}, emitted, true
 }
 
 // emitShortCondJoin emits a two-outcome If whose branches meet at join.

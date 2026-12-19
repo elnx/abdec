@@ -7,14 +7,19 @@ import (
 	"github.com/elnx/abdec/internal/abc"
 )
 
-func backendOutputAllowFallback(t *testing.T, m *abc.Method, ir string) string {
+func backendOutputFile(t *testing.T, f *abc.File, m *abc.Method, ir string) string {
 	t.Helper()
 	t.Setenv("ABDEC_IR", ir)
-	res, err := Method(&abc.File{}, m)
+	res, err := Method(f, m)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return StmtsToString(res.Stmts)
+}
+
+func backendOutputAllowFallback(t *testing.T, m *abc.Method, ir string) string {
+	t.Helper()
+	return backendOutputFile(t, &abc.File{}, m, ir)
 }
 
 // TestSuperCallForwardAllArgsSetsThis covers constructors lowered as
@@ -150,4 +155,102 @@ func TestSharedJoinShortCircuitWithConditionalBody(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestSharedJoinRealWeChatShapes reproduces the two WeChat control-flow
+// shapes that expose empty-else mis-structuring: an accumulator-only first
+// test with a called second operand (b55 encode), and a call-prologue first
+// test with a register-only second test (u48 optional chain).
+func TestSharedJoinRealWeChatShapes(t *testing.T) {
+	t.Run("accumulator_test_call_operand", func(t *testing.T) {
+		// if (a3 || a3.hasProperty(0)) { if (a3.body !== undefined) v2 = 7; }
+		// return v2;
+		code := []byte{
+			0x60, 8, // 0: lda a3
+			0xfb, 0x13, 0, // 2: callruntime.istrue
+			0x4d, 2, // 5: jmp -> 7 (block split)
+			0xfb, 0x13, 1, // 7: callruntime.istrue (incoming accumulator)
+			0x51, 28, // 10: jnez -> 38 BODY
+			0x60, 8, // 12: lda a3
+			0x42, 0, 0, 0, // 14: ldobjbyname "hasProperty"
+			0x61, 0, // 18: sta v0
+			0x62, 0, 0, 0, 0, // 20: ldai 0
+			0x61, 1, // 25: sta v1
+			0x60, 0, // 27: lda v0
+			0x2e, 0, 8, 1, // 29: callthis1 a3, v1
+			0xfb, 0x14, 2, // 33: callruntime.isfalse
+			0x51, 23, // 36: jnez -> 59 REST
+			0x60, 8, // 38: lda a3
+			0x42, 0, 1, 0, // 40: ldobjbyname "body"
+			0x61, 0, // 44: sta v0
+			0x00,       // 46: ldundefined
+			0x27, 0, 0, // 47: strictnoteq v0
+			0x4f, 9, // 50: jeqz -> 59 REST
+			0x62, 7, 0, 0, 0, // 52: ldai 7
+			0x61, 2, // 57: sta v2
+			0x60, 2, // 59: lda v2
+			0x64, // 61: return
+		}
+		m := syntheticMethod(5, "b55Like", code)
+		f := syntheticStringFile("hasProperty", "body")
+		for _, ir := range []string{"0", "1"} {
+			got := backendOutputFile(t, f, m, ir)
+			if !strings.Contains(got, "|| a3.hasProperty(0)") {
+				t.Fatalf("IR=%s missing short-circuit call operand:\n%s", ir, got)
+			}
+			if !strings.Contains(got, "if (a3.body !== undefined)") || !strings.Contains(got, "v2 = 7;") {
+				t.Fatalf("IR=%s lost nested conditional body:\n%s", ir, got)
+			}
+			if strings.Contains(got, "if (a3.hasProperty(0) {\n  }") || strings.Contains(got, "else {") {
+				t.Fatalf("IR=%s produced an empty else arm:\n%s", ir, got)
+			}
+		}
+	})
+
+	t.Run("call_prologue_register_test", func(t *testing.T) {
+		// v0 = a3.foo(); v0 = v0 !== null && v0 !== undefined ?
+		// v0.enable : undefined; if (v0 === null || v0 === undefined) v0 = false;
+		// return v0;
+		code := []byte{
+			0x60, 8, // 0: lda a3
+			0x42, 0, 0, 0, // 2: ldobjbyname "foo"
+			0x61, 1, // 6: sta v1
+			0x60, 1, // 8: lda v1
+			0x2d, 0, 8, // 10: callthis0 a3
+			0x61, 0, // 13: sta v0
+			0x01, 0x27, 0, 0, // 15: ldnull; strictnoteq v0
+			0x4f, 8, // 19: jeqz -> 27 FALSE
+			0x00, 0x27, 0, 0, // 21: ldundefined; strictnoteq v0
+			0x51, 7, // 25: jnez -> 32 TRUE
+			0x00, 0x61, 0, // 27: ldundefined; sta v0
+			0x4d, 10, // 30: jmp -> 40 JOIN
+			0x60, 0, // 32: lda v0
+			0x42, 0, 1, 0, // 34: ldobjbyname "enable"
+			0x61, 0, // 38: sta v0
+			0x01, 0x28, 0, 0, // 40: ldnull; stricteq v0
+			0x51, 8, // 44: jnez -> 52 FALSE2
+			0x00, 0x28, 0, 0, // 46: ldundefined; stricteq v0
+			0x4f, 5, // 50: jeqz -> 55 RETURN
+			0x03, 0x61, 0, // 52: ldfalse; sta v0
+			0x60, 0, // 55: lda v0
+			0x64, // 57: return
+		}
+		m := syntheticMethod(5, "u48Like", code)
+		f := syntheticStringFile("foo", "enable")
+		for _, ir := range []string{"0", "1"} {
+			got := backendOutputFile(t, f, m, ir)
+			if !strings.Contains(got, "!== null && ") || !strings.Contains(got, "!== undefined") {
+				t.Fatalf("IR=%s missing optional-chain condition:\n%s", ir, got)
+			}
+			if !strings.Contains(got, ".enable") || strings.Contains(got, "undefined.enable") {
+				t.Fatalf("IR=%s misplaced optional-chain receiver:\n%s", ir, got)
+			}
+			if strings.Contains(got, "if (v0 !== undefined) {\n  }") || strings.Contains(got, "{\n  }") {
+				t.Fatalf("IR=%s produced an empty else arm:\n%s", ir, got)
+			}
+			if !strings.Contains(got, "v0 === null || v0 === undefined") {
+				t.Fatalf("IR=%s lost nullish fallback:\n%s", ir, got)
+			}
+		}
+	})
 }
