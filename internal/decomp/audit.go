@@ -2,6 +2,7 @@ package decomp
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/elnx/abdec/internal/abc"
@@ -18,17 +19,43 @@ const (
 	AuditUnstructuredControlFlow = "unstructured_control_flow"
 	AuditFreeIdentifier          = "free_identifier"
 	AuditSuspiciousCondition     = "suspicious_condition"
+	AuditEmptyIfBranch           = "empty_if_branch"
+	AuditIdenticalTernaryArms    = "identical_ternary_arms"
+	AuditUndefinedPropertyAccess = "undefined_property_access"
 	AuditUnsupportedOpcode       = "unsupported_opcode"
 	AuditUnknownOpcode           = "unknown_opcode"
 )
 
+// auditWarningKinds lists every kind in the stable order used by Summary and
+// by per-kind detail quotas.
+var auditWarningKinds = [...]string{
+	AuditUnboundCapture,
+	AuditUninitializedCapture,
+	AuditUnresolvedLabel,
+	AuditUnstructuredControlFlow,
+	AuditFreeIdentifier,
+	AuditSuspiciousCondition,
+	AuditEmptyIfBranch,
+	AuditIdenticalTernaryArms,
+	AuditUndefinedPropertyAccess,
+	AuditUnsupportedOpcode,
+	AuditUnknownOpcode,
+}
+
 const (
+	auditKindCount = len(auditWarningKinds)
+	// maxAuditWarningsPerFileKind bounds retained details for one kind in one
+	// generated source file so a noisy kind cannot crowd out the others.
+	maxAuditWarningsPerFileKind = 8
 	// maxAuditWarningsPerFile bounds the detailed warning list kept for one
 	// generated source file. Counts are always complete.
-	maxAuditWarningsPerFile = 64
+	maxAuditWarningsPerFile = auditKindCount * maxAuditWarningsPerFileKind
+	// maxAuditWarningsPerABCKind is the per-kind detail quota across one ABC or
+	// HAP report, guaranteeing that every present kind keeps a sample.
+	maxAuditWarningsPerABCKind = 32
 	// maxAuditWarningsPerABC bounds the detailed warning list returned in
 	// BuildStats/AuditWarnings for one ABC or HAP report. Counts stay complete.
-	maxAuditWarningsPerABC = 256
+	maxAuditWarningsPerABC = auditKindCount * maxAuditWarningsPerABCKind
 )
 
 // AuditWarning is one validation diagnostic for generated source. File is the
@@ -52,6 +79,9 @@ type AuditWarningCounts struct {
 	UnstructuredControlFlow int `json:"unstructured_control_flow,omitempty"`
 	FreeIdentifier          int `json:"free_identifier,omitempty"`
 	SuspiciousCondition     int `json:"suspicious_condition,omitempty"`
+	EmptyIfBranch           int `json:"empty_if_branch,omitempty"`
+	IdenticalTernaryArms    int `json:"identical_ternary_arms,omitempty"`
+	UndefinedPropertyAccess int `json:"undefined_property_access,omitempty"`
 	UnsupportedOpcode       int `json:"unsupported_opcode,omitempty"`
 	UnknownOpcode           int `json:"unknown_opcode,omitempty"`
 }
@@ -70,6 +100,12 @@ func (c *AuditWarningCounts) add(kind string, n int) {
 		c.FreeIdentifier += n
 	case AuditSuspiciousCondition:
 		c.SuspiciousCondition += n
+	case AuditEmptyIfBranch:
+		c.EmptyIfBranch += n
+	case AuditIdenticalTernaryArms:
+		c.IdenticalTernaryArms += n
+	case AuditUndefinedPropertyAccess:
+		c.UndefinedPropertyAccess += n
 	case AuditUnsupportedOpcode:
 		c.UnsupportedOpcode += n
 	case AuditUnknownOpcode:
@@ -84,6 +120,9 @@ func (c *AuditWarningCounts) merge(other AuditWarningCounts) {
 	c.UnstructuredControlFlow += other.UnstructuredControlFlow
 	c.FreeIdentifier += other.FreeIdentifier
 	c.SuspiciousCondition += other.SuspiciousCondition
+	c.EmptyIfBranch += other.EmptyIfBranch
+	c.IdenticalTernaryArms += other.IdenticalTernaryArms
+	c.UndefinedPropertyAccess += other.UndefinedPropertyAccess
 	c.UnsupportedOpcode += other.UnsupportedOpcode
 	c.UnknownOpcode += other.UnknownOpcode
 }
@@ -92,6 +131,7 @@ func (c *AuditWarningCounts) merge(other AuditWarningCounts) {
 func (c AuditWarningCounts) Total() int {
 	return c.UnboundCapture + c.UninitializedCapture + c.UnresolvedLabel +
 		c.UnstructuredControlFlow + c.FreeIdentifier + c.SuspiciousCondition +
+		c.EmptyIfBranch + c.IdenticalTernaryArms + c.UndefinedPropertyAccess +
 		c.UnsupportedOpcode + c.UnknownOpcode
 }
 
@@ -108,6 +148,9 @@ func (c AuditWarningCounts) Summary() string {
 		{AuditUnstructuredControlFlow, c.UnstructuredControlFlow},
 		{AuditFreeIdentifier, c.FreeIdentifier},
 		{AuditSuspiciousCondition, c.SuspiciousCondition},
+		{AuditEmptyIfBranch, c.EmptyIfBranch},
+		{AuditIdenticalTernaryArms, c.IdenticalTernaryArms},
+		{AuditUndefinedPropertyAccess, c.UndefinedPropertyAccess},
 		{AuditUnsupportedOpcode, c.UnsupportedOpcode},
 		{AuditUnknownOpcode, c.UnknownOpcode},
 	}
@@ -179,18 +222,20 @@ func (s *auditScope) has(name string) bool {
 
 // auditSession collects validation warnings for one generated source file.
 type auditSession struct {
-	file        string
-	scope       *auditScope
-	methodNames map[*abc.Method]string
-	warnings    []AuditWarning
-	counts      AuditWarningCounts
+	file         string
+	scope        *auditScope
+	methodNames  map[*abc.Method]string
+	warnings     []AuditWarning
+	kindRetained map[string]int
+	counts       AuditWarningCounts
 }
 
 func newAuditSession(file string, scope *auditScope) *auditSession {
 	return &auditSession{
-		file:        file,
-		scope:       scope,
-		methodNames: map[*abc.Method]string{},
+		file:         file,
+		scope:        scope,
+		methodNames:  map[*abc.Method]string{},
+		kindRetained: map[string]int{},
 	}
 }
 
@@ -231,6 +276,13 @@ func (s *auditSession) addAt(method string, line int, kind, detail string) {
 	if len(s.warnings) >= maxAuditWarningsPerFile {
 		return
 	}
+	if s.kindRetained == nil {
+		s.kindRetained = map[string]int{}
+	}
+	if s.kindRetained[kind] >= maxAuditWarningsPerFileKind {
+		return
+	}
+	s.kindRetained[kind]++
 	s.warnings = append(s.warnings, AuditWarning{
 		File:   s.file,
 		Method: method,
@@ -245,6 +297,50 @@ func (s *auditSession) result() ([]AuditWarning, AuditWarningCounts) {
 		return nil, AuditWarningCounts{}
 	}
 	return s.warnings, s.counts
+}
+
+// selectAuditWarnings builds the bounded, deterministic per-ABC detail sample
+// from the per-file samples. All candidates are ordered by file, method and
+// line before per-kind quotas are applied, so no noisy kind can starve the
+// other kinds and the result does not depend on worker completion order.
+func selectAuditWarnings(files [][]AuditWarning) []AuditWarning {
+	total := 0
+	for _, file := range files {
+		total += len(file)
+	}
+	if total == 0 {
+		return nil
+	}
+	all := make([]AuditWarning, 0, total)
+	for _, file := range files {
+		all = append(all, file...)
+	}
+	sort.SliceStable(all, func(i, j int) bool {
+		a, b := all[i], all[j]
+		if a.File != b.File {
+			return a.File < b.File
+		}
+		if a.Method != b.Method {
+			return a.Method < b.Method
+		}
+		if a.Line != b.Line {
+			return a.Line < b.Line
+		}
+		return false
+	})
+	kindRetained := map[string]int{}
+	out := make([]AuditWarning, 0, min(total, maxAuditWarningsPerABC))
+	for _, w := range all {
+		if len(out) >= maxAuditWarningsPerABC {
+			break
+		}
+		if kindRetained[w.Kind] >= maxAuditWarningsPerABCKind {
+			continue
+		}
+		kindRetained[w.Kind]++
+		out = append(out, w)
+	}
+	return out
 }
 
 type auditMethodInput struct {
@@ -757,6 +853,7 @@ func (a *auditAnalyzer) walkStmt(s Stmt, state map[string]bool) map[string]bool 
 	case *Throw:
 		a.visitExpr(x.Value, state)
 	case *If:
+		a.reportEmptyIfBranch(x)
 		a.checkCondition(x.Cond, "if")
 		a.visitExpr(x.Cond, state)
 		thenState := a.walkStmts(x.Then, cloneInit(state))
@@ -843,6 +940,34 @@ func (a *auditAnalyzer) walkStmt(s Stmt, state map[string]bool) map[string]bool 
 	return state
 }
 
+func (a *auditAnalyzer) reportEmptyIfBranch(x *If) {
+	if x == nil {
+		return
+	}
+	emptyThen := len(x.Then) == 0
+	// A nil Else slice means the statement has no else clause; only an
+	// explicitly present empty else block is suspicious.
+	emptyElse := x.Else != nil && len(x.Else) == 0
+	switch {
+	case emptyThen && emptyElse:
+		a.add(AuditEmptyIfBranch, "if has empty then and else branches: "+exprString(x.Cond))
+	case emptyThen:
+		a.add(AuditEmptyIfBranch, "if has empty then branch: "+exprString(x.Cond))
+	case emptyElse:
+		a.add(AuditEmptyIfBranch, "if has empty else branch: "+exprString(x.Cond))
+	}
+}
+
+func isUndefinedReceiver(e Expr) bool {
+	switch x := e.(type) {
+	case *Var:
+		return x.Name == "undefined"
+	case *Const:
+		return x.Text == "undefined"
+	}
+	return false
+}
+
 func (a *auditAnalyzer) checkCondition(cond Expr, context string) {
 	if cond == nil || a.checkedConds[cond] {
 		return
@@ -905,6 +1030,9 @@ func (a *auditAnalyzer) visitExpr(e Expr, state map[string]bool) {
 	case *ProtocolExpr:
 		a.visitExpr(x.Target, state)
 	case *Prop:
+		if isUndefinedReceiver(x.Obj) {
+			a.add(AuditUndefinedPropertyAccess, "property access on undefined: "+exprString(x))
+		}
 		a.visitExpr(x.Obj, state)
 	case *Index:
 		a.visitExpr(x.Obj, state)
@@ -926,6 +1054,9 @@ func (a *auditAnalyzer) visitExpr(e Expr, state map[string]bool) {
 		a.visitExpr(x.X, state)
 	case *Ternary:
 		a.checkCondition(x.Cond, "ternary")
+		if x.Then != nil && x.Else != nil && exprEqual(x.Then, x.Else) {
+			a.add(AuditIdenticalTernaryArms, "ternary has identical arms: "+exprString(x.Then))
+		}
 		a.visitExpr(x.Cond, state)
 		a.visitExpr(x.Then, state)
 		a.visitExpr(x.Else, state)

@@ -495,6 +495,7 @@ func BuildProjectWithWorkers(f *abc.File, abcName, defaultModule string, workers
 	}
 	var stats BuildStats
 	var warnings []string
+	auditSamples := make([][]AuditWarning, 0, len(results))
 	out := make([]SourceFile, 0, len(paths))
 	for i := range results {
 		r := &results[i]
@@ -505,18 +506,14 @@ func BuildProjectWithWorkers(f *abc.File, abcName, defaultModule string, workers
 		stats.UnsupportedComments += r.unsupportedComments
 		stats.UnknownOpcodeComments += r.unknownOpcodeComments
 		stats.AuditWarningCounts.merge(r.auditCounts)
-		if len(r.auditWarnings) > 0 && len(stats.AuditWarnings) < maxAuditWarningsPerABC {
-			room := maxAuditWarningsPerABC - len(stats.AuditWarnings)
-			add := r.auditWarnings
-			if len(add) > room {
-				add = add[:room]
-			}
-			stats.AuditWarnings = append(stats.AuditWarnings, add...)
+		if len(r.auditWarnings) > 0 {
+			auditSamples = append(auditSamples, r.auditWarnings)
 		}
 		stats.NativeImports = appendUniqueImports(stats.NativeImports, r.native)
 		warnings = append(warnings, r.warnings...)
 		out = append(out, r.file)
 	}
+	stats.AuditWarnings = selectAuditWarnings(auditSamples)
 	return out, stats, warnings
 }
 

@@ -300,23 +300,304 @@ func TestAuditSuspiciousConditions(t *testing.T) {
 
 func TestAuditWarningCapsAndCounts(t *testing.T) {
 	s := newAuditSession("entry/src/main/ets/Test.ets", nil)
-	for i := range maxAuditWarningsPerFile + 25 {
-		detail := "unresolved identifier \"x"
-		if i >= 10 {
-			detail += "y"
+	perKind := maxAuditWarningsPerFileKind + 25
+	for _, kind := range auditWarningKinds {
+		for range perKind {
+			s.add("probe", kind, kind+" detail")
 		}
-		detail += "\""
-		s.add("probe", AuditFreeIdentifier, detail)
 	}
 	warnings, counts := s.result()
 	if len(warnings) != maxAuditWarningsPerFile {
 		t.Fatalf("warnings = %d, want cap %d", len(warnings), maxAuditWarningsPerFile)
 	}
-	if counts.FreeIdentifier != maxAuditWarningsPerFile+25 {
-		t.Fatalf("count = %d", counts.FreeIdentifier)
+	if len(warnings) != auditKindCount*maxAuditWarningsPerFileKind {
+		t.Fatalf("warnings = %d, want per-kind cap %d across %d kinds",
+			len(warnings), maxAuditWarningsPerFileKind, auditKindCount)
 	}
-	if counts.Total() != maxAuditWarningsPerFile+25 {
+	retained := map[string]int{}
+	for _, w := range warnings {
+		retained[w.Kind]++
+	}
+	for _, kind := range auditWarningKinds {
+		if got := retained[kind]; got != maxAuditWarningsPerFileKind {
+			t.Fatalf("retained %s = %d, want %d", kind, got, maxAuditWarningsPerFileKind)
+		}
+		if got := auditCountForKind(counts, kind); got != perKind {
+			t.Fatalf("count %s = %d, want %d", kind, got, perKind)
+		}
+	}
+	wantTotal := perKind * auditKindCount
+	if counts.Total() != wantTotal {
+		t.Fatalf("total = %d, want %d", counts.Total(), wantTotal)
+	}
+}
+
+func TestAuditNoisyKindDoesNotStarveOtherKinds(t *testing.T) {
+	s := newAuditSession("entry/src/main/ets/Test.ets", nil)
+	for range maxAuditWarningsPerFileKind + 20 {
+		s.add("probe", AuditFreeIdentifier, "free")
+	}
+	s.add("probe", AuditUninitializedCapture, "capture")
+	s.add("probe", AuditUndefinedPropertyAccess, "undefined")
+	warnings, counts := s.result()
+	retained := map[string]int{}
+	for _, w := range warnings {
+		retained[w.Kind]++
+	}
+	if retained[AuditFreeIdentifier] != maxAuditWarningsPerFileKind ||
+		retained[AuditUninitializedCapture] != 1 ||
+		retained[AuditUndefinedPropertyAccess] != 1 {
+		t.Fatalf("retained = %+v, warnings = %+v", retained, warnings)
+	}
+	if counts.FreeIdentifier != maxAuditWarningsPerFileKind+20 ||
+		counts.UninitializedCapture != 1 || counts.UndefinedPropertyAccess != 1 {
+		t.Fatalf("counts = %+v", counts)
+	}
+}
+
+func TestSelectAuditWarningsQuotasAndOrder(t *testing.T) {
+	const fileCount = 6
+	files := make([][]AuditWarning, 0, fileCount)
+	for f := range fileCount {
+		s := newAuditSession("entry/src/main/ets/File"+string(rune('a'+fileCount-1-f))+".ets", nil)
+		for _, kind := range auditWarningKinds {
+			for i := range maxAuditWarningsPerFileKind + 4 {
+				method := "m" + string(rune('a'+(i%3)))
+				line := 100 - i
+				s.addAt(method, line, kind, kind)
+			}
+		}
+		warnings, _ := s.result()
+		files = append(files, warnings)
+	}
+	got := selectAuditWarnings(files)
+	if len(got) != maxAuditWarningsPerABC {
+		t.Fatalf("selected = %d, want %d", len(got), maxAuditWarningsPerABC)
+	}
+	retained := map[string]int{}
+	for i, w := range got {
+		retained[w.Kind]++
+		if i == 0 {
+			continue
+		}
+		prev := got[i-1]
+		if prev.File > w.File ||
+			(prev.File == w.File && prev.Method > w.Method) ||
+			(prev.File == w.File && prev.Method == w.Method && prev.Line > w.Line) {
+			t.Fatalf("warnings not ordered by file/method/line: %+v before %+v", prev, w)
+		}
+	}
+	for _, kind := range auditWarningKinds {
+		if retained[kind] != maxAuditWarningsPerABCKind {
+			t.Fatalf("retained %s = %d, want quota %d", kind, retained[kind], maxAuditWarningsPerABCKind)
+		}
+	}
+	reversed := make([][]AuditWarning, len(files))
+	for i := range files {
+		reversed[i] = files[len(files)-1-i]
+	}
+	if gotRev := selectAuditWarnings(reversed); !reflect.DeepEqual(got, gotRev) {
+		t.Fatalf("selection depends on file order:\n%+v\n%+v", got, gotRev)
+	}
+}
+
+func auditCountForKind(c AuditWarningCounts, kind string) int {
+	switch kind {
+	case AuditUnboundCapture:
+		return c.UnboundCapture
+	case AuditUninitializedCapture:
+		return c.UninitializedCapture
+	case AuditUnresolvedLabel:
+		return c.UnresolvedLabel
+	case AuditUnstructuredControlFlow:
+		return c.UnstructuredControlFlow
+	case AuditFreeIdentifier:
+		return c.FreeIdentifier
+	case AuditSuspiciousCondition:
+		return c.SuspiciousCondition
+	case AuditEmptyIfBranch:
+		return c.EmptyIfBranch
+	case AuditIdenticalTernaryArms:
+		return c.IdenticalTernaryArms
+	case AuditUndefinedPropertyAccess:
+		return c.UndefinedPropertyAccess
+	case AuditUnsupportedOpcode:
+		return c.UnsupportedOpcode
+	case AuditUnknownOpcode:
+		return c.UnknownOpcode
+	}
+	return 0
+}
+
+func TestAuditSemanticShapes(t *testing.T) {
+	flag := func() Expr { return &Prop{Obj: varExpr("this"), Name: "flag"} }
+	declX := &Let{Name: "x", Decl: true, Value: intExpr(1)}
+	cases := []struct {
+		name       string
+		stmts      []Stmt
+		wantKind   string
+		wantCount  int
+		wantDetail string
+	}{
+		{
+			name: "empty then branch with else",
+			stmts: []Stmt{&If{
+				Cond: flag(),
+				Else: []Stmt{&Return{Value: intExpr(1)}},
+			}},
+			wantKind:   AuditEmptyIfBranch,
+			wantCount:  1,
+			wantDetail: "empty then branch",
+		},
+		{
+			name: "empty then branch without else",
+			stmts: []Stmt{&If{
+				Cond: flag(),
+			}},
+			wantKind:   AuditEmptyIfBranch,
+			wantCount:  1,
+			wantDetail: "empty then branch",
+		},
+		{
+			name: "explicit empty else branch",
+			stmts: []Stmt{&If{
+				Cond: flag(),
+				Then: []Stmt{&Return{Value: intExpr(1)}},
+				Else: []Stmt{},
+			}},
+			wantKind:   AuditEmptyIfBranch,
+			wantCount:  1,
+			wantDetail: "empty else branch",
+		},
+		{
+			name: "normal if without else",
+			stmts: []Stmt{&If{
+				Cond: flag(),
+				Then: []Stmt{&Return{Value: intExpr(1)}},
+			}},
+		},
+		{
+			name: "empty try and catch bodies",
+			stmts: []Stmt{&Try{
+				Body:    nil,
+				Catches: []Catch{{Body: nil}},
+				Finally: []Stmt{},
+			}},
+		},
+		{
+			name: "identical ternary arms",
+			stmts: []Stmt{
+				declX,
+				&ExprStmt{Value: &Ternary{Cond: flag(), Then: varExpr("x"), Else: varExpr("x")}},
+			},
+			wantKind:   AuditIdenticalTernaryArms,
+			wantCount:  1,
+			wantDetail: "identical arms",
+		},
+		{
+			name: "structurally identical ternary arms",
+			stmts: []Stmt{
+				declX,
+				&ExprStmt{Value: &Ternary{
+					Cond: flag(),
+					Then: &Bin{Op: "+", L: varExpr("x"), R: intExpr(1)},
+					Else: &Bin{Op: "+", L: varExpr("x"), R: intExpr(1)},
+				}},
+			},
+			wantKind:   AuditIdenticalTernaryArms,
+			wantCount:  1,
+			wantDetail: "identical arms",
+		},
+		{
+			name: "different ternary arms",
+			stmts: []Stmt{
+				declX,
+				&ExprStmt{Value: &Ternary{Cond: flag(), Then: varExpr("x"), Else: intExpr(1)}},
+			},
+		},
+		{
+			name: "undefined property read",
+			stmts: []Stmt{
+				&ExprStmt{Value: &Prop{Obj: varExpr("undefined"), Name: "x"}},
+			},
+			wantKind:   AuditUndefinedPropertyAccess,
+			wantCount:  1,
+			wantDetail: "undefined.x",
+		},
+		{
+			name: "undefined property assignment",
+			stmts: []Stmt{
+				&Assign{Target: &Prop{Obj: undefinedExpr(), Name: "x"}, Value: intExpr(1)},
+			},
+			wantKind:   AuditUndefinedPropertyAccess,
+			wantCount:  1,
+			wantDetail: "undefined.x",
+		},
+		{
+			name: "undefined property text in string",
+			stmts: []Stmt{
+				&ExprStmt{Value: &Call{
+					Callee: &Prop{Obj: varExpr("console"), Name: "log"},
+					Args:   []Expr{stringExpr("undefined.x")},
+				}},
+				&ExprStmt{Value: &Prop{Obj: stringExpr("undefined"), Name: "x"}},
+				&ExprStmt{Value: &Prop{Obj: &Raw{Text: "undefined"}, Name: "x"}},
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := &Result{Stmts: tc.stmts}
+			counts, warnings, _ := renderAuditTest(t, auditTestMethod("probe"), res, nil)
+			if tc.wantCount == 0 {
+				if counts.EmptyIfBranch != 0 || counts.IdenticalTernaryArms != 0 ||
+					counts.UndefinedPropertyAccess != 0 || len(warnings) != 0 {
+					t.Fatalf("unexpected warnings: counts=%+v warnings=%+v", counts, warnings)
+				}
+				return
+			}
+			if got := auditCountForKind(counts, tc.wantKind); got != tc.wantCount {
+				t.Fatalf("%s count = %d, want %d; counts=%+v warnings=%+v",
+					tc.wantKind, got, tc.wantCount, counts, warnings)
+			}
+			found := false
+			for _, w := range warnings {
+				if w.Kind == tc.wantKind && strings.Contains(w.Detail, tc.wantDetail) &&
+					w.Method == "probe" && w.File == "entry/src/main/ets/Test.ets" {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("detail %q not in warnings: %+v", tc.wantDetail, warnings)
+			}
+		})
+	}
+
+	t.Run("semantic warnings carry method line", func(t *testing.T) {
+		s := newAuditSession("entry/src/main/ets/Test.ets", nil)
+		s.auditMethod(&abc.Method{Name: "probe"}, auditMethodInput{
+			stmts: []Stmt{&ExprStmt{Value: &Prop{Obj: varExpr("undefined"), Name: "x"}}},
+			line:  11,
+		})
+		warnings, _ := s.result()
+		if len(warnings) != 1 || warnings[0].Line != 11 {
+			t.Fatalf("warnings = %+v", warnings)
+		}
+	})
+}
+
+func TestAuditSummaryIncludesSemanticCounts(t *testing.T) {
+	counts := AuditWarningCounts{
+		EmptyIfBranch:           1,
+		IdenticalTernaryArms:    2,
+		UndefinedPropertyAccess: 3,
+	}
+	if counts.Total() != 6 {
 		t.Fatalf("total = %d", counts.Total())
+	}
+	want := "empty_if_branch=1, identical_ternary_arms=2, undefined_property_access=3"
+	if got := counts.Summary(); got != want {
+		t.Fatalf("summary = %q, want %q", got, want)
 	}
 }
 
