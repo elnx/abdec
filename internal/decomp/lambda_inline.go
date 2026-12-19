@@ -306,7 +306,28 @@ func anonymousLambdaMethod(m *abc.Method) bool {
 	if hashedAnonymousLambdaName(raw) {
 		return true
 	}
+	if scopePrefixedAnonymousLambdaName(raw) {
+		return true
+	}
 	return strings.HasPrefix(raw, "#*@") || strings.HasPrefix(raw, "#*#")
+}
+
+// scopePrefixedAnonymousLambdaName recognizes anonymous lambdas nested inside
+// module scope segments, for example `#&@0*@1*#^1`. The suffix after the last
+// '#' is an anonymous counter and the prefix is a valid compiler scope chain.
+func scopePrefixedAnonymousLambdaName(raw string) bool {
+	if raw == "" || raw[0] != '#' || strings.Contains(raw, "~@") {
+		return false
+	}
+	last := strings.LastIndexByte(raw, '#')
+	if last <= 0 || !methodSuffixAnonymous(raw[last+1:]) {
+		return false
+	}
+	prefix := raw[:last]
+	if !strings.Contains(prefix, "*@") && !strings.Contains(prefix, ">@") && !strings.Contains(prefix, "<@") {
+		return false
+	}
+	return validModuleGroupPrefix(prefix)
 }
 
 // lambdaMarkerBoundary reports whether the `~@` marker at index i begins a
@@ -356,7 +377,8 @@ func hashedAnonymousLambdaName(raw string) bool {
 // definition graph. Methods defined by ordinary class/function methods have
 // depth one, so deeper nested callbacks are inlined first.
 func lambdaLikeMethod(m *abc.Method) bool {
-	return methodIsLambda(m) || (m != nil && (strings.Contains(m.Name, "=@") || hashedAnonymousLambdaName(m.Name)))
+	return methodIsLambda(m) || (m != nil && (strings.Contains(m.Name, "=@") ||
+		hashedAnonymousLambdaName(m.Name) || scopePrefixedAnonymousLambdaName(m.Name)))
 }
 
 // namedNestedCaptureMethod reports whether m is a named nested function or
@@ -1507,6 +1529,134 @@ func lambdaHasUnsupported(stmts []Stmt) bool {
 	return bad
 }
 
+// resolveLocalCaptureAliases rewrites capture-cell placeholders that name a
+// variable already declared inside the lambda itself (for example a catch
+// block writing back into a lambda-local through `$capture_w_l0s4`) to that
+// local. The placeholder declaration is dropped and the inner-scope writes
+// become ordinary assignments to the lambda local.
+func resolveLocalCaptureAliases(stmts []Stmt, decls []string) []Stmt {
+	if len(stmts) == 0 {
+		return stmts
+	}
+	local := map[string]bool{}
+	addLocal := func(name string) {
+		if name == "" || strings.HasPrefix(name, "$") || strings.HasPrefix(name, "__") {
+			return
+		}
+		if isArgVarName(name) {
+			return
+		}
+		if _, ok := argIndex(name, 64); ok {
+			return
+		}
+		local[name] = true
+	}
+	for _, d := range decls {
+		addLocal(d)
+	}
+	forEachStmt(stmts, func(s Stmt) {
+		switch x := s.(type) {
+		case *Let:
+			if x != nil && x.Decl {
+				addLocal(x.Name)
+			}
+		case *ForOf:
+			if x != nil {
+				addLocal(x.Decl)
+			}
+		}
+	})
+	if len(local) == 0 {
+		return stmts
+	}
+	sub := map[string]string{}
+	consider := func(name string) {
+		if !strings.HasPrefix(name, "$capture_") || sub[name] != "" {
+			return
+		}
+		src, ok := decodeCaptureAliasRaw(name)
+		if !ok || !local[src] {
+			return
+		}
+		sub[name] = src
+	}
+	for _, d := range decls {
+		consider(d)
+	}
+	badDecl := false
+	forEachStmt(stmts, func(s Stmt) {
+		l, ok := s.(*Let)
+		if ok && l != nil && l.Decl && strings.HasPrefix(l.Name, "$capture_") {
+			if l.Value != nil {
+				badDecl = true
+				return
+			}
+			consider(l.Name)
+		}
+	})
+	if badDecl || len(sub) == 0 {
+		return stmts
+	}
+	stmts = dropCaptureAliasLetDecls(stmts, sub)
+	return renameStmts(stmts, sub)
+}
+
+func dropCaptureAliasLetDecls(stmts []Stmt, aliases map[string]string) []Stmt {
+	if len(aliases) == 0 || len(stmts) == 0 {
+		return stmts
+	}
+	out := make([]Stmt, 0, len(stmts))
+	for _, s := range stmts {
+		switch x := s.(type) {
+		case *Let:
+			if x != nil && x.Decl && aliases[x.Name] != "" && x.Value == nil {
+				continue
+			}
+		case *If:
+			cp := *x
+			cp.Then = dropCaptureAliasLetDecls(x.Then, aliases)
+			cp.Else = dropCaptureAliasLetDecls(x.Else, aliases)
+			s = &cp
+		case *While:
+			cp := *x
+			cp.Body = dropCaptureAliasLetDecls(x.Body, aliases)
+			s = &cp
+		case *DoWhile:
+			cp := *x
+			cp.Body = dropCaptureAliasLetDecls(x.Body, aliases)
+			s = &cp
+		case *For:
+			cp := *x
+			cp.Init = dropCaptureAliasLetDecls(x.Init, aliases)
+			cp.Post = dropCaptureAliasLetDecls(x.Post, aliases)
+			cp.Body = dropCaptureAliasLetDecls(x.Body, aliases)
+			s = &cp
+		case *ForOf:
+			cp := *x
+			cp.Body = dropCaptureAliasLetDecls(x.Body, aliases)
+			s = &cp
+		case *Switch:
+			cp := *x
+			cp.Cases = append([]SwitchCase(nil), x.Cases...)
+			for i := range cp.Cases {
+				cp.Cases[i].Body = dropCaptureAliasLetDecls(cp.Cases[i].Body, aliases)
+			}
+			s = &cp
+		case *Try:
+			cp := *x
+			cp.Body = dropCaptureAliasLetDecls(x.Body, aliases)
+			cp.Catches = append([]Catch(nil), x.Catches...)
+			for i := range cp.Catches {
+				cp.Catches[i].Body = dropCaptureAliasLetDecls(cp.Catches[i].Body, aliases)
+			}
+			cp.Finally = dropCaptureAliasLetDecls(x.Finally, aliases)
+			s = &cp
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
 func collectCaptureAliases(stmts []Stmt, decls []string) map[string]bool {
 	out := map[string]bool{}
 	walkBody(stmts, func(e Expr) {
@@ -2188,6 +2338,7 @@ func buildInlinedArrow(f *abc.File, caller *abc.Method, ce *methodEntry, w bodyR
 	maps.Copy(combinedRenames, lw.renames)
 	maps.Copy(combinedRenames, extraRenames)
 
+	stmts = resolveLocalCaptureAliases(stmts, le.res.Decls)
 	aliasSet := collectCaptureAliases(stmts, le.res.Decls)
 	if !captureAliasesSafe(stmts, aliasSet) {
 		return nil, false

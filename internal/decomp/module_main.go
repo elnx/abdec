@@ -44,20 +44,25 @@ type moduleMainContext struct {
 	pending map[string]bool
 	// perfTemps tracks compiler temporaries holding `$perfTracers[idx]`.
 	perfTemps map[string]bool
+	// classAliases maps a local alias variable (for example `State_2 = State`)
+	// to the rendered class it names so class decorator/prototype wiring can
+	// attach to the real declaration.
+	classAliases map[string]string
 }
 
 func newModuleMainContext(f *abc.File, c *abc.Class, m *abc.Method, cache *methodCache) *moduleMainContext {
 	ctx := &moduleMainContext{
-		f:         f,
-		c:         c,
-		cache:     cache,
-		lexVars:   map[int]*modVarDecl{},
-		byName:    map[string]*modVarDecl{},
-		decls:     map[string]bool{},
-		enums:     map[string]bool{},
-		aliases:   map[string]Expr{},
-		pending:   map[string]bool{},
-		perfTemps: map[string]bool{},
+		f:            f,
+		c:            c,
+		cache:        cache,
+		lexVars:      map[int]*modVarDecl{},
+		byName:       map[string]*modVarDecl{},
+		decls:        map[string]bool{},
+		enums:        map[string]bool{},
+		aliases:      map[string]Expr{},
+		pending:      map[string]bool{},
+		perfTemps:    map[string]bool{},
+		classAliases: map[string]string{},
 	}
 	if c == nil {
 		return ctx
@@ -86,6 +91,11 @@ func newModuleMainContext(f *abc.File, c *abc.Class, m *abc.Method, cache *metho
 				ctx.decls[name] = true
 			}
 		}
+	} else if c.Name != "" {
+		// A fail-safe record renders its methods and fields as a single class
+		// named after the record. Module wiring still references that class by
+		// name for prototype/static registration.
+		ctx.decls[c.Name] = true
 	}
 	for _, d := range moduleVarsForFuncMain(f, c, m) {
 		if d == nil || d.name == "" {
@@ -103,6 +113,95 @@ func newModuleMainContext(f *abc.File, c *abc.Class, m *abc.Method, cache *metho
 		ctx.byName[d.name] = d
 	}
 	return ctx
+}
+
+// collectClassAliases records simple compiler aliases of rendered classes before
+// decorator and prototype wiring is matched.
+func (ctx *moduleMainContext) collectClassAliases(stmts []Stmt) {
+	if ctx == nil {
+		return
+	}
+	for _, s := range stmts {
+		var target, value string
+		switch x := s.(type) {
+		case *Assign:
+			if x == nil {
+				continue
+			}
+			t, ok := x.Target.(*Var)
+			v, ok2 := x.Value.(*Var)
+			if !ok || !ok2 || t == nil || v == nil {
+				continue
+			}
+			target, value = t.Name, v.Name
+		case *Let:
+			if x == nil || !x.Decl {
+				continue
+			}
+			t, ok := x.Value.(*Var)
+			if !ok || t == nil {
+				continue
+			}
+			target, value = x.Name, t.Name
+		default:
+			continue
+		}
+		if target == "" || value == "" || target == value || strings.HasPrefix(target, "$") {
+			continue
+		}
+		if ctx.byName[target] != nil {
+			continue
+		}
+		if ctx.classRenderedRaw(value) {
+			ctx.classAliases[target] = value
+		}
+	}
+}
+
+func (ctx *moduleMainContext) classRenderedRaw(name string) bool {
+	if ctx == nil || name == "" {
+		return false
+	}
+	if ctx.decls[name] || ctx.enums[name] {
+		return true
+	}
+	return ctx.c != nil && ctx.c.Name == name
+}
+
+func (ctx *moduleMainContext) resolveRenderedClass(name string) string {
+	if ctx == nil || name == "" {
+		return ""
+	}
+	seen := map[string]bool{}
+	for name != "" && !seen[name] {
+		seen[name] = true
+		if ctx.classRenderedRaw(name) {
+			return name
+		}
+		next := ctx.classAliases[name]
+		if next == "" {
+			return ""
+		}
+		name = next
+	}
+	return ""
+}
+
+// classAliasAssign recognizes `alias = Class` where alias is a module-initializer
+// local naming a rendered class for decorator/prototype registration.
+func (ctx *moduleMainContext) classAliasAssign(x *Assign) bool {
+	if ctx == nil || x == nil {
+		return false
+	}
+	t, ok := x.Target.(*Var)
+	v, ok2 := x.Value.(*Var)
+	if !ok || !ok2 || t == nil || v == nil || t.Name == "" || v.Name == "" || t.Name == v.Name {
+		return false
+	}
+	if strings.HasPrefix(t.Name, "$") || ctx.byName[t.Name] != nil || ctx.classRenderedRaw(t.Name) {
+		return false
+	}
+	return ctx.resolveRenderedClass(v.Name) != ""
 }
 
 func (ctx *moduleMainContext) coversVarValue(name string, value Expr) bool {
@@ -427,6 +526,7 @@ func (ctx *moduleMainContext) stripModuleMainStatements(f *abc.File, c *abc.Clas
 	if ctx == nil || len(stmts) == 0 {
 		return stmts, false
 	}
+	ctx.collectClassAliases(stmts)
 	drop := make([]bool, len(stmts))
 	var pending []moduleMainPendingTemp
 	rangeIndices := func(from, to int) []int {
@@ -438,6 +538,27 @@ func (ctx *moduleMainContext) stripModuleMainStatements(f *abc.File, c *abc.Clas
 	}
 	i := 0
 	for i < len(stmts) {
+		if next, ok := ctx.matchedFieldDecorator(stmts, i); ok {
+			for k := i; k < next; k++ {
+				drop[k] = true
+			}
+			i = next
+			continue
+		}
+		if next, ok := ctx.matchedObservedDecorator(stmts, i); ok {
+			for k := i; k < next; k++ {
+				drop[k] = true
+			}
+			i = next
+			continue
+		}
+		if next, ok := ctx.matchedMonitorDecorator(stmts, i); ok {
+			for k := i; k < next; k++ {
+				drop[k] = true
+			}
+			i = next
+			continue
+		}
 		if next, ok := ctx.matchedPrototypeAlias(stmts, i); ok {
 			for k := i; k < next; k++ {
 				drop[k] = true
@@ -890,6 +1011,7 @@ func moduleMainStmtsPure(f *abc.File, c *abc.Class, m *abc.Method, cache *method
 		return false
 	}
 	ctx := newModuleMainContext(f, c, m, cache)
+	ctx.collectClassAliases(stmts)
 	exprBudget := map[string]int{}
 	for _, d := range ctx.byName {
 		if d != nil && d.value != nil {
@@ -979,7 +1101,7 @@ func moduleMainStmtsPure(f *abc.File, c *abc.Class, m *abc.Method, cache *method
 			}
 			accepted := moduleMainExportAssign(f, c, x) || ctx.defaultExportAlias(x) ||
 				ctx.prototypeMethodAssign(x) || ctx.tempBindingAssign(f, c, x, tempBindings) ||
-				ctx.perfTargetClassAssign(x)
+				ctx.perfTargetClassAssign(x) || ctx.classAliasAssign(x)
 			if !accepted && !ctx.assignRepresented(x) {
 				return false
 			}
@@ -1058,7 +1180,7 @@ func (ctx *moduleMainContext) defaultExportAlias(x *Assign) bool {
 // (`Class.method = method`) when the class is rendered via module layout and
 // the target method is one of its rendered declarations.
 func (ctx *moduleMainContext) prototypeMethodAssign(x *Assign) bool {
-	if ctx == nil || x == nil || ctx.c == nil || ctx.layout.failSafe {
+	if ctx == nil || x == nil || ctx.c == nil {
 		return false
 	}
 	target, ok := x.Target.(*Prop)
@@ -1086,7 +1208,7 @@ func (ctx *moduleMainContext) prototypeMethodAssign(x *Assign) bool {
 		return false
 	}
 	val, ok := x.Value.(*Var)
-	if !ok || val.Name != target.Name {
+	if !ok || (val.Name != target.Name && val.Name != clsName) {
 		return false
 	}
 	return ctx.classMethodDeclared(clsName, target.Name)
@@ -1095,7 +1217,18 @@ func (ctx *moduleMainContext) prototypeMethodAssign(x *Assign) bool {
 // classMethodDeclared reports whether className is a rendered class group and
 // methodName is one of that group's rendered method definitions.
 func (ctx *moduleMainContext) classMethodDeclared(className, methodName string) bool {
-	if ctx == nil || ctx.c == nil || ctx.layout.failSafe || className == "" || methodName == "" {
+	if ctx == nil || ctx.c == nil || className == "" || methodName == "" {
+		return false
+	}
+	if ctx.layout.failSafe {
+		if className != ctx.c.Name {
+			return false
+		}
+		for _, name := range classMethodNamesCached(ctx.f, ctx.c).byPtr {
+			if name == methodName {
+				return true
+			}
+		}
 		return false
 	}
 	names := moduleClassMethodNames(ctx.c, ctx.layout)
@@ -1179,8 +1312,17 @@ func (ctx *moduleMainContext) assignRepresented(x *Assign) bool {
 		if ctx.coversVarValue(t.Name, x.Value) {
 			return true
 		}
+		if ctx.exportBindingAssign(t.Name, x.Value) {
+			return true
+		}
 		return false
 	case *Var:
+		if ctx.classRendered(t.Name) && moduleIsUndefinedExpr(x.Value) {
+			return true
+		}
+		if ctx.classAliasAssign(x) {
+			return true
+		}
 		if level, slot, ok := moduleLexSlotName(t.Name); ok && level == 0 {
 			if d := ctx.lexVars[slot]; d != nil && x.Value != nil && exprString(d.value) == exprString(x.Value) {
 				return true
@@ -1196,6 +1338,26 @@ func (ctx *moduleMainContext) assignRepresented(x *Assign) bool {
 			return true
 		}
 		return false
+	}
+	return false
+}
+
+// exportBindingAssign recognizes `exports.X = Binding` where the export list
+// already renders the binding (including older records whose exported function
+// names are stored through the module class binding).
+func (ctx *moduleMainContext) exportBindingAssign(name string, value Expr) bool {
+	if ctx == nil || name == "" || !moduleMainExportExists(ctx.f, ctx.c, name) {
+		return false
+	}
+	v, ok := value.(*Var)
+	if !ok || v == nil || v.Name == "" || !validIdent(v.Name) {
+		return false
+	}
+	if v.Name == name {
+		return true
+	}
+	if ctx.decls[v.Name] || ctx.byName[v.Name] != nil || (ctx.c != nil && v.Name == ctx.c.Name) {
+		return true
 	}
 	return false
 }

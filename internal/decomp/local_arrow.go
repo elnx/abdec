@@ -1117,6 +1117,7 @@ func buildLocalArrowPlan(f *abc.File, parent *abc.Method, pe *methodEntry, pw bo
 	maps.Copy(combinedRenames, lw.renames)
 	maps.Copy(combinedRenames, extraRenames)
 
+	stmts = resolveLocalCaptureAliases(stmts, le.res.Decls)
 	aliasSet := collectCaptureAliases(stmts, le.res.Decls)
 	if !captureAliasesSafe(stmts, aliasSet) {
 		return nil, false

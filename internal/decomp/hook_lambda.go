@@ -8,6 +8,7 @@ import "github.com/elnx/abdec/internal/abc"
 func prepareGroupRendering(f *abc.File, classes []*abc.Class, cache *methodCache) {
 	prepareLocalArrowsBeforeInlining(f, classes, cache)
 	inlineLambdasInGroup(f, classes, cache)
+	inlineSingleUseLocalArrowLetsInGroup(f, classes, cache)
 	resolveGroupCaptures(f, classes, cache)
 	prepareGroupStaticInitializers(f, classes, cache)
 }

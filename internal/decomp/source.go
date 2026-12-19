@@ -940,6 +940,7 @@ func renderClass(b *strings.Builder, f *abc.File, c *abc.Class, seen map[string]
 	}
 	fmt.Fprintf(b, "// record: %s (0x%x)\n", c.Descriptor, c.ID)
 	arkui := arkuiClassInfoFor(f, c)
+	writeModuleClassDecorators(b, f, c)
 	writeArkUIDecorators(b, arkui)
 	names := classMethodNamesCached(f, c)
 	plan := buildArkUIPagePlan(f, c, arkui, names, cache)
@@ -979,6 +980,7 @@ func renderClass(b *strings.Builder, f *abc.File, c *abc.Class, seen map[string]
 	b.WriteString(" {\n")
 
 	fieldPlan := buildClassFieldPlan(f, c, cache, names)
+	applyModuleFieldDecorators(f, c, fieldPlan)
 	renderClassFieldsWithPlan(b, fieldPlan)
 
 	for _, m := range c.Methods {
@@ -1027,6 +1029,9 @@ func renderClass(b *strings.Builder, f *abc.File, c *abc.Class, seen map[string]
 		if m.Code == nil && m.AccessFlags&accessAbstract != 0 {
 			fmt.Fprintf(b, "  %s%s(%s): %s;\n\n", mods, mn, params, ret)
 			continue
+		}
+		for _, decor := range moduleMethodDecorators(f, c, mn) {
+			fmt.Fprintf(b, "  %s\n", decor)
 		}
 		fmt.Fprintf(b, "  %s%s(%s): %s {\n", mods, mn, params, ret)
 		renderMethodBodyWithRewrite(b, f, m, cache, nil, rewrite)

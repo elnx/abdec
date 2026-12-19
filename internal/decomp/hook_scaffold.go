@@ -17,6 +17,9 @@ func renderClassFields(b *strings.Builder, f *abc.File, c *abc.Class, cache *met
 
 func renderClassFieldsWithPlan(b *strings.Builder, plan *classFieldPlan) {
 	for _, fl := range plan.fields {
+		for _, decor := range fl.decors {
+			fmt.Fprintf(b, "  %s\n", decor)
+		}
 		if fl.hasInit {
 			fmt.Fprintf(b, "  %s%s: %s = %s;\n", fieldModifiers(fl.flags), fl.name, fl.typ, fl.init)
 		} else {

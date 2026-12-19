@@ -94,14 +94,26 @@ func (ctx *moduleMainContext) matchedNamespaceWiring(stmts []Stmt, i int) (int, 
 				return 0, nil, false
 			}
 			condName, ok := namespaceIfCondition(x.Cond)
-			if !ok || !ctx.namespaceDeclared(condName) {
+			if !ok {
 				return 0, nil, false
 			}
-			if name != "" && name != condName {
+			tempCond := tempVar != "" && condName == tempVar
+			if !tempCond {
+				if !ctx.namespaceDeclared(condName) {
+					return 0, nil, false
+				}
+				if name != "" && name != condName {
+					return 0, nil, false
+				}
+				name = condName
+			} else if name == "" {
 				return 0, nil, false
 			}
-			name = condName
-			v, ok := namespaceWiringBranches(x, name, tempVar)
+			wantVar := tempVar
+			if tempCond {
+				wantVar = ""
+			}
+			v, ok := namespaceWiringBranches(x, name, wantVar)
 			if !ok {
 				return 0, nil, false
 			}
@@ -114,7 +126,10 @@ func (ctx *moduleMainContext) matchedNamespaceWiring(stmts []Stmt, i int) (int, 
 				return 0, nil, false
 			}
 			callee, ok := call.Callee.(*Var)
-			if !ok || callee == nil || callee.Name != name || len(call.Args) != 1 {
+			if !ok || callee == nil || len(call.Args) != 1 {
+				return 0, nil, false
+			}
+			if callee.Name != name && !moduleNamespaceInitHelper(callee.Name) {
 				return 0, nil, false
 			}
 			arg, ok := call.Args[0].(*Var)
@@ -145,7 +160,24 @@ func (ctx *moduleMainContext) namespaceDeclared(name string) bool {
 	if ctx.decls[name] || ctx.enums[name] || ctx.byName[name] != nil {
 		return true
 	}
+	if isModuleLexCellName(name) {
+		return true
+	}
 	return moduleMainExportExists(ctx.f, ctx.c, name)
+}
+
+// moduleNamespaceInitHelper recognizes the compiler-generated namespace/enum
+// initializer function called after the namespace object is created. Hash
+// named helpers render as `$`, `$_N` or `$name`; compiler capture cells are
+// variables, not initializer functions.
+func moduleNamespaceInitHelper(name string) bool {
+	if len(name) < 1 || name[0] != '$' {
+		return false
+	}
+	if strings.HasPrefix(name, "$capture_") || strings.HasPrefix(name, "$moduleLex_") {
+		return false
+	}
+	return name != "undefined"
 }
 
 func (ctx *moduleMainContext) namespaceExportTarget(target Expr) (string, bool) {
@@ -302,7 +334,7 @@ func (ctx *moduleMainContext) matchedPrototypeAlias(stmts []Stmt, i int) (int, b
 			break
 		}
 		val, ok := a.Value.(*Var)
-		if !ok || val == nil || val.Name != t.Name {
+		if !ok || val == nil || (val.Name != t.Name && val.Name != cls.Name) {
 			break
 		}
 		if !ctx.classMethodDeclared(cls.Name, t.Name) {

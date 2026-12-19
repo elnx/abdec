@@ -442,23 +442,13 @@ func TestModuleMainStaticInitRealEffectsExpanded(t *testing.T) {
 			&Return{Value: undefinedExpr()},
 		},
 	})
-	if suppressModuleMainExtra(f, c, cache) {
-		t.Fatal("moduleMain with static init side effect was suppressed")
+	if !suppressModuleMainExtra(f, c, cache) {
+		t.Fatal("moduleMain with recovered static field initializer was not suppressed")
 	}
-	stmts := cache.get(f, main).res.Stmts
-	if len(stmts) != 2 {
-		t.Fatalf("static init was not expanded: %#v", stmts)
-	}
-	a, ok := stmts[0].(*Assign)
-	if !ok || exprString(a.Target) != "Widget.inst" || exprString(a.Value) != "new Widget()" {
-		t.Fatalf("unexpected expanded static init: %s", stmtDebug(stmts[0]))
-	}
-	for _, s := range stmts {
-		if es, ok := s.(*ExprStmt); ok {
-			if _, bad := staticInitializerCallClass(es.Value); bad {
-				t.Fatalf("static_initializer wrapper remained: %s", exprString(es.Value))
-			}
-		}
+	var fields strings.Builder
+	renderClassFields(&fields, f, c, cache, classMethodNames(c))
+	if !strings.Contains(fields.String(), "static inst: any = new Widget();") {
+		t.Fatalf("static field initializer was not recovered:\n%s", fields.String())
 	}
 }
 

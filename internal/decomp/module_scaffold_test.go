@@ -254,8 +254,10 @@ func TestLegacyStaticInitializerMapping(t *testing.T) {
 	if strings.Contains(text, "static_initializer") || strings.Contains(text, "Legacy.call") {
 		t.Fatalf("legacy static_initializer wrapper remained:\n%s", text)
 	}
-	if !strings.Contains(text, "Legacy.inst = new Widget();") {
-		t.Fatalf("legacy static initializer effect was not preserved:\n%s", text)
+	var fields strings.Builder
+	renderClassFields(&fields, f, c, cache, classMethodNames(c))
+	if !strings.Contains(fields.String(), "static inst: any = new Widget();") {
+		t.Fatalf("legacy static initializer effect was not preserved as a field initializer:\n%s", fields.String())
 	}
 }
 

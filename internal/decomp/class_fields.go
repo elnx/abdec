@@ -17,6 +17,7 @@ type classField struct {
 	flags   uint32
 	init    string
 	hasInit bool
+	decors  []string
 }
 
 // classFieldPlan is the result of recovering one class's fields and
@@ -386,6 +387,15 @@ func analyzeStaticInitializer(f *abc.File, c *abc.Class, m *abc.Method, cache *m
 			}
 		}
 	}
+	forbidden := map[string]bool{"this": true, "args": true, "arguments": true}
+	for name := range recv {
+		forbidden[name] = true
+	}
+	if m.Code != nil {
+		for i := range int(m.Code.NumArgs) {
+			forbidden[argVarName(i)] = true
+		}
+	}
 	pure := true
 	for _, s := range stmts {
 		switch x := s.(type) {
@@ -407,7 +417,7 @@ func analyzeStaticInitializer(f *abc.File, c *abc.Class, m *abc.Method, cache *m
 				continue
 			}
 			res.fields = append(res.fields, name)
-			initText, typ, lambda, ok := staticFieldInitExpr(f, c, m, cache, names, className, enumMembers, x.Value)
+			initText, typ, lambda, ok := staticFieldInitExpr(f, c, m, cache, names, className, enumMembers, x.Value, forbidden)
 			if !ok {
 				pure = false
 				continue
@@ -455,7 +465,7 @@ func unquoteFieldKey(text string) string {
 	return ""
 }
 
-func staticFieldInitExpr(f *abc.File, c *abc.Class, owner *abc.Method, cache *methodCache, names methodNames, className string, enumMembers map[string]map[string]bool, value Expr) (string, string, *abc.Method, bool) {
+func staticFieldInitExpr(f *abc.File, c *abc.Class, owner *abc.Method, cache *methodCache, names methodNames, className string, enumMembers map[string]map[string]bool, value Expr, forbidden map[string]bool) (string, string, *abc.Method, bool) {
 	if text, ok := literalInitializer(value); ok {
 		return text, fieldTypeForValue(value), nil, true
 	}
@@ -472,7 +482,81 @@ func staticFieldInitExpr(f *abc.File, c *abc.Class, owner *abc.Method, cache *me
 			}
 		}
 	}
+	// A static_initializer assignment may also carry an arbitrary initializer
+	// expression such as `new Map()`, a call or a member read. The compiler
+	// runs these assignments in declaration order, and the field plan preserves
+	// that order, so a self-contained expression without receiver/argument
+	// locals can be emitted directly as the field initializer.
+	if staticFieldInitSafeExpr(value, forbidden) {
+		return exprString(value), "", nil, true
+	}
 	return "", "", nil, false
+}
+
+// staticFieldInitSafeExpr reports whether e is self-contained enough to move
+// from a static_initializer assignment into a field initializer: it reads no
+// receiver, argument, local register or compiler capture and contains no raw
+// or nested-function constructs that the emitter cannot place in a field.
+func staticFieldInitSafeExpr(e Expr, forbidden map[string]bool) bool {
+	if e == nil {
+		return false
+	}
+	ok := true
+	var walk func(Expr)
+	walk = func(e Expr) {
+		if !ok || e == nil {
+			return
+		}
+		switch x := e.(type) {
+		case *Const:
+		case *Var:
+			if x.Name == "" || forbidden[x.Name] || strings.HasPrefix(x.Name, "$") {
+				ok = false
+			}
+		case *Prop:
+			walk(x.Obj)
+		case *Index:
+			walk(x.Obj)
+			walk(x.Idx)
+		case *Call:
+			walk(x.Callee)
+			for _, a := range x.Args {
+				walk(a)
+			}
+		case *New:
+			walk(x.Callee)
+			for _, a := range x.Args {
+				walk(a)
+			}
+		case *Bin:
+			walk(x.L)
+			walk(x.R)
+		case *Un:
+			walk(x.X)
+		case *Ternary:
+			walk(x.Cond)
+			walk(x.Then)
+			walk(x.Else)
+		case *ObjectLit:
+			for _, fl := range x.Fields {
+				walk(fl.Value)
+			}
+		case *ArrayLit:
+			for i, el := range x.Elems {
+				if i < len(x.Spread) && x.Spread[i] {
+					ok = false
+					return
+				}
+				walk(el)
+			}
+		case *Cast:
+			walk(x.X)
+		default:
+			ok = false
+		}
+	}
+	walk(e)
+	return ok
 }
 
 // isFieldLambdaMethod reports whether m is a compiler lambda method usable as
@@ -623,8 +707,11 @@ func isSimpleLiteralText(text string) bool {
 	}
 	first := text[0]
 	if first == '-' || first == '+' || first == '.' || (first >= '0' && first <= '9') {
-		for _, r := range text {
+		for i, r := range text {
 			if (r >= '0' && r <= '9') || r == '.' || r == '-' || r == '+' || r == 'x' || r == 'X' || r == 'a' || r <= 'f' || r == 'e' || r == 'E' {
+				continue
+			}
+			if r == 'n' && i == len(text)-1 {
 				continue
 			}
 			return false
