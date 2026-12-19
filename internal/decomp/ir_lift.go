@@ -681,6 +681,29 @@ func (l *irLifter) conversion(name string, x *irValue) *irValue {
 	return v
 }
 
+// callWithReceiver lowers callthis* when the callee accumulator came from a
+// property read on the same receiver value. Keeping the direct method-call
+// shape avoids materializing a method reference temporary and emitting
+// `tmp.call(recv, ...)`; the receiver/property identity check is exact so
+// computed or unrelated method references still use the generic call form.
+func (l *irLifter) callWithReceiver(callee *irValue, args []*irValue, recv *irValue) *irValue {
+	base := irUnwrapCopy(callee)
+	recvBase := irUnwrapCopy(recv)
+	if base != nil && recvBase != nil && base.Def != nil && base.Def.op == irOpProp &&
+		base.Def.name != "" && len(base.Def.args) == 1 &&
+		irUnwrapCopy(base.Def.args[0]) == recvBase {
+		return l.call(nil, args, recv, base.Def.name)
+	}
+	return l.call(callee, args, recv, "")
+}
+
+func irUnwrapCopy(v *irValue) *irValue {
+	for v != nil && v.Def != nil && v.Def.op == irOpCopy && len(v.Def.args) == 1 {
+		v = v.Def.args[0]
+	}
+	return v
+}
+
 // call lowers a call-shaped value. name is set for *withname forms, where the
 // receiver and method name identify the callee and args are the arguments.
 func (l *irLifter) call(callee *irValue, args []*irValue, recv *irValue, name string) *irValue {
@@ -1141,7 +1164,7 @@ func (l *irLifter) lift(in *isa.Inst) bool {
 		for _, r := range regs[1:] {
 			args = append(args, l.readReg(r))
 		}
-		l.acc = l.call(l.acc, args, l.readReg(regs[0]), "")
+		l.acc = l.callWithReceiver(l.acc, args, l.readReg(regs[0]))
 	case "callthisrange":
 		if l.acc == nil || len(regs) == 0 {
 			return false
@@ -1152,7 +1175,7 @@ func (l *irLifter) lift(in *isa.Inst) bool {
 		for i := 1; i <= count; i++ {
 			args = append(args, l.readReg(start+uint32(i)))
 		}
-		l.acc = l.call(l.acc, args, l.readReg(start), "")
+		l.acc = l.callWithReceiver(l.acc, args, l.readReg(start))
 	case "callthis0withname", "callthis1withname", "callthis2withname", "callthis3withname":
 		name := l.d.stringID(in)
 		if name == "" || len(regs) == 0 {

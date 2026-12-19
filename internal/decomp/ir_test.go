@@ -345,6 +345,43 @@ func TestIRCallThisRendering(t *testing.T) {
 	}
 }
 
+func TestIRCallWithReceiverFoldsProperty(t *testing.T) {
+	d := newTestDctx()
+	meth := newIRMethod(d.f, d.m)
+	recv := irTestConst(meth, varExpr("obj"))
+	prop := meth.append(irOpProp, nil)
+	prop.name = "run"
+	prop.use(recv)
+	pv := meth.newValue()
+	pv.ordered = true
+	prop.setResult(pv)
+	arg := irTestConst(meth, intExpr(1))
+	l := &irLifter{d: d, meth: meth}
+
+	// A property read on the call receiver folds back to obj.run(1) instead
+	// of materializing a method reference and emitting tmp.call(obj, 1).
+	got := l.callWithReceiver(pv, []*irValue{arg}, recv)
+	if got == nil || got.Def == nil || got.Def.op != irOpCall || got.Def.name != "run" ||
+		got.Def.recv != recv || len(got.Def.args) != 1 {
+		t.Fatalf("direct property call did not fold: %+v", got)
+	}
+	// Copy chains introduced by register writes must fold as well.
+	copyIn := meth.append(irOpCopy, nil)
+	copyIn.use(pv)
+	cv := meth.newValue()
+	copyIn.setResult(cv)
+	gotCopy := l.callWithReceiver(cv, []*irValue{arg}, recv)
+	if gotCopy == nil || gotCopy.Def == nil || gotCopy.Def.name != "run" {
+		t.Fatalf("copied property call did not fold: %+v", gotCopy)
+	}
+	// An unrelated receiver must keep the generic f.call(recv, ...) shape.
+	other := irTestConst(meth, varExpr("other"))
+	generic := l.callWithReceiver(pv, []*irValue{arg}, other)
+	if generic == nil || generic.Def == nil || generic.Def.op != irOpCall || generic.Def.name != "" {
+		t.Fatalf("unrelated receiver was folded incorrectly: %+v", generic)
+	}
+}
+
 // TestIRBackendIntegration checks the Method switch, not just decompileIR:
 // a supported method goes through the IR backend by default and through the
 // legacy emitter when ABDEC_IR=0.

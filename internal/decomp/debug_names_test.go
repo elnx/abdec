@@ -2,6 +2,7 @@ package decomp
 
 import (
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -268,6 +269,27 @@ func TestResultDeclsCarryDebugTypes(t *testing.T) {
 	}
 	if _, ok := types["total"]; ok {
 		t.Fatalf("type kept for an already-declared register: %v", types)
+	}
+}
+
+func TestResultDeclsSkipsUnreferencedHoistedRegister(t *testing.T) {
+	m := &abc.Method{Code: &abc.Code{NumVRegs: 4, NumArgs: 1}}
+	d := &dctx{
+		m:     m,
+		decls: map[string]bool{"v2": true},
+		need:  map[string]bool{},
+		used:  map[uint32]bool{},
+		debug: buildDebugLocals(m, nil),
+		stmts: []Stmt{&Return{Value: varExpr("a0")}},
+	}
+	decls, _ := d.resultDecls()
+	if slices.Contains(decls, "v2") {
+		t.Fatalf("unreferenced hoisted register declared: %v", decls)
+	}
+	d.stmts = []Stmt{&Assign{Target: varExpr("v2"), Value: intExpr(1)}}
+	decls, _ = d.resultDecls()
+	if !slices.Contains(decls, "v2") {
+		t.Fatalf("referenced missing register was not declared: %v", decls)
 	}
 }
 

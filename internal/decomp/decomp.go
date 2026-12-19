@@ -247,13 +247,15 @@ func (d *dctx) resultDecls() (decls []string, declTypes map[string]string) {
 		}
 	}
 	declared := collectDeclStmtNames(d.stmts)
+	referenced := referencedNames(d.stmts)
 	for n := range d.decls {
-		if !isRegisterName(n) || declared[n] {
+		if !isRegisterName(n) || declared[n] || !referenced[n] {
 			continue
 		}
 		// A speculative/cleanup path may have recorded the register as
 		// declared while dropping its Let statement. Hoist the declaration so
-		// later materialized assignments never name an unbound register.
+		// later materialized assignments never name an unbound register, but
+		// only when the emitted tree actually reads or writes it.
 		decls = appendUnique(decls, n)
 	}
 	for n := range d.need {
@@ -796,15 +798,12 @@ func (d *dctx) emitRange(lo, hi int, lp *loop) {
 			case t < 0:
 				d.emit(&Comment{Text: fmt.Sprintf("bad jump target %d", last.Target)})
 			case lp != nil && t == lp.header:
-				d.materializeExitRegs(i)
 				d.emit(&Continue{})
 			case lp != nil:
 				if st, ok := d.ancestorLoopJump(lp, t); ok {
-					d.materializeExitRegs(i)
 					d.emit(st)
 				} else if !lp.body.has(t) {
 					// The jump leaves the loop body.
-					d.materializeExitRegs(i)
 					d.emit(&Break{})
 				} else if t == i+1 {
 					// Normal fall-through; nothing to emit.
@@ -895,36 +894,28 @@ func (d *dctx) emitConditional(b *block, i, hi int, lp *loop, last isa.Inst) int
 	if lp != nil {
 		tOut := t < lp.header || t >= lp.end
 		fOut := f < lp.header || f >= lp.end
-		exitBreak := func(headerCond bool, target int) []Stmt {
-			if headerCond && target == lp.end {
-				if body := d.loopExitBreakStmts(lp, i); body != nil {
-					return body
-				}
-			}
-			return []Stmt{&Break{}}
-		}
 		if i == lp.header {
 			switch {
 			case tOut && !fOut:
-				d.emit(&If{Cond: cond, Then: exitBreak(true, t)})
+				d.emit(&If{Cond: cond, Then: []Stmt{&Break{}}})
 				return f
 			case fOut && !tOut:
-				d.emit(&If{Cond: negate(cond), Then: exitBreak(false, f)})
+				d.emit(&If{Cond: negate(cond), Then: []Stmt{&Break{}}})
 				return t
 			}
 		}
 		if tOut && !fOut {
-			d.emit(&If{Cond: cond, Then: exitBreak(false, t)})
+			d.emit(&If{Cond: cond, Then: []Stmt{&Break{}}})
 			return f
 		}
 		if fOut && !tOut {
-			d.emit(&If{Cond: negate(cond), Then: exitBreak(false, f)})
+			d.emit(&If{Cond: negate(cond), Then: []Stmt{&Break{}}})
 			return t
 		}
 		if t == lp.header {
 			// Conditional back edge.
 			if fOut {
-				d.emit(&If{Cond: negate(cond), Then: exitBreak(false, f)})
+				d.emit(&If{Cond: negate(cond), Then: []Stmt{&Break{}}})
 				return lp.end
 			}
 			d.emit(&If{Cond: cond, Then: []Stmt{&Continue{}}})
@@ -1703,97 +1694,8 @@ func loopStatement(body []Stmt) Stmt {
 	return &While{Body: body}
 }
 
-// loopExitBlocks returns the chain of blocks immediately after the loop body
-// that are entered only from the loop's normal exit edge. Compiler lowerings
-// that assign a completion result on normal loop termination place those
-// writes at lp.end while body breaks jump past them; absorbing them into the
-// exit test keeps break paths from executing normal-exit assignments.
-func (d *dctx) loopExitBlocks(l *loop) []int {
-	if d == nil || d.cfg == nil || l == nil {
-		return nil
-	}
-	var out []int
-	cur := l.end
-	prev := l.header
-	n := len(d.cfg.blocks)
-	for cur >= 0 && cur < n && cur > l.header {
-		if !d.cfg.reachable[cur] || d.emitted[cur] {
-			break
-		}
-		if _, ok := d.cfg.tryAt[cur]; ok {
-			break
-		}
-		if _, ok := d.cfg.handlerAt[cur]; ok {
-			break
-		}
-		b := d.cfg.blocks[cur]
-		if len(b.insts) == 0 {
-			break
-		}
-		var preds []int
-		for _, p := range b.pred {
-			if p >= 0 && p < n && d.cfg.reachable[p] {
-				preds = append(preds, p)
-			}
-		}
-		if len(preds) != 1 || preds[0] != prev {
-			break
-		}
-		last := b.insts[len(b.insts)-1]
-		if last.Insn == nil || isTerminator(last) || last.Insn.Return {
-			break
-		}
-		if last.Insn.Jump && last.Insn.Cond {
-			break
-		}
-		next := cur + 1
-		if last.Insn.Jump {
-			next = d.cfg.blockAtOffset(last.Target)
-		}
-		if next != cur+1 || next >= n {
-			break
-		}
-		out = append(out, cur)
-		prev = cur
-		cur = next
-	}
-	return out
-}
-
-// loopExitBreakStmts emits the absorbed normal-exit blocks followed by the
-// loop break. The caller's environment is preserved; the exit writes are
-// committed to their canonical variables inside the exit branch.
-func (d *dctx) loopExitBreakStmts(l *loop, i int) []Stmt {
-	chain := d.loopExitBlocks(l)
-	if len(chain) == 0 {
-		return nil
-	}
-	saved := d.env
-	d.env = d.env.clone()
-	out := d.capture(func() {
-		for _, b := range chain {
-			blk := d.cfg.blocks[b]
-			skipLast := len(blk.insts) > 0 && blk.insts[len(blk.insts)-1].Insn != nil &&
-				blk.insts[len(blk.insts)-1].Insn.Jump && !blk.insts[len(blk.insts)-1].Insn.Cond
-			d.emitBlock(blk, skipLast)
-			d.materializeExitRegs(b)
-			d.emitted[b] = true
-		}
-	})
-	d.env = saved
-	if len(out) == 0 {
-		return nil
-	}
-	return append(out, &Break{})
-}
-
 func (d *dctx) emitLoop(l *loop) {
 	regs := d.cfg.writtenRegs(l.header, l.end)
-	for _, b := range d.loopExitBlocks(l) {
-		for r := range d.cfg.writtenRegs(b, b+1) {
-			regs[r] = true
-		}
-	}
 	d.materialize(regs)
 	// A jump that cannot become a continue lands on the loop header, so the
 	// label belongs before the loop statement, not inside the body. An inner

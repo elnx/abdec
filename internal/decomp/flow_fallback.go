@@ -725,11 +725,10 @@ func (d *dctx) materializeLinearJoin(i int) {
 	}
 }
 
-// materializeExitRegs commits registers written by the conditional block into
-// their canonical variables. A forward guard leaves before the fallthrough
-// walk; keeping the writeback local to the branch block preserves its register
-// state without inventing copies of unrelated live temporaries that recovery
-// passes still need to recognize.
+// materializeExitRegs commits registers written by a forward-guard conditional
+// block into their canonical variables. Keeping the writeback local to the
+// branch block preserves its register state without inventing copies of
+// unrelated live temporaries that recovery passes still need to recognize.
 func (d *dctx) materializeExitRegs(i int) {
 	written := d.cfg.writtenRegs(i, i+1)
 	regs := map[uint32]bool{}
