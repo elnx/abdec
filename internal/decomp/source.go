@@ -264,6 +264,7 @@ type methodCache struct {
 	layoutRefs   map[*abc.Class]map[uint32]map[uint32]bool
 	layouts      map[layoutCacheKey]moduleLayout
 	groupGlobals map[*abc.Class]map[string]bool
+	classHier    map[*abc.Class]*classHierarchy
 	// Line tracking for the group's output builder: rendering appends to one
 	// builder, so counting only the new suffix keeps line-number lookup linear
 	// instead of rescanning the whole accumulated file for every method.
@@ -1008,9 +1009,17 @@ func renderClass(b *strings.Builder, f *abc.File, c *abc.Class, seen map[string]
 	b.WriteString(" ")
 	b.WriteString(name)
 	if !arkui.Struct {
-		if super := f.ClassAt(c.SuperID); super != nil && super.Name != "" && super.Name != "Object" {
+		superName := ""
+		if c.SuperID != 0 {
+			if super := f.ClassAt(c.SuperID); super != nil && super.Name != "" && super.Name != "Object" {
+				superName = super.Name
+			}
+		} else {
+			superName = classSuperclassName(f, c, cache)
+		}
+		if superName != "" {
 			b.WriteString(" extends ")
-			b.WriteString(super.Name)
+			b.WriteString(superName)
 		}
 	}
 	var ifaces []string
