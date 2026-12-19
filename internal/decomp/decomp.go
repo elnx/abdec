@@ -2584,7 +2584,7 @@ func (d *dctx) literalValue(v abc.LiteralValue) Expr {
 		return nullExpr()
 	case abc.LitMethod, abc.LitGenerator, abc.LitAsyncGen, abc.LitGetter, abc.LitSetter:
 		if m := d.f.MethodAt(uint32(v.U)); m != nil {
-			return varExpr(sanitizeMember(m.Name))
+			return varExpr(d.methodRefName(m))
 		}
 		return &Raw{Text: fmt.Sprintf("method@0x%x", v.U)}
 	case abc.LitLiteralArray:

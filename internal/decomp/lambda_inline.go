@@ -107,7 +107,11 @@ func inlineLambdasInGroup(f *abc.File, classes []*abc.Class, cache *methodCache)
 	for _, c := range records {
 		names := namesByRec[c]
 		for _, m := range c.Methods {
-			if m == nil || !anonymousLambdaMethod(m) {
+			if m == nil {
+				continue
+			}
+			anon := anonymousLambdaMethod(m)
+			if !anon && !namedNestedCaptureMethod(f, m, cache, graph, methodInfo) {
 				continue
 			}
 			if graph.hasCode && len(graph.definers[m.ID]) == 1 &&
@@ -337,6 +341,52 @@ func lambdaLikeMethod(m *abc.Method) bool {
 	return methodIsLambda(m) || (m != nil && (strings.Contains(m.Name, "=@") || hashedAnonymousLambdaName(m.Name)))
 }
 
+// namedNestedCaptureMethod reports whether m is a named nested function or
+// object-literal callback method (for example the "onMessage" property method
+// defined by createobjectwithbuffer) that is defined and referenced only once
+// by its enclosing method and decompiles with an uninitialized capture alias.
+// Such a method is lexically an arrow/method inside its parent; leaving it
+// standalone drops the defining frame and forces the resolver to invent an
+// uninitialized capture alias. Inlining it at its single direct use site keeps
+// it inside the defining frame so the capture binds to the parent's binding.
+func namedNestedCaptureMethod(f *abc.File, m *abc.Method, cache *methodCache, graph *lambdaCodeGraph,
+	methodInfo map[*abc.Method]lambdaMethodInfo) bool {
+	if f == nil || m == nil || m.Code == nil || cache == nil || graph == nil || !graph.hasCode {
+		return false
+	}
+	if m.ID == 0 || m.IsConstructor() || strings.Contains(m.Name, "=#") || m.Name == "<ctor>" {
+		return false
+	}
+	if !methodHasUninitializedCaptureAlias(f, m, cache) {
+		return false
+	}
+	if graph.defCount[m.ID] != 1 || graph.refCount[m.ID] != 1 {
+		return false
+	}
+	defs := graph.definers[m.ID]
+	if len(defs) != 1 || defs[0] == nil || defs[0] == m || methodNameSkipped(defs[0]) {
+		return false
+	}
+	// A parent lambda/arrow is consumed by the anonymous call-site inliner;
+	// inlining a named child into it first would freeze free raw register
+	// names into the parent body and can also orphan the child's local arrows.
+	// Leave those children to their standalone rendering so the parent inline
+	// stays unchanged.
+	if lambdaLikeMethod(defs[0]) {
+		return false
+	}
+	if graph.refs[defs[0]] == nil || graph.refs[defs[0]][m.ID] != 1 {
+		return false
+	}
+	if graph.refs[m] != nil && graph.refs[m][m.ID] > 0 {
+		return false
+	}
+	if _, ok := methodInfo[defs[0]]; !ok {
+		return false
+	}
+	return true
+}
+
 func lambdaNestingDepth(graph *lambdaCodeGraph, m *abc.Method, memo map[*abc.Method]int, visiting map[*abc.Method]bool) int {
 	if m == nil {
 		return 0
@@ -418,6 +468,31 @@ func buildLambdaCodeGraph(f *abc.File, methods []*abc.Method) *lambdaCodeGraph {
 			}
 			mn := baseMnemonic(in.Insn.Mnemonic)
 			isDef := mn == "definefunc" || mn == "definemethod"
+			// Object/array literal entries define lexical callbacks inside the
+			// method that builds the literal. They are not direct method-id
+			// operands, so resolve them from the literal array and count the
+			// containing method as both definer and reference.
+			if mn == "createobjectwithbuffer" || mn == "createarraywithbuffer" {
+				for _, tm := range literalMethods(f, m, in) {
+					if tm == nil {
+						continue
+					}
+					id := tm.ID
+					if id == 0 {
+						if tm.Code == nil {
+							continue
+						}
+						id = tm.Code.Offset
+					}
+					if g.refs[m] == nil {
+						g.refs[m] = map[uint32]int{}
+					}
+					g.refs[m][id]++
+					g.refCount[id]++
+					g.definers[id] = append(g.definers[id], m)
+					g.defCount[id]++
+				}
+			}
 			for _, v := range in.Values {
 				if v.Kind != isa.ID || v.IDKind != isa.IDKindMethod {
 					continue
