@@ -261,6 +261,68 @@ func (c *cfg) validateExceptionLoop(cand *loop, dom []bitset) *loop {
 	return &loop{header: header, latch: cand.latch, end: end, body: body}
 }
 
+// tryBodyEnd returns the exclusive end of a protected range's emitted body.
+// ArkTS places the latch block of a loop wrapped by a try/catch immediately
+// after the recorded protected range, before the handler: the latch is a
+// single unconditional jump back to a header inside the protected body. The
+// block cannot throw, so including it in the try body is observationally
+// equivalent and lets the loop be emitted as a structured statement instead
+// of splitting its back edge outside the try. Every condition fails closed to
+// the recorded range.
+func (c *cfg) tryBodyEnd(reg *tryRegion, limit int) int {
+	if c == nil || reg == nil {
+		return 0
+	}
+	end := reg.blockEnd
+	if end <= reg.blockStart || end >= len(c.blocks) || len(reg.catches) == 0 {
+		return end
+	}
+	if limit > 0 && end+1 > limit {
+		return end
+	}
+	// A handler at or before the candidate latch is not an out-of-line catch
+	// after the loop; leave the recorded range untouched.
+	for _, h := range reg.catches {
+		if h.start <= end {
+			return end
+		}
+	}
+	lb := c.blocks[end]
+	if lb == nil || !c.reachable[end] || len(lb.insts) != 1 {
+		return end
+	}
+	in := lb.insts[0]
+	if in.Insn == nil || !in.Insn.Jump || in.Insn.Cond {
+		return end
+	}
+	if _, ok := c.tryAt[end]; ok {
+		return end
+	}
+	if _, ok := c.handlerAt[end]; ok {
+		return end
+	}
+	target := c.blockAtOffset(in.Target)
+	if target < reg.blockStart || target >= end {
+		return end
+	}
+	l := c.loops[target]
+	if l == nil || l.header != target || l.latch != end || l.end != end+1 {
+		return end
+	}
+	if !loopBodyInRange(l, reg.blockStart, end+1) {
+		return end
+	}
+	for _, p := range lb.pred {
+		if p >= reg.blockStart && p < end {
+			continue
+		}
+		if p >= 0 && p < len(c.reachable) && c.reachable[p] {
+			return end
+		}
+	}
+	return end + 1
+}
+
 // loopCrossesSplitTry reports whether a loop header inside the current
 // emission range extends past its boundary because emitTryBody split at a
 // nested try start inside the loop body. Loops whose body contains a try are

@@ -162,6 +162,81 @@ func TestRecoverForAllowsNamedTrailingCopy(t *testing.T) {
 	}
 }
 
+// splitTryLatchBlocks builds a try/catch whose protected body contains the
+// loop header while the loop latch sits immediately after the recorded range
+// and jumps back to the header; the catch handler follows the latch.
+func splitTryLatchBlocks(latch ...isa.Inst) []*block {
+	if len(latch) == 0 {
+		latch = []isa.Inst{tryLoopTargetInst(0x004d, 2)}
+	}
+	return []*block{
+		tryLoopFlowBlock(0, []int{1}, isa.Inst{Insn: isa.Table[0x0000]}),
+		tryLoopFlowBlock(1, []int{2}, isa.Inst{Insn: isa.Table[0x0000]}),
+		tryLoopFlowBlock(2, []int{6, 3}, isaLoadReg(1), tryLoopTargetInst(0x0051, 6)),
+		tryLoopFlowBlock(3, []int{4}, isa.Inst{Insn: isa.Table[0x0000]}),
+		tryLoopFlowBlock(4, []int{2}, latch...),
+		tryLoopFlowBlock(5, nil, returnUndefInst()),
+		tryLoopFlowBlock(6, nil, returnUndefInst()),
+	}
+}
+
+func splitTryLatchCFG(latch ...isa.Inst) *cfg {
+	c := regionTestCFG(splitTryLatchBlocks(latch...))
+	attachTryTestMetadata(c, tryRegion{
+		blockStart: 1, blockEnd: 4,
+		catches: []tryCatch{{start: 5, end: 6, typeName: "any"}},
+	})
+	return c
+}
+
+func TestTryBodyEndCoversOutOfLineLoopLatch(t *testing.T) {
+	c := splitTryLatchCFG()
+	if got := c.tryBodyEnd(&c.tries[0], len(c.blocks)); got != 5 {
+		t.Fatalf("tryBodyEnd = %d, want 5 (latch included)", got)
+	}
+	root := buildRegionTree(c)
+	if regionFirstOfKind(root, regionTry) == nil {
+		t.Fatalf("missing structured try region: %s", regionDebugString(root))
+	}
+	assertRegionBlockOwnership(t, c, root)
+	d := newTryLoopTestDctx(t, c, map[uint32]Expr{1: varExpr("keep")})
+	d.emitAll()
+	got := StmtsToString(d.stmts)
+	for _, want := range []string{"try {", "} catch ($exception: any) {", "while (", "keep"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %q in structured split try:\n%s", want, got)
+		}
+	}
+	for _, bad := range []string{"unstructured", "goto $L"} {
+		if strings.Contains(got, bad) {
+			t.Fatalf("split try kept fallback %q:\n%s", bad, got)
+		}
+	}
+	if rem := d.remainingBlocks(); len(rem) != 0 {
+		t.Fatalf("split try left blocks unemitted: %v\n%s", rem, got)
+	}
+}
+
+func TestTryBodyEndKeepsRecordedRangeOnUnsafeLatch(t *testing.T) {
+	// A latch with more than a single jump may have observable side effects
+	// and must stay outside the recorded exception range.
+	c := splitTryLatchCFG(isa.Inst{Insn: isa.Table[0x0000]}, tryLoopTargetInst(0x004d, 2))
+	if got := c.tryBodyEnd(&c.tries[0], len(c.blocks)); got != 4 {
+		t.Fatalf("tryBodyEnd accepted a multi-instruction latch: %d", got)
+	}
+	// A handler occupying the latch block is not an out-of-line catch.
+	c = splitTryLatchCFG()
+	c.tries[0].catches[0].start = 4
+	if got := c.tryBodyEnd(&c.tries[0], len(c.blocks)); got != 4 {
+		t.Fatalf("tryBodyEnd overran a handler at the latch: %d", got)
+	}
+	// The enclosing range bound still wins when the latch does not fit.
+	c = splitTryLatchCFG()
+	if got := c.tryBodyEnd(&c.tries[0], 4); got != 4 {
+		t.Fatalf("tryBodyEnd crossed the enclosing range limit: %d", got)
+	}
+}
+
 // isaLoadReg builds the lda register instruction used by try-loop fixtures.
 func isaLoadReg(r uint32) isa.Inst {
 	return isa.Inst{Insn: isa.Table[0x0060], Values: []isa.Value{regOperand(r)}}

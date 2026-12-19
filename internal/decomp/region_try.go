@@ -17,7 +17,8 @@ func (d *dctx) emitRegionTry(r *region, i, hi int, lp *loop) (int, bool) {
 	tr := &d.cfg.tries[ti]
 	// A stale region must not claim a different protected range than the one
 	// its metadata names.
-	if r.try != tr || tr.blockStart != i || tr.blockEnd <= tr.blockStart || tr.blockEnd > hi {
+	bodyEnd := d.cfg.tryBodyEnd(tr, hi)
+	if r.try != tr || tr.blockStart != i || tr.blockEnd <= tr.blockStart || bodyEnd > hi || r.hi != bodyEnd {
 		return 0, false
 	}
 	if len(tr.catches) == 0 {

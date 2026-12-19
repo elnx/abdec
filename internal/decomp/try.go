@@ -48,8 +48,9 @@ func (d *dctx) emitTry(start, ti, hi int, lp *loop) int {
 	// are not emitted as catch-all clauses.
 	base := d.env.clone()
 	finally, finalizers := d.extractFinally(reg, base)
+	bodyEnd := d.cfg.tryBodyEnd(reg, hi)
 	body := d.capture(func() {
-		d.emitTryBody(reg.blockStart, reg.blockEnd, lp)
+		d.emitTryBody(reg.blockStart, bodyEnd, lp)
 	})
 	normal := d.env.clone()
 	if len(body) == 0 {
@@ -308,6 +309,10 @@ func (d *dctx) structuredTry(reg *tryRegion, hi int) bool {
 	if reg.blockStart < 0 || reg.blockEnd <= reg.blockStart || reg.blockEnd > n || reg.blockEnd > hi {
 		return false
 	}
+	bodyEnd := d.cfg.tryBodyEnd(reg, hi)
+	if bodyEnd <= reg.blockStart || bodyEnd > n || bodyEnd > hi {
+		return false
+	}
 	if d.emitted[reg.blockStart] || len(reg.catches) == 0 {
 		return false
 	}
@@ -319,7 +324,7 @@ func (d *dctx) structuredTry(reg *tryRegion, hi int) bool {
 			return false
 		}
 		if d.handlerSharedWithNormal(h, reg) {
-			if h.start < reg.blockEnd {
+			if h.start < bodyEnd {
 				return false // shared continuation overlaps protected code
 			}
 			continue
@@ -331,7 +336,7 @@ func (d *dctx) structuredTry(reg *tryRegion, hi int) bool {
 		if end <= h.start || end > n {
 			return false
 		}
-		if h.start < reg.blockEnd && reg.blockStart < end {
+		if h.start < bodyEnd && reg.blockStart < end {
 			return false // handler overlaps protected code
 		}
 	}
@@ -605,7 +610,7 @@ func (d *dctx) emitRethrowTry(start, ti, hi int, lp *loop) int {
 	reg := &d.cfg.tries[ti]
 	snap := d.snapshotEmitState()
 	body := d.capture(func() {
-		d.emitTryBody(reg.blockStart, reg.blockEnd, lp)
+		d.emitTryBody(reg.blockStart, d.cfg.tryBodyEnd(reg, hi), lp)
 	})
 	normal := d.env.clone()
 	if len(body) == 0 {
@@ -774,7 +779,7 @@ func (d *dctx) elideUnstructuredRethrow(h tryCatch) bool {
 }
 
 func (d *dctx) emitUnstructuredTry(start int, reg *tryRegion, hi int, lp *loop) int {
-	end := reg.blockEnd
+	end := d.cfg.tryBodyEnd(reg, hi)
 	if end <= start || end > hi {
 		end = hi
 	}

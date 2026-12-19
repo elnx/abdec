@@ -362,10 +362,12 @@ func (b *regionBuilder) parseEarlyExit(i, f, t, hi int) *region {
 }
 
 // parseTry builds a try node from the exception table. The protected body is
-// the child covering [blockStart,blockEnd); every non-finalizer handler becomes
-// a catch child and a compiler finalizer handler becomes the finally child.
-// Handlers must lie after the protected range, inside the current range, and
-// must not overlap one another; otherwise the shape is opaque.
+// the child covering the effective body range, which extends past blockEnd
+// only when tryBodyEnd proves the out-of-line loop latch is part of it; every
+// non-finalizer handler becomes a catch child and a compiler finalizer handler
+// becomes the finally child. Handlers must lie after the protected range,
+// inside the current range, and must not overlap one another; otherwise the
+// shape is opaque.
 //
 // A finalizer owns [start,finalizerEnd), which reaches through the dispatcher
 // continuation blocks, so the overlap and ownership checks use that span. The
@@ -379,6 +381,10 @@ func (b *regionBuilder) parseTry(i, ti, hi int) *region {
 	if tr.blockStart != i || tr.blockEnd <= i || tr.blockEnd > hi || len(tr.catches) == 0 {
 		return nil
 	}
+	bodyEnd := b.c.tryBodyEnd(tr, hi)
+	if bodyEnd <= i || bodyEnd > hi {
+		return nil
+	}
 	handlers := make([]tryCatch, len(tr.catches))
 	copy(handlers, tr.catches)
 	sortTryCatches(handlers)
@@ -389,7 +395,7 @@ func (b *regionBuilder) parseTry(i, ti, hi int) *region {
 		if h.finalizer && h.finalizerEnd > end {
 			end = h.finalizerEnd
 		}
-		if h.start < tr.blockEnd || h.start >= hi || h.end <= h.start || end <= h.start || end > hi {
+		if h.start < bodyEnd || h.start >= hi || h.end <= h.start || end <= h.start || end > hi {
 			return nil
 		}
 		if k > 0 && prevEnd > h.start {
@@ -411,7 +417,7 @@ func (b *regionBuilder) parseTry(i, ti, hi int) *region {
 		prevEnd = end
 	}
 	b.activeTry[i] = true
-	body := b.parse(tr.blockStart, tr.blockEnd)
+	body := b.parse(tr.blockStart, bodyEnd)
 	delete(b.activeTry, i)
 	catches := make([]*region, 0, len(handlers))
 	for _, h := range handlers {
@@ -426,7 +432,7 @@ func (b *regionBuilder) parseTry(i, ti, hi int) *region {
 		end := max(h.finalizerEnd, h.end)
 		finally = b.parse(h.start, end)
 	}
-	return &region{kind: regionTry, lo: tr.blockStart, hi: tr.blockEnd, try: tr, tryIndex: ti, body: body, catches: catches, finally: finally}
+	return &region{kind: regionTry, lo: tr.blockStart, hi: bodyEnd, try: tr, tryIndex: ti, body: body, catches: catches, finally: finally}
 }
 
 // sortTryCatches orders handlers by source position. Stacked catch clauses
@@ -525,7 +531,7 @@ func indexRegionStarts(root *region) map[int]*region {
 
 func (d *dctx) emitRegionTryAt(i, hi int, lp *loop) (int, bool) {
 	r := d.regionAt(i)
-	if r == nil || r.kind != regionTry || r.try == nil || r.tryIndex < 0 || r.tryIndex >= len(d.cfg.tries) || r.lo != i || r.try.blockEnd > hi {
+	if r == nil || r.kind != regionTry || r.try == nil || r.tryIndex < 0 || r.tryIndex >= len(d.cfg.tries) || r.lo != i || r.hi > hi {
 		return 0, false
 	}
 	return d.emitRegionTry(r, i, hi, lp)
