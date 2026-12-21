@@ -2335,6 +2335,16 @@ func analyzeLambdaFreeNames(stmts []Stmt, params, declNames []string) (map[strin
 		}
 	}
 	visitStmts = func(list []Stmt) {
+		// Lexical declarations in a block are in scope for the whole block
+		// (subject to TDZ), so closures may reference a later local declaration
+		// without it becoming a free variable. Predeclare block-level lets so
+		// forward-referenced local arrows are not misclassified as free/bound
+		// collisions.
+		for _, s := range list {
+			if l, ok := s.(*Let); ok && l != nil && l.Decl && l.Name != "" {
+				declare(l.Name)
+			}
+		}
 		for _, s := range list {
 			switch x := s.(type) {
 			case *Let:
@@ -3620,6 +3630,17 @@ func rewriteMethodCaptureAliases(f *abc.File, c *abc.Class, m *abc.Method, e *me
 			}
 			if target == "" {
 				target = resolveCaptureInitTarget(rhs, m, instance, bound)
+				if target == "" && !instance && rhs == "a2" && m != nil && m.Code != nil &&
+					m.Code.NumArgs >= 3 && !argAssigned(stmts, rhs) {
+					// Top-level/module functions and lambdas without a source
+					// receiver render the hidden argument registers through the
+					// variadic args prologue, so a single invariant alias of a2
+					// can safely read a2 directly. Keep the alias when any nested
+					// binding shadows the name.
+					if _, localBound, ok := analyzeLambdaFreeNames(stmts, nil, nil); ok && !localBound[rhs] {
+						target = rhs
+					}
+				}
 			}
 		}
 		if target == "" || target == name {

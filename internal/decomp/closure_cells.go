@@ -223,6 +223,7 @@ func prepareLocalArrowsBeforeInlining(f *abc.File, classes []*abc.Class, cache *
 		}
 		markArkUIComponentBuilders(f, c, cache, arkuiBuilder)
 	}
+	collapseClonedBuilderLambdas(f, methodInfo, allMethods, cache, graph, arkuiBuilder)
 	// Only pre-reconstruct local arrows whose defining parent is an anonymous
 	// lambda that will itself be inlined at its call site: that parent's AST is
 	// copied into its caller, so a child left behind would become an orphan with

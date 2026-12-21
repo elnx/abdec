@@ -1263,6 +1263,7 @@ func buildLocalArrowPlan(f *abc.File, parent *abc.Method, pe *methodEntry, pw bo
 				if analysis != nil && len(analysis.bindingScopes[raw]) == 0 {
 					analysis.bindScope(analysis.root, raw)
 				}
+				required[raw] = true
 				hasLocalRef = true
 				continue
 			}
@@ -1541,6 +1542,8 @@ func applyLocalArrowInsertions(plans []*localArrowPlan) {
 			idx   int
 			line  int
 			order int
+			name  string
+			deps  []string
 			stmt  Stmt
 		}
 		entries := make([]entry, 0, len(sp.plans))
@@ -1549,21 +1552,84 @@ func applyLocalArrowInsertions(plans []*localArrowPlan) {
 				idx:   localArrowInsertPosition(stmts, p.required),
 				line:  localArrowSourceLine(p.cand.m),
 				order: p.cand.order,
+				name:  p.cand.name,
+				deps:  append([]string(nil), p.deps...),
 				stmt:  &Let{Name: p.cand.name, Value: p.arrow, Decl: true},
 			})
 		}
-		sort.SliceStable(entries, func(i, j int) bool {
-			if entries[i].idx != entries[j].idx {
-				return entries[i].idx < entries[j].idx
+		sortEntries := func() {
+			sort.SliceStable(entries, func(i, j int) bool {
+				if entries[i].idx != entries[j].idx {
+					return entries[i].idx < entries[j].idx
+				}
+				if entries[i].line > 0 && entries[j].line > 0 && entries[i].line != entries[j].line {
+					return entries[i].line < entries[j].line
+				}
+				if entries[i].order != entries[j].order {
+					return entries[i].order < entries[j].order
+				}
+				return false
+			})
+		}
+		sortEntries()
+		nameIndex := func(name string) int {
+			for i := range entries {
+				if entries[i].name == name {
+					return i
+				}
 			}
-			if entries[i].line > 0 && entries[j].line > 0 && entries[i].line != entries[j].line {
-				return entries[i].line < entries[j].line
+			return -1
+		}
+		// A dependent arrow must be declared after the sibling arrow it reads.
+		// Promote its insertion point to the dependency's position when the
+		// dependency is emitted in the same scope, then order equal-position
+		// entries with dependencies first.
+		for changed := true; changed; {
+			changed = false
+			for i := range entries {
+				for _, dep := range entries[i].deps {
+					if dep == entries[i].name {
+						continue
+					}
+					j := nameIndex(dep)
+					if j < 0 {
+						continue
+					}
+					if entries[j].idx > entries[i].idx {
+						entries[i].idx = entries[j].idx
+						changed = true
+					}
+				}
 			}
-			if entries[i].order != entries[j].order {
-				return entries[i].order < entries[j].order
+			if changed {
+				sortEntries()
 			}
-			return false
-		})
+		}
+		for pass := 0; pass < len(entries)*len(entries)+1; pass++ {
+			moved := false
+			for i := range entries {
+				for _, dep := range entries[i].deps {
+					if dep == entries[i].name {
+						continue
+					}
+					j := nameIndex(dep)
+					if j <= i || entries[j].idx > entries[i].idx {
+						continue
+					}
+					e := entries[j]
+					copy(entries[i+1:j+1], entries[i:j])
+					entries[i] = e
+					moved = true
+					break
+				}
+				if moved {
+					break
+				}
+			}
+			if !moved {
+				break
+			}
+		}
 		out := make([]Stmt, 0, len(stmts)+len(entries))
 		ei := 0
 		for pos := 0; pos <= len(stmts); pos++ {
@@ -1600,6 +1666,40 @@ func localArrowInsertPosition(stmts []Stmt, required map[string]bool) int {
 	for i, s := range stmts {
 		if l, ok := s.(*Let); ok && l.Decl && required[l.Name] && i >= idx {
 			idx = i + 1
+		}
+	}
+	// A required binding may be declared without a value and initialized by a
+	// later top-level assignment (compiler capture cells such as
+	// `$capture_a2_e0s2` follow this shape). Emit the closure after that
+	// initializer so it never captures a placeholder before its binding exists.
+	for name := range required {
+		declIdx := -1
+		for i, s := range stmts {
+			l, ok := s.(*Let)
+			if !ok || !l.Decl || l.Name != name {
+				continue
+			}
+			if l.Value != nil {
+				declIdx = -2
+				break
+			}
+			declIdx = i
+			break
+		}
+		if declIdx < 0 {
+			continue
+		}
+		for i := declIdx + 1; i < len(stmts); i++ {
+			a, ok := stmts[i].(*Assign)
+			if !ok {
+				continue
+			}
+			if v, ok := a.Target.(*Var); ok && v != nil && v.Name == name {
+				if i+1 > idx {
+					idx = i + 1
+				}
+				break
+			}
 		}
 	}
 	return idx
