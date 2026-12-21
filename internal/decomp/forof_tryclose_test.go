@@ -155,3 +155,136 @@ func TestForOfUnwrapsConditionalRethrowTryBody(t *testing.T) {
 		}
 	}
 }
+
+// TestForOfRecoversLabeledCloseHandler keeps compiler close-rethrow handlers
+// that contain a local fallback label and a nested close protocol try, while a
+// real user try/catch in the loop body keeps its catch rethrow.
+func TestForOfRecoversLabeledCloseHandler(t *testing.T) {
+	d := &dctx{stmts: []Stmt{
+		&Let{Name: "$it", Value: &Raw{Text: "getIterator(xs)"}, Decl: true},
+	}}
+	call := &Call{Callee: &Prop{Obj: varExpr("$it"), Name: "next"}}
+	closeTry := &Try{
+		Body: []Stmt{
+			&ExprStmt{Value: &Call{Callee: &Prop{Obj: varExpr("work"), Name: "run"}}},
+		},
+		Catches: []Catch{{
+			Type:  "any",
+			Param: "$exception",
+			Body: []Stmt{
+				&Try{
+					Body: []Stmt{&Let{Name: "$c", Value: &Call{Callee: &Prop{Obj: varExpr("v14"), Name: "return"}}}},
+					Catches: []Catch{{
+						Type:  "any",
+						Param: "$exception",
+						Body:  []Stmt{&Goto{Name: "$L39"}},
+					}},
+				},
+				&Label{Name: "$L39"},
+				&Throw{Value: varExpr("$exception")},
+				&Throw{Value: varExpr("$exception")},
+			},
+		}},
+	}
+	userTry := &Try{
+		Body: []Stmt{&ExprStmt{Value: &Call{Callee: &Prop{Obj: varExpr("log"), Name: "info"}}}},
+		Catches: []Catch{{
+			Type:  "any",
+			Param: "$exception",
+			Body: []Stmt{
+				&ExprStmt{Value: &Call{
+					Callee: &Prop{Obj: varExpr("log"), Name: "warn"},
+					Args:   []Expr{varExpr("$exception")},
+				}},
+				&Throw{Value: varExpr("$exception")},
+			},
+		}},
+	}
+	var body []Stmt
+	body = append(body, forOfDirectNextBody(call, "$r")...)
+	body = append(body, closeTry, userTry)
+	out := d.recoverForOf(&While{Body: body})
+	loop, ok := out.(*ForOf)
+	if !ok {
+		t.Fatalf("labeled close-rethrow loop not recovered: %T", out)
+	}
+	if got := exprString(loop.Iterable); got != "xs" {
+		t.Fatalf("iterable = %s, want xs", got)
+	}
+	got := StmtsToString(loop.Body)
+	for _, want := range []string{"work.run();", "log.info();", "log.warn($exception);", "throw $exception;"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("recovered body missing %q:\n%s", want, got)
+		}
+	}
+	for _, bad := range []string{"$it", "$r", "$L39", "v14", ".return()", "getIterator"} {
+		if strings.Contains(got, bad) {
+			t.Fatalf("close protocol leftover %q:\n%s", bad, got)
+		}
+	}
+	if strings.Count(got, "try {") != 1 || strings.Count(got, "catch ($exception: any)") != 1 {
+		t.Fatalf("user try/catch was not preserved exactly:\n%s", got)
+	}
+}
+
+// TestForOfSubstitutesResultInNestedRawIterable covers a nested recovered for-of
+// whose raw iterable text still refers to the outer iterator result.
+func TestForOfSubstitutesResultInNestedRawIterable(t *testing.T) {
+	d := &dctx{stmts: []Stmt{
+		&Let{Name: "$it", Value: &Raw{Text: "getIterator(xs)"}, Decl: true},
+	}}
+	call := &Call{Callee: &Prop{Obj: varExpr("$it"), Name: "next"}}
+	var body []Stmt
+	body = append(body, forOfDirectNextBody(call, "$r")...)
+	body = append(body, &ForOf{
+		Decl:     "x",
+		Iterable: &Raw{Text: "$r.value.datas"},
+		Body: []Stmt{&ExprStmt{Value: &Call{
+			Callee: &Prop{Obj: varExpr("use"), Name: "fn"},
+			Args:   []Expr{varExpr("x")},
+		}}},
+	})
+	out := d.recoverForOf(&While{Body: body})
+	loop, ok := out.(*ForOf)
+	if !ok {
+		t.Fatalf("nested raw-result loop not recovered: %T", out)
+	}
+	got := StmtsToString([]Stmt{loop})
+	for _, want := range []string{"for (const v of xs) {", "for (const x of v.datas) {", "use.fn(x);"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %q in:\n%s", want, got)
+		}
+	}
+	for _, bad := range []string{"$it", "$r", "getIterator"} {
+		if strings.Contains(got, bad) {
+			t.Fatalf("protocol leftover %q:\n%s", bad, got)
+		}
+	}
+}
+
+// TestForOfStripsUnusedIteratorSetups removes standalone/residual getIterator
+// setup statements only when the bound temporary is unused, keeping a setup
+// whose temporary is read by later code.
+func TestForOfStripsUnusedIteratorSetups(t *testing.T) {
+	d := &dctx{stmts: []Stmt{
+		&Let{Name: "$unused", Value: &Raw{Text: "getIterator(xs)"}, Decl: true},
+		&ExprStmt{Value: &Raw{Text: "getIterator(xs)"}},
+		&ForOf{
+			Decl:     "v",
+			Iterable: &Raw{Text: "xs"},
+			Body:     []Stmt{&ExprStmt{Value: &Call{Callee: &Prop{Obj: varExpr("keep"), Name: "run"}}}},
+		},
+		&Let{Name: "$used", Value: &Raw{Text: "getIterator(other)"}, Decl: true},
+		&ExprStmt{Value: &Call{Callee: varExpr("use"), Args: []Expr{varExpr("$used")}}},
+	}}
+	out := d.recoverForOfStmts(d.stmts)
+	got := StmtsToString(out)
+	if strings.Contains(got, "getIterator(xs)") {
+		t.Fatalf("unused iterator setup was not removed:\n%s", got)
+	}
+	for _, want := range []string{"getIterator(other)", "use($used);", "keep.run();"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("used setup or body was dropped (%q):\n%s", want, got)
+		}
+	}
+}

@@ -55,7 +55,6 @@ function $moduleMain(): void {
     let $module: any;
     $module[1] = betaHelper;
     $module[2] = 7;
-    // catch (any) elided: protected range emitted no statements
     $module[0] = BetaModel;
     return;
 }

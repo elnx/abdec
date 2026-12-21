@@ -1,6 +1,9 @@
 package decomp
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func callExpr(name string) Expr {
 	return &Call{Callee: varExpr(name)}
@@ -233,9 +236,9 @@ func TestPruneUnreachableGotoTargetPreserved(t *testing.T) {
 		&Label{Name: "$L"},
 		&Return{Value: intExpr(1)},
 	}
-	want := "goto $L;\n$L:\nreturn 1;\n"
+	want := "$L:\nreturn 1;\n"
 	if got := StmtsToString(simplifyGotoGuards(stmts)); got != want {
-		t.Fatalf("goto target label was not preserved:\n%s", got)
+		t.Fatalf("redundant goto before label was not removed:\n%s", got)
 	}
 }
 
@@ -408,4 +411,72 @@ func TestSimplifyReturnGotos(t *testing.T) {
 	if got := StmtsToString(simplifyGotoGuards(finally)); got != want {
 		t.Fatalf("finally goto output:\n%s\nwant:\n%s", got, want)
 	}
+}
+
+func TestDropRedundantFallthroughGotos(t *testing.T) {
+	t.Run("conditional branch ending at following label", func(t *testing.T) {
+		stmts := []Stmt{
+			&If{
+				Cond: varExpr("flag"),
+				Then: []Stmt{&ExprStmt{Value: callExpr("work")}, &Goto{Name: "$L"}},
+			},
+			&Label{Name: "$L"},
+			&Return{Value: intExpr(1)},
+		}
+		want := "if (flag) {\n  work();\n}\n$L:\nreturn 1;\n"
+		if got := StmtsToString(simplifyGotoGuards(stmts)); got != want {
+			t.Fatalf("output:\n%s\nwant:\n%s", got, want)
+		}
+	})
+	t.Run("try body ending at following label keeps finalizer", func(t *testing.T) {
+		stmts := []Stmt{
+			&Try{
+				Body:    []Stmt{&ExprStmt{Value: callExpr("work")}, &Goto{Name: "$L"}},
+				Finally: []Stmt{&ExprStmt{Value: callExpr("cleanup")}},
+			},
+			&Label{Name: "$L"},
+			&Return{Value: intExpr(1)},
+		}
+		want := "try {\n  work();\n} finally {\n  cleanup();\n}\n$L:\nreturn 1;\n"
+		if got := StmtsToString(simplifyGotoGuards(stmts)); got != want {
+			t.Fatalf("output:\n%s\nwant:\n%s", got, want)
+		}
+	})
+	t.Run("direct goto before label", func(t *testing.T) {
+		stmts := []Stmt{
+			&Goto{Name: "$L"},
+			&Label{Name: "$L"},
+			&Return{Value: intExpr(1)},
+		}
+		want := "$L:\nreturn 1;\n"
+		if got := StmtsToString(simplifyGotoGuards(stmts)); got != want {
+			t.Fatalf("output:\n%s\nwant:\n%s", got, want)
+		}
+	})
+	t.Run("loop body goto exits loop and stays", func(t *testing.T) {
+		stmts := []Stmt{
+			&While{
+				Cond: varExpr("c"),
+				Body: []Stmt{&ExprStmt{Value: callExpr("work")}, &Goto{Name: "$L"}},
+			},
+			&Label{Name: "$L"},
+			&Return{Value: intExpr(1)},
+		}
+		got := StmtsToString(simplifyGotoGuards(stmts))
+		if !strings.Contains(got, "goto $L;") {
+			t.Fatalf("loop exit goto was dropped:\n%s", got)
+		}
+	})
+	t.Run("label not immediately after branch stays", func(t *testing.T) {
+		stmts := []Stmt{
+			&If{Cond: varExpr("flag"), Then: []Stmt{&Goto{Name: "$L"}}},
+			&ExprStmt{Value: callExpr("side")},
+			&Label{Name: "$L"},
+			&Return{Value: intExpr(1)},
+		}
+		got := StmtsToString(dropRedundantFallthroughGotos(stmts))
+		if !strings.Contains(got, "goto $L;") {
+			t.Fatalf("skip-side-effect goto was dropped:\n%s", got)
+		}
+	})
 }

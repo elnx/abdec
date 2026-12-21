@@ -77,6 +77,13 @@ func (d *dctx) recoverForOfIterator(lp *While) (Stmt, bool) {
 	}
 	newBody = forOfRecoverFlatList(d, newBody, proto, true, newBody)
 	newBody = forOfPruneDeadStores(d, newBody, shape.resultName)
+	// Compiler close-protocol staging can leave dead temp copies that mention
+	// the iterator setup binding, which kept the setup alive during cleaning.
+	// Drop only provably dead protocol staging, then re-clean so the now
+	// unreferenced setup binding is removed before the leftover check.
+	if pruned, changed := forOfPruneProtocolStaging(newBody, d.stmts, proto); changed {
+		newBody = forOfCleanBody(pruned, proto)
+	}
 	// Every reference to the protocol temporaries must be gone before the
 	// setup statements are removed, otherwise the output would name undefined
 	// variables. Protocol calls left in the body also mean the loop is not
@@ -1495,6 +1502,14 @@ func (p *forOfProtocol) handlerRethrowsAll(stmts []Stmt, param string, aliases m
 			switch x := s.(type) {
 			case *Comment:
 				continue
+			case *Label:
+				// The compiler's fallback leaves a local label before the
+				// duplicated rethrow; it is only referenced by a protocol
+				// goto inside a dropped close try.
+				if strings.HasPrefix(x.Name, "$L") {
+					continue
+				}
+				return false, false
 			case *Throw:
 				if !p.rethrowExpr(x.Value, param, aliases) {
 					return false, false
@@ -1507,6 +1522,11 @@ func (p *forOfProtocol) handlerRethrowsAll(stmts []Stmt, param string, aliases m
 		switch x := s.(type) {
 		case *Comment:
 			continue
+		case *Label:
+			if strings.HasPrefix(x.Name, "$L") {
+				continue
+			}
+			return false, false
 		case *Let:
 			if x.Value == nil {
 				if x.Name != "" && forOfCloseNoiseName(x.Name) {
@@ -1826,6 +1846,26 @@ func forOfIteratorBindingValue(e Expr) bool {
 	return false
 }
 
+// forOfNestedIteratorSetupValue reports a binding value that may configure an
+// unrecovered nested iterator loop: a fresh getIterator/getPropIterator setup,
+// or a spilled `iter.next` method drawn from a named iterator variable. A
+// `getIterator(x).next` store is a protocol spill of the current loop, not a
+// nested loop header, so cleaning may drop it.
+func forOfNestedIteratorSetupValue(e Expr) bool {
+	if e == nil {
+		return false
+	}
+	if _, ok := forOfIterRawArg(e); ok {
+		return true
+	}
+	p, ok := e.(*Prop)
+	if !ok || p.Name != "next" {
+		return false
+	}
+	obj, ok := p.Obj.(*Var)
+	return ok && obj.Name != ""
+}
+
 // forOfCleanBody removes protocol-only statements that carry no source-level
 // behavior. User statements are always preserved. Nested statement lists are
 // cleaned recursively so close handlers and comments emitted inside try,
@@ -1855,7 +1895,13 @@ func forOfCleanBody(stmts []Stmt, proto *forOfProtocol) []Stmt {
 				out = append(out, forOfCleanBody(x.Body, proto)...)
 				continue
 			}
-			out = append(out, s)
+			// A real user try stays visible, but compiler close-protocol
+			// statements inside its protected body are still noise. Clean the
+			// body recursively without touching user catch clauses, where a
+			// user rethrow must survive.
+			cp := *x
+			cp.Body = forOfCleanBody(x.Body, proto)
+			out = append(out, &cp)
 			continue
 		case *Let:
 			if x.Value == nil {
@@ -1870,7 +1916,7 @@ func forOfCleanBody(stmts []Stmt, proto *forOfProtocol) []Stmt {
 				continue
 			}
 		case *Assign:
-			if v, ok := x.Target.(*Var); ok && forOfIteratorBindingValue(x.Value) &&
+			if v, ok := x.Target.(*Var); ok && forOfNestedIteratorSetupValue(x.Value) &&
 				forOfMentionsStmts(stmts[i+1:], v.Name) {
 				out = append(out, s)
 				continue
@@ -1988,7 +2034,21 @@ func forOfHasProtocolCallExpr(e Expr) bool {
 	forOfWalkExpr(e, func(x Expr) {
 		switch v := x.(type) {
 		case *Prop:
-			if v.Name == "next" || v.Name == "call" {
+			if v.Name == "next" {
+				found = true
+			}
+		case *Call:
+			// The iterator protocol stores the next method and calls it as
+			// next.call(iter). A user `.call` with other arguments or a
+			// non-temporary receiver is source code, not protocol residue.
+			if found || len(v.Args) != 1 {
+				return
+			}
+			callee, ok := v.Callee.(*Prop)
+			if !ok || callee.Name != "call" {
+				return
+			}
+			if forOfProtocolReceiver(callee.Obj) && forOfProtocolReceiver(v.Args[0]) {
 				found = true
 			}
 		case *Raw:
@@ -2000,6 +2060,18 @@ func forOfHasProtocolCallExpr(e Expr) bool {
 		}
 	})
 	return found
+}
+
+// forOfProtocolReceiver reports a compiler temporary or iterator helper used as
+// the receiver of a protocol call.
+func forOfProtocolReceiver(e Expr) bool {
+	switch x := e.(type) {
+	case *Var:
+		return strings.HasPrefix(x.Name, "$") || forLooksLikeTemp(x.Name)
+	case *Raw, *ProtocolExpr:
+		return forOfIsProtocolCall(x)
+	}
+	return false
 }
 
 func forOfRawProtocolText(text string) bool {
@@ -2250,6 +2322,11 @@ func forOfSubstValueExpr(e Expr, resultName, elem string) Expr {
 		return varExpr(elem)
 	}
 	switch x := e.(type) {
+	case *Raw:
+		if text, changed := forOfSubstRawResultValue(x.Text, resultName, elem); changed {
+			return &Raw{Text: text}
+		}
+		return x
 	case *Prop:
 		return &Prop{Obj: forOfSubstValueExpr(x.Obj, resultName, elem), Name: x.Name}
 	case *Index:
@@ -2292,6 +2369,43 @@ func forOfSubstValueExpr(e Expr, resultName, elem string) Expr {
 		return &Await{X: forOfSubstValueExpr(x.X, resultName, elem)}
 	}
 	return e
+}
+
+// forOfSubstRawResultValue replaces `<resultName>.value` references inside a
+// raw expression with the loop element name. Raw iterables arise from direct
+// getIterator(x).next() loops, where the argument is kept as text rather than a
+// structured expression.
+func forOfSubstRawResultValue(text, resultName, elem string) (string, bool) {
+	if resultName == "" || elem == "" || text == "" {
+		return text, false
+	}
+	needle := resultName + ".value"
+	var b strings.Builder
+	changed := false
+	for i := 0; i < len(text); {
+		idx := strings.Index(text[i:], needle)
+		if idx < 0 {
+			b.WriteString(text[i:])
+			break
+		}
+		pos := i + idx
+		beforeOK := pos == 0 || !forOfIdentByte(text[pos-1])
+		end := pos + len(needle)
+		afterOK := end >= len(text) || !forOfIdentByte(text[end])
+		if !beforeOK || !afterOK {
+			b.WriteString(text[i : pos+1])
+			i = pos + 1
+			continue
+		}
+		b.WriteString(text[i:pos])
+		b.WriteString(elem)
+		i = end
+		changed = true
+	}
+	if !changed {
+		return text, false
+	}
+	return b.String(), true
 }
 
 // forOfPruneDeadStores drops pure assignments to locals that are never read.

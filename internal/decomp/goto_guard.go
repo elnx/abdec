@@ -62,7 +62,7 @@ func simplifyGotoGuards(stmts []Stmt) []Stmt {
 			break
 		}
 	}
-	return stmts
+	return dropRedundantFallthroughGotos(stmts)
 }
 
 // gotoGuardInfo counts label definitions and references across a statement
@@ -295,6 +295,153 @@ func guardCondsPure(conds []Expr) bool {
 		}
 	}
 	return true
+}
+
+// dropRedundantFallthroughGotos removes jumps to a label that normal
+// fallthrough reaches immediately:
+//
+//	goto $L;
+//	$L:
+//
+// and a trailing goto at the end of a conditional branch or try/catch body
+// whose target label immediately follows the enclosing statement. Removing the
+// jump keeps the same next statement and, for try/finally, the finalizer still
+// runs in the same order. Loop and switch bodies are never treated this way
+// because falling out of them has different semantics.
+func dropRedundantFallthroughGotos(stmts []Stmt) []Stmt {
+	if len(stmts) == 0 {
+		return stmts
+	}
+	out := make([]Stmt, 0, len(stmts))
+	changed := false
+	for i := range stmts {
+		s := stmts[i]
+		nextLabel := guardNextNonCommentLabel(stmts, i+1)
+		switch x := s.(type) {
+		case *Goto:
+			if l, ok := nextStmtLabel(stmts, i+1); ok && l.Name == x.Name {
+				changed = true
+				continue
+			}
+		case *If:
+			cp := *x
+			cp.Then = dropRedundantFallthroughGotos(x.Then)
+			cp.Else = dropRedundantFallthroughGotos(x.Else)
+			if nextLabel != "" {
+				var c bool
+				cp.Then, c = dropTrailingGotoToLabel(cp.Then, nextLabel)
+				changed = changed || c
+				cp.Else, c = dropTrailingGotoToLabel(cp.Else, nextLabel)
+				changed = changed || c
+			}
+			s = &cp
+		case *Try:
+			cp := *x
+			cp.Body = dropRedundantFallthroughGotos(x.Body)
+			cp.Catches = make([]Catch, len(x.Catches))
+			for j, h := range x.Catches {
+				cp.Catches[j] = Catch{Type: h.Type, Param: h.Param, Body: dropRedundantFallthroughGotos(h.Body)}
+			}
+			cp.Finally = dropRedundantFallthroughGotos(x.Finally)
+			if nextLabel != "" {
+				var c bool
+				cp.Body, c = dropTrailingGotoToLabel(cp.Body, nextLabel)
+				changed = changed || c
+				for j := range cp.Catches {
+					cp.Catches[j].Body, c = dropTrailingGotoToLabel(cp.Catches[j].Body, nextLabel)
+					changed = changed || c
+				}
+			}
+			s = &cp
+		case *While:
+			cp := *x
+			cp.Body = dropRedundantFallthroughGotos(x.Body)
+			s = &cp
+		case *DoWhile:
+			cp := *x
+			cp.Body = dropRedundantFallthroughGotos(x.Body)
+			s = &cp
+		case *For:
+			cp := *x
+			cp.Init = dropRedundantFallthroughGotos(x.Init)
+			cp.Post = dropRedundantFallthroughGotos(x.Post)
+			cp.Body = dropRedundantFallthroughGotos(x.Body)
+			s = &cp
+		case *ForOf:
+			cp := *x
+			cp.Body = dropRedundantFallthroughGotos(x.Body)
+			s = &cp
+		case *Switch:
+			cp := *x
+			cp.Cases = make([]SwitchCase, len(x.Cases))
+			for j, c := range x.Cases {
+				cp.Cases[j] = SwitchCase{Value: c.Value, Body: dropRedundantFallthroughGotos(c.Body)}
+			}
+			s = &cp
+		}
+		out = append(out, s)
+	}
+	if !changed {
+		return stmts
+	}
+	return out
+}
+
+// nextStmtLabel returns the label immediately following index i, skipping
+// comments. Any other statement means fallthrough does not reach a label.
+func nextStmtLabel(stmts []Stmt, i int) (*Label, bool) {
+	for ; i < len(stmts); i++ {
+		if _, ok := stmts[i].(*Comment); ok {
+			continue
+		}
+		l, ok := stmts[i].(*Label)
+		return l, ok
+	}
+	return nil, false
+}
+
+// guardNextNonCommentLabel returns the name of a label that immediately
+// follows a statement at index i, skipping comments.
+func guardNextNonCommentLabel(stmts []Stmt, i int) string {
+	if l, ok := nextStmtLabel(stmts, i); ok {
+		return l.Name
+	}
+	return ""
+}
+
+// dropTrailingGotoToLabel removes a final direct goto to label from a branch or
+// handler body when completion already falls through to that label.
+func dropTrailingGotoToLabel(stmts []Stmt, label string) ([]Stmt, bool) {
+	n := len(stmts)
+	for n > 0 {
+		if _, ok := stmts[n-1].(*Comment); ok {
+			n--
+			continue
+		}
+		break
+	}
+	if n == 0 {
+		return stmts, false
+	}
+	if g, ok := stmts[n-1].(*Goto); ok && g.Name == label {
+		remaining := false
+		for _, s := range stmts[:n-1] {
+			if _, ok := s.(*Comment); !ok {
+				remaining = true
+				break
+			}
+		}
+		if !remaining {
+			// Keep an empty branch's explicit jump rather than emitting an
+			// empty `if`/`try` body; the earlier guard rewrite owns those.
+			return stmts, false
+		}
+		out := make([]Stmt, 0, len(stmts)-1)
+		out = append(out, stmts[:n-1]...)
+		out = append(out, stmts[n:]...)
+		return out, true
+	}
+	return stmts, false
 }
 
 // pruneUnreachableStmts drops statements that follow an unconditional

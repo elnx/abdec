@@ -222,3 +222,61 @@ func TestIRTryFailClosedShapes(t *testing.T) {
 		}
 	})
 }
+
+// guardOnlyTryBytes is a compiler super-call guard: a protected range that
+// only loads a register and runs throw.ifsupernotcorrectcall, followed by a
+// normal return and a pure rethrow handler.
+func guardOnlyTryBytes(handlerCode []byte) ([]byte, []abc.TryBlock) {
+	code := []byte{
+		0x60, 0x01, // lda v1
+		0xfe, 0x07, 0x00, // throw.ifsupernotcorrectcall 0
+		0x65, // returnundefined
+	}
+	code = append(code, handlerCode...)
+	return code, []abc.TryBlock{{
+		StartPC: 0,
+		Length:  5,
+		Catches: []abc.CatchBlock{{HandlerPC: 6, CodeSize: uint32(len(handlerCode))}},
+	}}
+}
+
+func TestIRTryGuardOnlyElidedSilently(t *testing.T) {
+	code, tries := guardOnlyTryBytes([]byte{
+		0x61, 0x00, // sta v0
+		0x60, 0x00, // lda v0
+		0xfe, 0x00, // throw
+	})
+	m := probeTryMethod("guard_only", code, tries)
+	d, ok := decompileIR(&abc.File{}, m)
+	if !ok {
+		reason, _ := irSupportReason(&abc.File{}, m)
+		t.Fatalf("decompileIR rejected guard-only try: %s", reason)
+	}
+	got := StmtsToString(d.stmts)
+	if strings.Contains(got, "try {") || strings.Contains(got, "elided") || strings.Contains(got, "catch") {
+		t.Fatalf("guard-only try was not silently elided:\n%s", got)
+	}
+	if !strings.Contains(got, "return;") {
+		t.Fatalf("normal continuation lost:\n%s", got)
+	}
+}
+
+func TestIRTryGuardOnlyKeepsRealCatch(t *testing.T) {
+	// Guard-only protected range with a real catch body must not be elided:
+	// the IR rejects it so the legacy emitter preserves the catch statement.
+	code, tries := guardOnlyTryBytes([]byte{
+		0x62, 0x07, 0x00, 0x00, 0x00, // ldai 7
+		0x64, // return
+	})
+	m := probeTryMethod("guard_only_real_catch", code, tries)
+	if reason, ok := irSupportReason(&abc.File{}, m); ok || reason != "guard-only try" {
+		t.Fatalf("guard-only real catch support = (%q,%v), want guard-only try", reason, ok)
+	}
+	got, _ := decompileProbeTry(t, m)
+	if !strings.Contains(got, "return 7;") || !strings.Contains(got, "} catch ($exception: any) {") {
+		t.Fatalf("real catch body was dropped:\n%s", got)
+	}
+	if strings.Contains(got, "elided") {
+		t.Fatalf("real catch was marked elided:\n%s", got)
+	}
+}

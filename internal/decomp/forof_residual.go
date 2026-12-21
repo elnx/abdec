@@ -15,6 +15,7 @@ func (d *dctx) recoverForOfStmts(stmts []Stmt) []Stmt {
 	proto := newForOfProtocol(stmts)
 	stmts = forOfRewriteList(d, stmts, proto, false, false, nil)
 	stmts = forOfPruneDeadTempAssigns(stmts, proto)
+	stmts = forOfDropUnusedIteratorSetups(stmts, proto)
 	return forOfDropOrphanFixupLabels(stmts)
 }
 
@@ -1037,6 +1038,243 @@ func forOfProtocolStoreValue(e Expr) bool {
 		return true
 	case *Prop:
 		return (x.Name == "next" || x.Name == "done") && forOfProtocolStoreValue(x.Obj)
+	}
+	return false
+}
+
+// forOfPruneProtocolStaging drops dead assignments that stage compiler
+// iterator-close state from another temporary, such as `v14 = $t6` or
+// `v19 = false`. The target must be a compiler temporary with no reads in the
+// cleaned body or already emitted siblings, and the value must be a temporary
+// or literal so no user computation is discarded. Returns true when anything
+// was removed so the caller can re-clean references left behind.
+func forOfPruneProtocolStaging(stmts, _ []Stmt, proto *forOfProtocol) ([]Stmt, bool) {
+	counts := map[string]int{}
+	forOfCollectReads(stmts, counts)
+	out, n := forOfDropProtocolStagingSlice(stmts, counts, proto)
+	return out, n > 0
+}
+
+func forOfDropProtocolStagingSlice(stmts []Stmt, counts map[string]int, proto *forOfProtocol) ([]Stmt, int) {
+	out := make([]Stmt, 0, len(stmts))
+	removed := 0
+	for _, s := range stmts {
+		if a, ok := s.(*Assign); ok {
+			if v, ok := a.Target.(*Var); ok &&
+				!strings.HasPrefix(v.Name, "$lex") && !strings.HasPrefix(v.Name, "$capture") &&
+				(forLooksLikeTemp(v.Name) || strings.HasPrefix(v.Name, "$")) &&
+				counts[v.Name] == 0 && forOfProtocolStagingValue(a.Value, proto) {
+				removed++
+				continue
+			}
+		}
+		switch x := s.(type) {
+		case *If:
+			cp := *x
+			var n int
+			cp.Then, n = forOfDropProtocolStagingSlice(x.Then, counts, proto)
+			removed += n
+			cp.Else, n = forOfDropProtocolStagingSlice(x.Else, counts, proto)
+			removed += n
+			s = &cp
+		case *While:
+			cp := *x
+			var n int
+			cp.Body, n = forOfDropProtocolStagingSlice(x.Body, counts, proto)
+			removed += n
+			s = &cp
+		case *DoWhile:
+			cp := *x
+			var n int
+			cp.Body, n = forOfDropProtocolStagingSlice(x.Body, counts, proto)
+			removed += n
+			s = &cp
+		case *For:
+			cp := *x
+			var n int
+			cp.Init, n = forOfDropProtocolStagingSlice(x.Init, counts, proto)
+			removed += n
+			cp.Post, n = forOfDropProtocolStagingSlice(x.Post, counts, proto)
+			removed += n
+			cp.Body, n = forOfDropProtocolStagingSlice(x.Body, counts, proto)
+			removed += n
+			s = &cp
+		case *ForOf:
+			cp := *x
+			var n int
+			cp.Body, n = forOfDropProtocolStagingSlice(x.Body, counts, proto)
+			removed += n
+			s = &cp
+		case *Switch:
+			cp := *x
+			cp.Cases = make([]SwitchCase, len(x.Cases))
+			for i, c := range x.Cases {
+				body, n := forOfDropProtocolStagingSlice(c.Body, counts, proto)
+				removed += n
+				cp.Cases[i] = SwitchCase{Value: c.Value, Body: body}
+			}
+			s = &cp
+		case *Try:
+			cp := *x
+			var n int
+			cp.Body, n = forOfDropProtocolStagingSlice(x.Body, counts, proto)
+			removed += n
+			cp.Catches = make([]Catch, len(x.Catches))
+			for i, h := range x.Catches {
+				body, hn := forOfDropProtocolStagingSlice(h.Body, counts, proto)
+				removed += hn
+				cp.Catches[i] = Catch{Type: h.Type, Param: h.Param, Body: body}
+			}
+			cp.Finally, n = forOfDropProtocolStagingSlice(x.Finally, counts, proto)
+			removed += n
+			s = &cp
+		}
+		out = append(out, s)
+	}
+	return out, removed
+}
+
+// forOfProtocolStagingValue reports a compiler staging expression that a close
+// protocol temp copy may carry: another temporary or a literal/boolean.
+func forOfProtocolStagingValue(e Expr, proto *forOfProtocol) bool {
+	switch x := e.(type) {
+	case *Var:
+		return strings.HasPrefix(x.Name, "$") || forLooksLikeTemp(x.Name) ||
+			(proto != nil && proto.tempName(x.Name))
+	case *Const:
+		return true
+	case *Un:
+		return (x.Op == "!" || x.Op == "!!") && forOfProtocolStagingValue(x.X, proto)
+	}
+	return false
+}
+
+// forOfDropUnusedIteratorSetups removes iterator setup statements whose bound
+// temporary is never read anywhere in the method, plus standalone
+// `getIterator(x);` expression statements left behind after a loop recovery.
+// These calls are compiler protocol bookkeeping: the recovered for-of already
+// evaluates its iterable at the loop header. A setup whose value variable is
+// still read, or any user call, is kept.
+func forOfDropUnusedIteratorSetups(stmts []Stmt, proto *forOfProtocol) []Stmt {
+	counts := map[string]int{}
+	forOfCollectReads(stmts, counts)
+	out, changed := forOfDropUnusedIteratorSetupsSlice(stmts, counts, proto)
+	if !changed {
+		return stmts
+	}
+	return out
+}
+
+func forOfDropUnusedIteratorSetupsSlice(stmts []Stmt, counts map[string]int, proto *forOfProtocol) ([]Stmt, bool) {
+	changed := false
+	out := make([]Stmt, 0, len(stmts))
+	for _, s := range stmts {
+		switch x := s.(type) {
+		case *Let:
+			if x.Name != "" && counts[x.Name] == 0 && forOfSetupExprMatchesAny(x.Value) {
+				changed = true
+				continue
+			}
+		case *Assign:
+			if v, ok := x.Target.(*Var); ok && v.Name != "" && counts[v.Name] == 0 && forOfSetupExprMatchesAny(x.Value) {
+				changed = true
+				continue
+			}
+		case *ExprStmt:
+			if forOfSetupExprMatchesAny(x.Value) {
+				changed = true
+				continue
+			}
+		}
+		switch x := s.(type) {
+		case *If:
+			cp := *x
+			var c bool
+			cp.Then, c = forOfDropUnusedIteratorSetupsSlice(x.Then, counts, proto)
+			changed = changed || c
+			cp.Else, c = forOfDropUnusedIteratorSetupsSlice(x.Else, counts, proto)
+			changed = changed || c
+			s = &cp
+		case *While:
+			cp := *x
+			var c bool
+			cp.Body, c = forOfDropUnusedIteratorSetupsSlice(x.Body, counts, proto)
+			changed = changed || c
+			s = &cp
+		case *DoWhile:
+			cp := *x
+			var c bool
+			cp.Body, c = forOfDropUnusedIteratorSetupsSlice(x.Body, counts, proto)
+			changed = changed || c
+			s = &cp
+		case *For:
+			cp := *x
+			var c bool
+			cp.Init, c = forOfDropUnusedIteratorSetupsSlice(x.Init, counts, proto)
+			changed = changed || c
+			cp.Post, c = forOfDropUnusedIteratorSetupsSlice(x.Post, counts, proto)
+			changed = changed || c
+			cp.Body, c = forOfDropUnusedIteratorSetupsSlice(x.Body, counts, proto)
+			changed = changed || c
+			s = &cp
+		case *ForOf:
+			cp := *x
+			var c bool
+			cp.Body, c = forOfDropUnusedIteratorSetupsSlice(x.Body, counts, proto)
+			changed = changed || c
+			s = &cp
+		case *Switch:
+			cp := *x
+			cp.Cases = make([]SwitchCase, len(x.Cases))
+			for i, cse := range x.Cases {
+				var c bool
+				body, sc := forOfDropUnusedIteratorSetupsSlice(cse.Body, counts, proto)
+				changed = changed || sc
+				_ = c
+				cp.Cases[i] = SwitchCase{Value: cse.Value, Body: body}
+			}
+			s = &cp
+		case *Try:
+			cp := *x
+			var c bool
+			cp.Body, c = forOfDropUnusedIteratorSetupsSlice(x.Body, counts, proto)
+			changed = changed || c
+			cp.Catches = make([]Catch, len(x.Catches))
+			for i, h := range x.Catches {
+				body, sc := forOfDropUnusedIteratorSetupsSlice(h.Body, counts, proto)
+				changed = changed || sc
+				cp.Catches[i] = Catch{Type: h.Type, Param: h.Param, Body: body}
+			}
+			cp.Finally, c = forOfDropUnusedIteratorSetupsSlice(x.Finally, counts, proto)
+			changed = changed || c
+			s = &cp
+		}
+		out = append(out, s)
+	}
+	return out, changed
+}
+
+// forOfSetupExprMatchesAny reports whether e is a compiler iterator setup call
+// (getIterator/getPropIterator), typed or textual.
+func forOfSetupExprMatchesAny(e Expr) bool {
+	if e == nil {
+		return false
+	}
+	if _, ok := forOfIterRawArg(e); ok {
+		return true
+	}
+	if p, ok := e.(*Prop); ok && p.Name == "next" && p.Obj != nil {
+		// A spilled next method is only a setup value, not a standalone call.
+		if obj, ok := p.Obj.(*Var); ok {
+			return strings.HasPrefix(obj.Name, "$") || forLooksLikeTemp(obj.Name)
+		}
+		return false
+	}
+	if _, ok := forOfRawArgs(e, "getpropiterator"); ok {
+		return true
+	}
+	if p, ok := e.(*ProtocolExpr); ok {
+		return p.Kind == ProtocolIterator || p.Kind == ProtocolPropIterator
 	}
 	return false
 }

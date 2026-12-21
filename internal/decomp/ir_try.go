@@ -465,9 +465,8 @@ func irIgnorableUnreachable(c *cfg, i int, finSpans map[int]int, seen map[int]bo
 
 // irTryGuardOnly reports whether every protected block only loads values or
 // executes compiler throw-guards. Such a try wraps no source statement (for
-// example the constructor super-call guard) and the legacy emitter elides it;
-// reject it so the method stays on the legacy backend instead of emitting an
-// empty try/catch.
+// example the constructor super-call guard), so once its handlers are proven
+// to rethrow it can be elided without a diagnostic comment.
 func irTryGuardOnly(c *cfg, tr *tryRegion) bool {
 	if c == nil || tr == nil {
 		return false
@@ -494,6 +493,144 @@ func irTryGuardOnly(c *cfg, tr *tryRegion) bool {
 		}
 	}
 	return true
+}
+
+// irTryGuardRethrow reports whether every handler of a guard-only protected
+// range merely rethrows the caught exception. Compiler register moves are
+// allowed because the range itself has no source statements and a pure
+// rethrow preserves exception propagation exactly.
+func irTryGuardRethrow(c *cfg, tr *tryRegion) bool {
+	if c == nil || tr == nil || len(tr.catches) == 0 {
+		return false
+	}
+	for _, h := range tr.catches {
+		if h.finalizer || !pureRethrowHandler(c, h, true) {
+			return false
+		}
+	}
+	return true
+}
+
+// irClassPrologueOps lists the compiler instructions that may appear in a
+// class-definition prologue protected range. Source calls, branches, arithmetic
+// and control transfers are intentionally absent so only proven synthetic
+// class wiring is recognized.
+var irClassPrologueOps = map[string]bool{
+	"nop": true,
+	"lda": true, "sta": true, "mov": true,
+	"ldai": true, "fldai": true, "lda.str": true, "ldbigint": true,
+	"ldnull": true, "ldundefined": true, "ldtrue": true, "ldfalse": true,
+	"ldhole": true, "ldthis": true,
+	"newlexenv": true, "newlexenvwithname": true, "poplexenv": true,
+	"ldlexvar": true, "stlexvar": true,
+	"definefunc": true, "definemethod": true, "defineclasswithbuffer": true,
+	"definegettersetterbyvalue": true,
+	"createobjectwithbuffer":    true, "createarraywithbuffer": true,
+	"createemptyobject": true, "createemptyarray": true,
+	"stmodulevar": true, "ldlocalmodulevar": true, "ldexternalmodulevar": true,
+	"tryldglobalbyname": true, "trystglobalbyname": true, "stglobalvar": true,
+	"ldobjbyname": true, "ldobjbyvalue": true,
+	"stobjbyname": true, "stownbyname": true,
+	"stobjbyvalue": true, "stownbyvalue": true,
+	"stobjbyindex": true, "stownbyindex": true,
+	"definepropertybyname": true, "definefieldbyname": true,
+	"definepropertybyvalue": true, "definefieldbyvalue": true,
+	"jmp": true,
+}
+
+// irTryClassPrologue reports whether a protected range is the compiler's
+// class-definition prologue: it defines at least one class and every
+// instruction is class, module, or lexical-environment wiring. The class
+// binding is rendered by the class model, so a pure-rethrow wrapper around
+// this prologue carries no source statement.
+func irTryClassPrologue(c *cfg, tr *tryRegion) bool {
+	if c == nil || tr == nil {
+		return false
+	}
+	sawClass := false
+	for b := tr.blockStart; b < tr.blockEnd; b++ {
+		if b < 0 || b >= len(c.blocks) || c.blocks[b] == nil {
+			return false
+		}
+		for _, in := range c.blocks[b].insts {
+			if in.Insn == nil || in.Unknown {
+				return false
+			}
+			m := baseMnemonic(in.Insn.Mnemonic)
+			if m == "defineclasswithbuffer" {
+				sawClass = true
+				continue
+			}
+			if strings.HasPrefix(m, "throw.") {
+				continue
+			}
+			if strings.HasPrefix(in.Insn.Mnemonic, "callruntime.") {
+				switch m {
+				case "callruntime.ldlazymodulevar", "callruntime.wideldlazymodulevar",
+					"callruntime.ldlazysendablemodulevar", "callruntime.wideldlazysendablemodulevar",
+					"callruntime.ldsendableexternalmodulevar", "callruntime.wideldsendableexternalmodulevar",
+					"callruntime.ldsendablelocalmodulevar", "callruntime.wideldsendablelocalmodulevar":
+					continue
+				}
+				return false
+			}
+			if !irClassPrologueOps[m] {
+				return false
+			}
+		}
+	}
+	return sawClass
+}
+
+// irTryGuardLoadOps lists load/store instructions that can appear in a
+// compiler-generated guard wrapper around a value load (for example the
+// property read in a condition). Calls, arithmetic and control transfers are
+// absent so real user try bodies are not classified as synthetic guards.
+var irTryGuardLoadOps = map[string]bool{
+	"nop": true, "jmp": true,
+	"lda": true, "sta": true, "mov": true,
+	"ldai": true, "fldai": true, "lda.str": true, "ldbigint": true,
+	"ldnull": true, "ldundefined": true, "ldtrue": true, "ldfalse": true,
+	"ldhole": true, "ldthis": true, "ldglobal": true, "ldglobalvar": true,
+	"ldsymbol": true, "ldobjbyname": true, "ldobjbyvalue": true,
+	"ldobjbyindex": true, "ldthisbyname": true, "ldthisbyvalue": true,
+	"ldlexvar": true, "stlexvar": true,
+	"ldexternalmodulevar": true, "ldlocalmodulevar": true,
+	"tryldglobalbyname": true,
+}
+
+// irTryGuardLoadRange reports a protected range that only loads or stores
+// compiler values and throw guards. A try wrapper around such a range with
+// pure-rethrow handlers carries no source statement.
+func irTryGuardLoadRange(c *cfg, tr *tryRegion) bool {
+	if c == nil || tr == nil || tr.blockEnd <= tr.blockStart {
+		return false
+	}
+	for b := tr.blockStart; b < tr.blockEnd; b++ {
+		if b < 0 || b >= len(c.blocks) || c.blocks[b] == nil {
+			return false
+		}
+		for _, in := range c.blocks[b].insts {
+			if in.Insn == nil || in.Unknown {
+				return false
+			}
+			m := baseMnemonic(in.Insn.Mnemonic)
+			if strings.HasPrefix(m, "throw.") {
+				continue
+			}
+			if !irTryGuardLoadOps[m] {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// irTrySyntheticGuard reports a compiler-generated guard-only, value-load
+// guard, or class-prologue protected range. Only these proven synthetic shapes
+// suppress the elided-catch diagnostic; real catch clauses stay visible.
+func irTrySyntheticGuard(c *cfg, tr *tryRegion) bool {
+	return irTryGuardOnly(c, tr) || irTryGuardLoadRange(c, tr) || irTryClassPrologue(c, tr)
 }
 
 // irValidateTries checks the exception-table shapes the value IR accepts:
@@ -552,7 +689,12 @@ func irValidateTries(c *cfg, regions *region) (string, bool) {
 			return "try span", false
 		}
 		if irTryGuardOnly(c, tr) {
-			return "guard-only try", false
+			// A guard-only protected range has no source statement; accept it
+			// only when every handler is a pure rethrow so eliding the try
+			// cannot drop real catch behavior.
+			if !irTryGuardRethrow(c, tr) {
+				return "guard-only try", false
+			}
 		}
 		// A class definition inside a protected range is a compiler module
 		// prologue whose class binding is rendered by the class model and
@@ -938,8 +1080,9 @@ func (e *irEmitter) emitTryRegion(r *region, next int) bool {
 	// A protected range that only emits trivial self-assignments (for example
 	// a class-definition prologue whose class is rendered by the class model)
 	// with handlers that all just rethrow is elided like the legacy emitter:
-	// without the try the exception propagates the same way. Keep a marker
-	// per dropped handler so the elided guard stays visible.
+	// without the try the exception propagates the same way. Compiler guard
+	// wrappers are elided silently; other shapes keep a marker so a dropped
+	// handler stays visible.
 	if len(finally) == 0 && irTryBodyTrivial(body) && len(catches) > 0 {
 		allRethrow := true
 		for i := range catches {
@@ -949,6 +1092,9 @@ func (e *irEmitter) emitTryRegion(r *region, next int) bool {
 			}
 		}
 		if allRethrow {
+			if irTrySyntheticGuard(e.d.cfg, r.try) {
+				return true
+			}
 			for _, h := range handlers {
 				typ := h.typeName
 				if typ == "" {

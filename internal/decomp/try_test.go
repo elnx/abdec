@@ -500,16 +500,12 @@ func TestEmptyTryProtectedRangeIsElided(t *testing.T) {
 	if strings.Contains(src, "try {") {
 		t.Fatalf("empty protected range still emitted a try:\n%s", src)
 	}
-	marker := strings.Index(src, "// catch (any) elided")
-	cont := strings.Index(src, "$module[0] = BetaModel;")
-	if marker < 0 {
-		t.Fatalf("elided catch is not marked:\n%s", src)
+	if strings.Contains(src, "catch (any) elided") {
+		t.Fatalf("compiler class prologue guard kept an elided-catch comment:\n%s", src)
 	}
-	if cont < 0 || cont < marker {
-		t.Fatalf("normal continuation is missing after the elided handler:\n%s", src)
-	}
-	if !strings.Contains(src, "$module[1] = betaHelper;") {
-		t.Fatalf("protected code before the try is missing:\n%s", src)
+	if !strings.Contains(src, "$module[1] = betaHelper;") ||
+		!strings.Contains(src, "$module[0] = BetaModel;") {
+		t.Fatalf("module initialization was lost:\n%s", src)
 	}
 }
 
@@ -897,5 +893,29 @@ func TestSimplifyCatchStmtsUnwrapsLiteralGuards(t *testing.T) {
 	}}
 	if out := StmtsToString(d.simplifyCatchStmts(drops)); out != "live;\n" {
 		t.Fatalf("false-literal else branch was lost: %q", out)
+	}
+}
+
+func TestLegacyGuardOnlyTrySuppressesElidedComment(t *testing.T) {
+	code := []byte{
+		0x60, 0x01, // lda v1
+		0xfe, 0x07, 0x00, // throw.ifsupernotcorrectcall 0
+		0x65,       // returnundefined
+		0x61, 0x00, // sta v0 (handler)
+		0x60, 0x00, // lda v0
+		0xfe, 0x00, // throw
+	}
+	m := probeTryMethod("legacy_guard_only", code, []abc.TryBlock{{
+		StartPC: 0,
+		Length:  5,
+		Catches: []abc.CatchBlock{{HandlerPC: 6, CodeSize: 6}},
+	}})
+	d := decompileMethod(&abc.File{}, m)
+	got := StmtsToString(d.stmts)
+	if strings.Contains(got, "elided") || strings.Contains(got, "try {") {
+		t.Fatalf("compiler guard-only try kept diagnostic noise:\n%s", got)
+	}
+	if !strings.Contains(got, "return;") {
+		t.Fatalf("normal continuation lost:\n%s", got)
 	}
 }

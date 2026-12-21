@@ -978,13 +978,16 @@ func pureRethrowHandler(c *cfg, h tryCatch, allowMoves bool) bool {
 // kept as a marker, and its blocks are consumed so they are not emitted as
 // unconditional code.
 func (d *dctx) emitEmptyTryHandlers(reg *tryRegion) {
+	syntheticGuard := irTrySyntheticGuard(d.cfg, reg)
 	for _, h := range reg.catches {
 		if h.start < 0 || h.end <= h.start {
 			continue
 		}
 		if !d.handled[h.start] {
 			d.handled[h.start] = true
-			d.emit(&Comment{Text: "catch (" + catchTypeLabel(h) + ") elided: protected range emitted no statements"})
+			if !syntheticGuard {
+				d.emit(&Comment{Text: "catch (" + catchTypeLabel(h) + ") elided: protected range emitted no statements"})
+			}
 		}
 		for b := h.start; b < d.cfg.handlerBodyEnd(h) && b < len(d.cfg.blocks); b++ {
 			d.emitted[b] = true
