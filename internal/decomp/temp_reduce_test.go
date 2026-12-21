@@ -387,14 +387,24 @@ func TestReduceTempsDiamondLeavesExtraStores(t *testing.T) {
 			Then: []Stmt{&Assign{Target: varExpr("$acc0"), Value: intExpr(1)}},
 			Else: []Stmt{&Assign{Target: varExpr("$acc0"), Value: varExpr("b")}},
 		},
+		&ExprStmt{Value: &Call{Callee: varExpr("use"), Args: []Expr{varExpr("$acc0")}}},
 		&Assign{Target: varExpr("$acc0"), Value: varExpr("c")},
 		&Return{Value: varExpr("$acc0")},
 	}
 	got := reduceStmts(stmts)
-	if !strings.Contains(got, "let $acc0 = !a;\n") || !strings.Contains(got, "if (!a) {") {
-		t.Fatalf("diamond with another store was folded:\n%s", got)
+	want := "let $acc0;\n" +
+		"if (!a) {\n" +
+		"  $acc0 = 1;\n" +
+		"} else {\n" +
+		"  $acc0 = b;\n" +
+		"}\n" +
+		"use($acc0);\n" +
+		"$acc0 = c;\n" +
+		"return $acc0;\n"
+	if got != want {
+		t.Fatalf("diamond with another store changed:\ngot:\n%s\nwant:\n%s", got, want)
 	}
-	if strings.Contains(got, "?") || strings.Count(got, "$acc0 =") != 4 {
+	if strings.Contains(got, "?") || strings.Count(got, "$acc0 =") != 3 {
 		t.Fatalf("unexpected store count:\n%s", got)
 	}
 }

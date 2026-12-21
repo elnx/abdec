@@ -22,11 +22,22 @@ import (
 //     that cannot throw into the immediately following statement;
 //  5. rewrite stores that are still dead after 4, keeping the evaluation of
 //     effectful values as statements, and propagate plain variable copies.
+//
+// Before the use summary is collected, liveness-based dead-store cleanup drops
+// overwritten stores to temporaries and known source locals (and preserves
+// effectful evaluations as statements). That can turn a multi-use temporary
+// into a single-use one before tempFreshen inlines it.
 func (d *dctx) reduceTemps(stmts []Stmt) []Stmt {
 	if len(stmts) == 0 {
 		return stmts
 	}
 	stmts = tempDropRedundant(stmts)
+	stmts = dropDeadStores(stmts, func(name string) bool {
+		if tempName(name) {
+			return true
+		}
+		return d != nil && localName(d.decls, name)
+	})
 	stats := make(map[string]*tempInfo)
 	var opaque strings.Builder
 	tempCollect(stmts, stats, &opaque)
@@ -38,7 +49,8 @@ func (d *dctx) reduceTemps(stmts []Stmt) []Stmt {
 	stmts = fuseBoolAccDiamonds(stmts, raw)
 	// tempFreshen changes which temporaries are read, so the dead-value sweep
 	// recomputes the use summary instead of trusting the stale one above.
-	return deadValueReduce(stmts)
+	stmts = deadValueReduce(stmts)
+	return foldStringConcats(stmts)
 }
 
 // tempInfo is the use summary of one compiler temporary. A load is a read of
@@ -52,9 +64,12 @@ type tempInfo struct {
 	values []Expr
 }
 
-// tempName reports whether name is a compiler-generated temporary.
+// tempName reports whether name is a compiler-generated temporary. Await
+// result bindings ($awaitN) are included: a single-use await temporary can be
+// inlined into its use without changing how often the await occurs.
 func tempName(name string) bool {
-	return strings.HasPrefix(name, "$t") || strings.HasPrefix(name, "$acc")
+	return strings.HasPrefix(name, "$t") || strings.HasPrefix(name, "$acc") ||
+		strings.HasPrefix(name, "$await")
 }
 
 // tempPure reports whether evaluating e has no observable side effect. Unlike
@@ -471,8 +486,13 @@ func tempInline(stmts []Stmt, i int, stats map[string]*tempInfo, raw string) ([]
 	}
 	// Crossing inert statements is only allowed for values that neither call
 	// nor await, so their evaluation cannot observe or alter those statements.
+	// Comments are truly inert and can always be crossed.
 	if j > i+1 && !movableTempExpr(l.Value) {
-		return stmts, false
+		for k := i + 1; k < j; k++ {
+			if _, ok := stmts[k].(*Comment); !ok {
+				return stmts, false
+			}
+		}
 	}
 	next := stmts[j]
 	var expr Expr

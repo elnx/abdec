@@ -8,6 +8,7 @@ package decomp
 // Calls, allocations, property/index reads, opaque text, await, and mutating
 // unary operators are left in place: they may throw or have side effects.
 func dropNoOpExprs(stmts []Stmt) []Stmt {
+	stmts = foldStringConcats(stmts)
 	return dropNoOpExprsList(simplifyBranchShapes(stmts))
 }
 

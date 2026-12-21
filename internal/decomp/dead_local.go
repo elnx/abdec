@@ -20,6 +20,9 @@ func dropDeadLocalStores(stmts []Stmt, known map[string]bool) []Stmt {
 	if len(stmts) == 0 || len(known) == 0 {
 		return stmts
 	}
+	stmts = dropDeadStores(stmts, func(name string) bool {
+		return localName(known, name)
+	})
 	for range 4 {
 		reads, stores := localUseCounts(stmts)
 		raw := cleanupOpaqueText(stmts)

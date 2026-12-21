@@ -26,6 +26,7 @@ func deadValueReduce(stmts []Stmt) []Stmt {
 	if len(stmts) == 0 {
 		return stmts
 	}
+	stmts = dropDeadStores(stmts, tempName)
 	stats := make(map[string]*tempInfo)
 	var opaque strings.Builder
 	tempCollect(stmts, stats, &opaque)

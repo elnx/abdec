@@ -52,8 +52,7 @@ func TestGeneratorStateRichFixture(t *testing.T) {
 	}
 	// Multi-await async method with a nested try/catch.
 	for _, want := range []string{
-		"let $await0 = await arg0;",
-		"let $await1 = await ($await0 + 1);",
+		"let $await1 = await (await arg0 + 1);",
 		"await foo();",
 	} {
 		if !strings.Contains(got, want) {
@@ -74,7 +73,7 @@ func TestGeneratorStateRichFixture(t *testing.T) {
 		t.Fatalf("async awaits leaked $resumeMode:\n%s", asyncPart)
 	}
 	for _, want := range []string{
-		"let $await0 = await arg0;",
+		"let $await1 = await (await arg0 + 1);",
 		"await foo();",
 		"catch ($exception: any)",
 		"console.log($exception)",

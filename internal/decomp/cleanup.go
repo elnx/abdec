@@ -20,7 +20,7 @@ func cleanup(stmts []Stmt) []Stmt {
 		collectUses(s, uses)
 	}
 	raw := cleanupOpaqueText(stmts)
-	return cleanupList(stmts, uses, raw)
+	return foldStringConcats(cleanupList(stmts, uses, raw))
 }
 
 // cleanupList performs the cleanup rewrites for one statement list while
