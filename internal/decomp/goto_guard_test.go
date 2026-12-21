@@ -142,9 +142,9 @@ func TestSimplifyGotoGuardConditionalSideEffects(t *testing.T) {
 			&Label{Name: "$L"},
 			&Return{Value: intExpr(1)},
 		}
-		want := "if (flag) {\n  sideEffect();\n  goto $L;\n}\nreturn 0;\n$L:\nreturn 1;\n"
+		want := "if (flag) {\n  sideEffect();\n} else {\n  return 0;\n}\nreturn 1;\n"
 		if got := StmtsToString(simplifyGotoGuards(stmts)); got != want {
-			t.Fatalf("non-pure guard was rewritten:\n%s", got)
+			t.Fatalf("body-before-goto guard was not inverted into if/else:\n%s\nwant:\n%s", got, want)
 		}
 	})
 }
@@ -423,7 +423,7 @@ func TestDropRedundantFallthroughGotos(t *testing.T) {
 			&Label{Name: "$L"},
 			&Return{Value: intExpr(1)},
 		}
-		want := "if (flag) {\n  work();\n}\n$L:\nreturn 1;\n"
+		want := "if (flag) {\n  work();\n}\nreturn 1;\n"
 		if got := StmtsToString(simplifyGotoGuards(stmts)); got != want {
 			t.Fatalf("output:\n%s\nwant:\n%s", got, want)
 		}

@@ -1,6 +1,9 @@
 package decomp
 
-import "strings"
+import (
+	"slices"
+	"strings"
+)
 
 // simplifyGotoGuards removes forward goto-only guards whose target label
 // immediately follows the guarded fallthrough:
@@ -62,6 +65,7 @@ func simplifyGotoGuards(stmts []Stmt) []Stmt {
 			break
 		}
 	}
+	stmts = dropFlowResidue(stmts)
 	return dropRedundantFallthroughGotos(stmts)
 }
 
@@ -195,21 +199,22 @@ func (p *gotoGuardPass) rewriteChildren(s Stmt) bool {
 // It returns the replacement statements and the number of consumed input
 // statements. The label must be forward in the same list and unique.
 func (p *gotoGuardPass) rewriteAt(list []Stmt, i int) ([]Stmt, int, bool) {
+	if repl, consumed, ok := p.rewriteClassicAt(list, i); ok {
+		return repl, consumed, true
+	}
+	return p.rewriteLevelsAt(list, i)
+}
+
+// rewriteClassicAt handles a pure guard chain whose every then branch is only
+// the next guard or the goto itself. The guarded fallback is wrapped under the
+// negated condition with De Morgan so no branch body needs duplication.
+func (p *gotoGuardPass) rewriteClassicAt(list []Stmt, i int) ([]Stmt, int, bool) {
 	conds, label, ok := extractGuardConds(list[i])
 	if !ok || label == "" {
 		return nil, 0, false
 	}
-	if p.blocked[label] || p.info.defs[label] != 1 || p.info.refs[label] != 1 {
-		return nil, 0, false
-	}
-	j := -1
-	for k := i + 1; k < len(list); k++ {
-		if l, ok := list[k].(*Label); ok && l.Name == label {
-			j = k
-			break
-		}
-	}
-	if j < 0 {
+	j, ok := p.guardLabelAt(list, i, label)
+	if !ok {
 		return nil, 0, false
 	}
 	fallback := list[i+1 : j]
@@ -232,6 +237,391 @@ func (p *gotoGuardPass) rewriteAt(list []Stmt, i int) ([]Stmt, int, bool) {
 	repl = append(repl, hoist...)
 	repl = append(repl, &If{Cond: cond, Then: fallback})
 	return repl, consumed, true
+}
+
+// guardLabelAt validates that label is unique, unblocked, forward in list
+// after i, and returns its index.
+func (p *gotoGuardPass) guardLabelAt(list []Stmt, i int, label string) (int, bool) {
+	if p.blocked[label] || p.info.defs[label] != 1 || p.info.refs[label] != 1 {
+		return 0, false
+	}
+	for k := i + 1; k < len(list); k++ {
+		if l, ok := list[k].(*Label); ok && l.Name == label {
+			return k, true
+		}
+	}
+	return 0, false
+}
+
+// guardLevel is one conditional layer of a forward goto guard: cond must be
+// truthy to continue, prefix executes at that point, and the next level (or a
+// direct goto for the innermost level) follows.
+type guardLevel struct {
+	cond   Expr
+	prefix []Stmt
+}
+
+// extractGuardLevels collects a chain of else-free conditionals ending in a
+// direct goto. Unlike extractGuardConds it allows statements before the nested
+// guard or the goto, which encode the source work performed on the goto path.
+func extractGuardLevels(s Stmt) ([]guardLevel, string, bool) {
+	ifStmt, ok := s.(*If)
+	if !ok || ifStmt.Cond == nil || len(ifStmt.Else) != 0 {
+		return nil, "", false
+	}
+	last := guardLastNonComment(ifStmt.Then)
+	if last < 0 {
+		return nil, "", false
+	}
+	switch x := ifStmt.Then[last].(type) {
+	case *Goto:
+		if x.Name == "" {
+			return nil, "", false
+		}
+		return []guardLevel{{cond: ifStmt.Cond, prefix: ifStmt.Then[:last]}}, x.Name, true
+	case *If:
+		inner, label, ok := extractGuardLevels(x)
+		if !ok {
+			return nil, "", false
+		}
+		levels := make([]guardLevel, 0, len(inner)+1)
+		levels = append(levels, guardLevel{cond: ifStmt.Cond, prefix: ifStmt.Then[:last]})
+		levels = append(levels, inner...)
+		return levels, label, true
+	}
+	return nil, "", false
+}
+
+// guardLastNonComment returns the index of the last non-comment statement, or
+// -1 for an empty or comment-only list.
+func guardLastNonComment(stmts []Stmt) int {
+	for i, stmt := range slices.Backward(stmts) {
+		if _, ok := stmt.(*Comment); ok {
+			continue
+		}
+		return i
+	}
+	return -1
+}
+
+// rewriteLevelsAt structures forward goto guards that carry prefix statements
+// or a body before the goto. When all outer prefixes are empty the condition
+// chain collapses to one if/else. When an outer prefix sits between condition
+// evaluations, the fallback region is duplicated into each fail edge so the
+// original condition/work interleaving is preserved exactly. Duplication is
+// fail-closed on labels, raw text, switches, try blocks, transfers and large
+// regions.
+func (p *gotoGuardPass) rewriteLevelsAt(list []Stmt, i int) ([]Stmt, int, bool) {
+	levels, label, ok := extractGuardLevels(list[i])
+	if !ok || label == "" {
+		return nil, 0, false
+	}
+	j, ok := p.guardLabelAt(list, i, label)
+	if !ok {
+		return nil, 0, false
+	}
+	if !guardLevelsSafe(levels) {
+		return nil, 0, false
+	}
+	fallback := list[i+1 : j]
+	rest := list[j+1:]
+	conds := guardLevelConds(levels)
+	needsDup := false
+	for k := 0; k < len(levels)-1; k++ {
+		if len(levels[k].prefix) != 0 {
+			needsDup = true
+			break
+		}
+	}
+	if needsDup && !guardFallbackDuplicable(fallback) {
+		return nil, 0, false
+	}
+	body := levels[len(levels)-1].prefix
+	if len(fallback) == 0 && len(body) == 0 && !guardCondsPure(conds) {
+		return nil, 0, false
+	}
+	hoist, fallback, ok := guardPrepareFallback(fallback, list[:i], rest, conds)
+	if !ok {
+		return nil, 0, false
+	}
+	if len(hoist) > 0 {
+		names := map[string]bool{}
+		for _, h := range hoist {
+			if l, ok := h.(*Let); ok && l.Name != "" {
+				names[l.Name] = true
+			}
+		}
+		for _, lv := range levels {
+			if guardExprMentions(lv.cond, names) || guardStmtsMention(lv.prefix, names) {
+				return nil, 0, false
+			}
+		}
+	}
+	prefixDecls := guardLevelPrefixDecls(levels)
+	if len(prefixDecls) > 0 && guardStmtsMention(fallback, prefixDecls) {
+		return nil, 0, false
+	}
+	repl := buildGuardLevels(levels, 0, fallback)
+	consumed := j - i + 1
+	p.consumeLabel(label)
+	if len(hoist) > 0 {
+		head := make([]Stmt, 0, len(hoist)+len(repl))
+		head = append(head, hoist...)
+		repl = append(head, repl...)
+	}
+	return repl, consumed, true
+}
+
+// guardLevelsSafe rejects guard prefixes that own labels, raw control flow, or
+// gotos: flattening condition layers or moving prefixes could change their
+// targets. The goto itself is the selected trailing jump and already proven
+// unique.
+func guardLevelsSafe(levels []guardLevel) bool {
+	for _, lv := range levels {
+		if guardListHasLabel(lv.prefix) {
+			return false
+		}
+		if len(guardListRawTexts(lv.prefix)) != 0 {
+			return false
+		}
+		bad := false
+		forEachStmt(lv.prefix, func(s Stmt) {
+			if _, ok := s.(*Goto); ok {
+				bad = true
+			}
+		})
+		if bad {
+			return false
+		}
+	}
+	return true
+}
+
+func guardLevelConds(levels []guardLevel) []Expr {
+	out := make([]Expr, 0, len(levels))
+	for _, lv := range levels {
+		out = append(out, lv.cond)
+	}
+	return out
+}
+
+func guardLevelPrefixDecls(levels []guardLevel) map[string]bool {
+	var out map[string]bool
+	for _, lv := range levels {
+		for _, s := range lv.prefix {
+			l, ok := s.(*Let)
+			if !ok || !l.Decl || l.Name == "" {
+				continue
+			}
+			if out == nil {
+				out = map[string]bool{}
+			}
+			out[l.Name] = true
+		}
+	}
+	return out
+}
+
+// guardFallbackDuplicable reports whether the fallback region can be copied
+// into multiple fail edges. It must be a small, self-contained, single-exit
+// region: no labels, raw text, switches, try blocks, transfers, arrows, or
+// unrecognized statements.
+func guardFallbackDuplicable(stmts []Stmt) bool {
+	if len(stmts) == 0 {
+		return true
+	}
+	if guardListHasLabel(stmts) || len(guardListRawTexts(stmts)) != 0 {
+		return false
+	}
+	arrows := false
+	walkBody(stmts, func(e Expr) {
+		if _, ok := e.(*Arrow); ok {
+			arrows = true
+		}
+	}, nil)
+	if arrows {
+		return false
+	}
+	total := 0
+	var check func([]Stmt) bool
+	check = func(list []Stmt) bool {
+		for _, s := range list {
+			total++
+			if total > 32 {
+				return false
+			}
+			switch x := s.(type) {
+			case *Let, *Assign, *ExprStmt, *Comment:
+			case *If:
+				if !check(x.Then) || !check(x.Else) {
+					return false
+				}
+			case *While:
+				if !check(x.Body) {
+					return false
+				}
+			case *DoWhile:
+				if !check(x.Body) {
+					return false
+				}
+			case *For:
+				if !check(x.Init) || !check(x.Post) || !check(x.Body) {
+					return false
+				}
+			case *ForOf:
+				if !check(x.Body) {
+					return false
+				}
+			default:
+				return false
+			}
+		}
+		return true
+	}
+	return check(stmts)
+}
+
+// buildGuardLevels returns the structured replacement for levels[k:] when the
+// goto path has just succeeded and the fail path executes fallback.
+func buildGuardLevels(levels []guardLevel, k int, fallback []Stmt) []Stmt {
+	j := k
+	for j < len(levels)-1 && len(levels[j].prefix) == 0 {
+		j++
+	}
+	conds := make([]Expr, 0, j-k+1)
+	for idx := k; idx <= j; idx++ {
+		conds = append(conds, levels[idx].cond)
+	}
+	trueCond := guardTrueCond(conds)
+	if j == len(levels)-1 {
+		body := levels[j].prefix
+		if len(body) == 0 {
+			if len(fallback) == 0 {
+				return nil
+			}
+			return []Stmt{&If{Cond: guardFallbackCond(conds), Then: guardCloneStmts(fallback)}}
+		}
+		then := guardCloneStmts(body)
+		if len(fallback) == 0 {
+			return []Stmt{&If{Cond: trueCond, Then: then}}
+		}
+		return []Stmt{&If{Cond: trueCond, Then: then, Else: guardCloneStmts(fallback)}}
+	}
+	inner := buildGuardLevels(levels, j+1, fallback)
+	then := append(guardCloneStmts(levels[j].prefix), inner...)
+	if len(fallback) == 0 {
+		return []Stmt{&If{Cond: trueCond, Then: then}}
+	}
+	return []Stmt{&If{Cond: trueCond, Then: then, Else: guardCloneStmts(fallback)}}
+}
+
+// guardTrueCond combines guard conditions with left-associative &&, preserving
+// evaluation order and short-circuiting.
+func guardTrueCond(conds []Expr) Expr {
+	var out Expr
+	for _, c := range conds {
+		simplified := simplifyBoolCond(c)
+		if out == nil {
+			out = simplified
+			continue
+		}
+		out = &Bin{Op: "&&", L: out, R: simplified}
+	}
+	return out
+}
+
+// guardCloneStmts deep-copies a statement list, sharing expression nodes. The
+// pass mutates statement lists in later fixpoint rounds, so duplicated fallback
+// branches must not share If/loop containers.
+func guardCloneStmts(stmts []Stmt) []Stmt {
+	if len(stmts) == 0 {
+		return nil
+	}
+	out := make([]Stmt, len(stmts))
+	for i, s := range stmts {
+		switch x := s.(type) {
+		case *Let:
+			cp := *x
+			out[i] = &cp
+		case *Assign:
+			cp := *x
+			out[i] = &cp
+		case *ExprStmt:
+			cp := *x
+			out[i] = &cp
+		case *Return:
+			cp := *x
+			out[i] = &cp
+		case *Throw:
+			cp := *x
+			out[i] = &cp
+		case *Comment:
+			cp := *x
+			out[i] = &cp
+		case *Label:
+			cp := *x
+			out[i] = &cp
+		case *Goto:
+			cp := *x
+			out[i] = &cp
+		case *RawStmt:
+			cp := *x
+			out[i] = &cp
+		case *Break:
+			out[i] = &Break{}
+		case *Continue:
+			cp := *x
+			out[i] = &cp
+		case *labeledBreak:
+			cp := *x
+			out[i] = &cp
+		case *labeledContinue:
+			cp := *x
+			out[i] = &cp
+		case *If:
+			cp := *x
+			cp.Then = guardCloneStmts(x.Then)
+			cp.Else = guardCloneStmts(x.Else)
+			out[i] = &cp
+		case *While:
+			cp := *x
+			cp.Body = guardCloneStmts(x.Body)
+			out[i] = &cp
+		case *DoWhile:
+			cp := *x
+			cp.Body = guardCloneStmts(x.Body)
+			out[i] = &cp
+		case *For:
+			cp := *x
+			cp.Init = guardCloneStmts(x.Init)
+			cp.Post = guardCloneStmts(x.Post)
+			cp.Body = guardCloneStmts(x.Body)
+			out[i] = &cp
+		case *ForOf:
+			cp := *x
+			cp.Body = guardCloneStmts(x.Body)
+			out[i] = &cp
+		case *Switch:
+			cp := *x
+			cp.Cases = make([]SwitchCase, len(x.Cases))
+			for j, c := range x.Cases {
+				cp.Cases[j] = SwitchCase{Value: c.Value, Body: guardCloneStmts(c.Body)}
+			}
+			out[i] = &cp
+		case *Try:
+			cp := *x
+			cp.Body = guardCloneStmts(x.Body)
+			cp.Catches = make([]Catch, len(x.Catches))
+			for j, c := range x.Catches {
+				cp.Catches[j] = Catch{Type: c.Type, Param: c.Param, Body: guardCloneStmts(c.Body)}
+			}
+			cp.Finally = guardCloneStmts(x.Finally)
+			out[i] = &cp
+		default:
+			out[i] = s
+		}
+	}
+	return out
 }
 
 func (p *gotoGuardPass) consumeLabel(label string) {

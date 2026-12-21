@@ -16,6 +16,7 @@ func (d *dctx) recoverForOfStmts(stmts []Stmt) []Stmt {
 	stmts = forOfRewriteList(d, stmts, proto, false, false, nil)
 	stmts = forOfPruneDeadTempAssigns(stmts, proto)
 	stmts = forOfDropUnusedIteratorSetups(stmts, proto)
+	stmts = dropFlowResidue(stmts)
 	return forOfDropOrphanFixupLabels(stmts)
 }
 
@@ -1268,7 +1269,7 @@ func forOfSetupExprMatchesAny(e Expr) bool {
 		if obj, ok := p.Obj.(*Var); ok {
 			return strings.HasPrefix(obj.Name, "$") || forLooksLikeTemp(obj.Name)
 		}
-		return false
+		return flowProtocolResidueExpr(e)
 	}
 	if _, ok := forOfRawArgs(e, "getpropiterator"); ok {
 		return true
@@ -1276,7 +1277,7 @@ func forOfSetupExprMatchesAny(e Expr) bool {
 	if p, ok := e.(*ProtocolExpr); ok {
 		return p.Kind == ProtocolIterator || p.Kind == ProtocolPropIterator
 	}
-	return false
+	return flowProtocolResidueExpr(e)
 }
 
 // forOfDropLoopSetupExprs removes the bare `getIterator(xs);` setup expression
