@@ -945,7 +945,7 @@ func (s *auditSession) auditMethod(m *abc.Method, in auditMethodInput) {
 	a.collectMarkers(in.stmts)
 	a.reportMarkers()
 	a.walkStmts(in.stmts, initState)
-	s.scanMethodResiduals(a.method, in)
+	s.scanMethodResiduals(a.method, in, debugSourceComment(m.DebugInfo))
 }
 
 // collectBindings records every name declared by the method body and every
@@ -1774,10 +1774,10 @@ func (s *auditSession) auditRenderedTextAt(method, text string, baseLine int) {
 	if s == nil || text == "" {
 		return
 	}
-	s.scanRenderedText(method, text)
 	if baseLine <= 0 {
 		baseLine = 1
 	}
+	s.scanRenderedTextAt(method, text, baseLine)
 	labels := map[string]bool{}
 	type gotoRef struct {
 		name string

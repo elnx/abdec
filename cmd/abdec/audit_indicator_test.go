@@ -53,3 +53,58 @@ func TestAuditSummaryNewFieldsJSONOmitEmpty(t *testing.T) {
 		t.Fatalf("new fields missing from JSON: %s", raw)
 	}
 }
+
+func TestAuditIndicatorSitesJSONOmitEmpty(t *testing.T) {
+	withoutSites, err := json.Marshal(decomp.AuditIndicatorSummary{
+		Kind: decomp.AuditIndicatorFileSink, Count: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(withoutSites), `"sites"`) {
+		t.Fatalf("empty sites field was not omitted: %s", withoutSites)
+	}
+
+	fileOnly, err := json.Marshal(decomp.AuditIndicatorSite{
+		File: "entry/src/main/ets/A.ets", Name: "libfoo.so:doThing",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(fileOnly), `"method"`) || strings.Contains(string(fileOnly), `"line"`) {
+		t.Fatalf("file-level site emitted method/line: %s", fileOnly)
+	}
+
+	withSites, err := json.Marshal(decomp.AuditIndicatorSummary{
+		Kind: decomp.AuditIndicatorFileSink, Count: 2,
+		Sites: []decomp.AuditIndicatorSite{
+			{File: "entry/src/main/ets/A.ets", Method: "build", Line: 12, Name: "openSync"},
+			{File: "entry/src/main/ets/A.ets", Name: "libfoo.so:doThing"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(withSites)
+	if !strings.Contains(text, `"sites"`) || !strings.Contains(text, `"line":12`) ||
+		!strings.Contains(text, `"method":"build"`) || !strings.Contains(text, `"name":"openSync"`) {
+		t.Fatalf("sites missing from JSON: %s", text)
+	}
+
+	var decoded decomp.AuditIndicatorSummary
+	if err := json.Unmarshal(withSites, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if len(decoded.Sites) != 2 || decoded.Sites[0].Line != 12 ||
+		decoded.Sites[1].Method != "" || decoded.Sites[1].Line != 0 {
+		t.Fatalf("decoded sites = %+v", decoded.Sites)
+	}
+
+	var legacy decomp.AuditIndicatorSummary
+	if err := json.Unmarshal([]byte(`{"kind":"file_sink","count":1}`), &legacy); err != nil {
+		t.Fatal(err)
+	}
+	if legacy.Kind != decomp.AuditIndicatorFileSink || legacy.Count != 1 || legacy.Sites != nil {
+		t.Fatalf("legacy indicator JSON = %+v", legacy)
+	}
+}

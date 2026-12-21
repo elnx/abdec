@@ -56,11 +56,20 @@ func (s *auditSession) addResidual(method, kind, name string) {
 // scanRenderedText scans one rendered method body for residuals and
 // high-value audit indicators using the same final text.
 func (s *auditSession) scanRenderedText(method, text string) {
+	s.scanRenderedTextAt(method, text, 1)
+}
+
+// scanRenderedTextAt is scanRenderedText with the 1-based output line where
+// text starts so indicator sites carry real output line numbers.
+func (s *auditSession) scanRenderedTextAt(method, text string, baseLine int) {
 	if s == nil || text == "" {
 		return
 	}
+	if baseLine <= 0 {
+		baseLine = 1
+	}
 	s.scanRenderedResiduals(method, text)
-	s.scanIndicatorText(method, text)
+	s.scanIndicatorTextAt(method, text, baseLine)
 }
 
 // scanRenderedResiduals classifies synthetic/scaffold tokens in rendered
@@ -76,29 +85,46 @@ func (s *auditSession) scanRenderedResiduals(method, text string) {
 	})
 }
 
-func (s *auditSession) scanMethodResiduals(method string, in auditMethodInput) {
+func (s *auditSession) scanMethodResiduals(method string, in auditMethodInput, debugComment string) {
 	if s == nil {
 		return
 	}
+	baseLine := in.line
+	if baseLine <= 0 {
+		baseLine = 1
+	}
+	// Mirror the rendered body prologue line-for-line: debug source comment,
+	// argument binds, then local declarations, then statements. Params are
+	// rendered on the signature line, so scan them separately without
+	// shifting body line numbers.
+	if len(in.params) > 0 {
+		var p strings.Builder
+		for _, param := range in.params {
+			p.WriteString(param)
+			p.WriteString(";\n")
+		}
+		s.scanRenderedResiduals(method, p.String())
+	}
 	var b strings.Builder
-	if len(in.locals) > 0 {
-		b.WriteString("let ")
-		b.WriteString(strings.Join(in.locals, ", "))
-		b.WriteString(";\n")
+	if debugComment != "" {
+		b.WriteString("    ")
+		b.WriteString(debugComment)
+		b.WriteByte('\n')
 	}
 	if len(in.argBinds) > 0 {
-		b.WriteString("let ")
+		b.WriteString("    let ")
 		b.WriteString(strings.Join(in.argBinds, ", "))
 		b.WriteString(";\n")
 	}
-	for _, p := range in.params {
-		b.WriteString(p)
+	if len(in.locals) > 0 {
+		b.WriteString("    let ")
+		b.WriteString(strings.Join(in.locals, ", "))
 		b.WriteString(";\n")
 	}
 	if len(in.stmts) > 0 {
-		b.WriteString(stmtsString(in.stmts, 0))
+		b.WriteString(stmtsString(in.stmts, 2))
 	}
-	s.scanRenderedText(method, b.String())
+	s.scanRenderedTextAt(method, b.String(), baseLine)
 }
 
 func scanAuditResiduals(text string, visit func(kind, name string)) {

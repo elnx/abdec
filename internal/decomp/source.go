@@ -703,6 +703,7 @@ func buildGroup(f *abc.File, g *sourceGroup, abcName string, workers int) groupB
 		st.auditWarnings, st.auditCounts = cache.audit.result()
 		st.auditSummary = cache.audit.summarySnapshot()
 		offsetAuditWarningLines(st.auditWarnings, bodyLineOffset)
+		offsetAuditSummaryIndicatorLines(st.auditSummary, bodyLineOffset)
 		if st.unsupportedComments > st.auditCounts.UnsupportedOpcode {
 			st.auditCounts.UnsupportedOpcode = st.unsupportedComments
 		}

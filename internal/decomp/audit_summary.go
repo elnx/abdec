@@ -18,6 +18,7 @@ const (
 	maxAuditSummaryKindMethods = 10
 	maxAuditSummaryTopFiles    = 25
 	maxAuditSummaryTopMethods  = 25
+	maxAuditSummarySites       = 64
 	maxAuditSummaryNameLen     = 160
 )
 
@@ -66,11 +67,23 @@ const (
 // AuditIndicatorSummary summarizes one rendered-output indicator with bounded
 // top offenders.
 type AuditIndicatorSummary struct {
-	Kind       string             `json:"kind"`
-	Count      int                `json:"count"`
-	TopNames   []AuditNameCount   `json:"top_names,omitempty"`
-	TopFiles   []AuditNameCount   `json:"top_files,omitempty"`
-	TopMethods []AuditMethodCount `json:"top_methods,omitempty"`
+	Kind       string               `json:"kind"`
+	Count      int                  `json:"count"`
+	TopNames   []AuditNameCount     `json:"top_names,omitempty"`
+	TopFiles   []AuditNameCount     `json:"top_files,omitempty"`
+	TopMethods []AuditMethodCount   `json:"top_methods,omitempty"`
+	Sites      []AuditIndicatorSite `json:"sites,omitempty"`
+}
+
+// AuditIndicatorSite is one bounded rendered-output site for an indicator.
+// File is the generated project-relative path, Method is the rendered method
+// name, Line is the 1-based output line (zero for file-level indicators such
+// as native exports), and Name is the matched token or target.
+type AuditIndicatorSite struct {
+	File   string `json:"file"`
+	Method string `json:"method,omitempty"`
+	Line   int    `json:"line,omitempty"`
+	Name   string `json:"name,omitempty"`
 }
 
 // AuditFileIndexEntry is one compact per-file audit triage entry. The index
@@ -196,6 +209,16 @@ type auditSummaryState struct {
 	indicatorCounts  map[string]int
 	indicatorNames   map[string]map[string]int
 	indicatorMethods map[string]map[string]int
+	indicatorSites   map[string][]auditIndicatorSiteRecord
+}
+
+// auditIndicatorSiteRecord is the file-independent part of an indicator site
+// captured by one audit session. The builder attaches the file path when it
+// merges per-file states.
+type auditIndicatorSiteRecord struct {
+	method string
+	line   int
+	name   string
 }
 
 func (s *auditSummaryState) record(method, kind, detail string, origin auditWarningOrigin) {
@@ -276,6 +299,10 @@ func (s *auditSummaryState) recordResidual(method, kind, name string) {
 }
 
 func (s *auditSummaryState) recordIndicator(method, kind, name string) {
+	s.recordIndicatorAt(method, 0, kind, name)
+}
+
+func (s *auditSummaryState) recordIndicatorAt(method string, line int, kind, name string) {
 	if s == nil || kind == "" {
 		return
 	}
@@ -284,7 +311,9 @@ func (s *auditSummaryState) recordIndicator(method, kind, name string) {
 	}
 	s.indicatorCounts[kind]++
 	name = strings.TrimSpace(name)
+	siteName := ""
 	if name != "" {
+		siteName = truncateAuditSummaryName(name)
 		if s.indicatorNames == nil {
 			s.indicatorNames = map[string]map[string]int{}
 		}
@@ -293,7 +322,7 @@ func (s *auditSummaryState) recordIndicator(method, kind, name string) {
 			names = map[string]int{}
 			s.indicatorNames[kind] = names
 		}
-		names[truncateAuditSummaryName(name)]++
+		names[siteName]++
 	}
 	if method != "" {
 		if s.indicatorMethods == nil {
@@ -306,6 +335,17 @@ func (s *auditSummaryState) recordIndicator(method, kind, name string) {
 		}
 		methods[method]++
 	}
+	if line < 0 {
+		line = 0
+	}
+	if s.indicatorSites == nil {
+		s.indicatorSites = map[string][]auditIndicatorSiteRecord{}
+	}
+	s.indicatorSites[kind] = append(s.indicatorSites[kind], auditIndicatorSiteRecord{
+		method: method,
+		line:   line,
+		name:   siteName,
+	})
 }
 
 func auditSummaryName(kind, detail string) string {
@@ -444,6 +484,7 @@ type auditSummaryBuilder struct {
 	indicatorNames   map[string]map[string]int
 	indicatorFiles   map[string]map[string]int
 	indicatorMethods map[string]map[auditMethodKey]int
+	indicatorSites   map[string][]AuditIndicatorSite
 }
 
 func newAuditSummaryBuilder() *auditSummaryBuilder {
@@ -463,6 +504,7 @@ func newAuditSummaryBuilder() *auditSummaryBuilder {
 		indicatorNames:     map[string]map[string]int{},
 		indicatorFiles:     map[string]map[string]int{},
 		indicatorMethods:   map[string]map[auditMethodKey]int{},
+		indicatorSites:     map[string][]AuditIndicatorSite{},
 	}
 }
 
@@ -638,6 +680,14 @@ func (b *auditSummaryBuilder) addFile(file string, methods, irMethods int, count
 				}
 				methods[auditMethodKey{file: file, method: method}] += count
 			}
+			for _, site := range state.indicatorSites[kind] {
+				b.indicatorSites[kind] = append(b.indicatorSites[kind], AuditIndicatorSite{
+					File:   file,
+					Method: site.method,
+					Line:   site.line,
+					Name:   site.name,
+				})
+			}
 		}
 	}
 }
@@ -713,6 +763,7 @@ func (b *auditSummaryBuilder) build() *AuditSummary {
 			TopNames:   topAuditNames(b.indicatorNames[kind], maxAuditSummaryNames),
 			TopFiles:   topAuditNames(b.indicatorFiles[kind], maxAuditSummaryKindFiles),
 			TopMethods: topAuditMethods(b.indicatorMethods[kind], maxAuditSummaryKindMethods),
+			Sites:      boundedAuditIndicatorSites(b.indicatorSites[kind], maxAuditSummarySites),
 		})
 	}
 	return out
@@ -792,6 +843,54 @@ func topAuditFiles(files []AuditFileSummary, limit int) []AuditFileSummary {
 type auditIndicatorToken struct {
 	text string
 	end  int
+	line int
+}
+
+// boundedAuditIndicatorSites sorts sites by file, line, method and name and
+// keeps at most limit entries.
+func boundedAuditIndicatorSites(sites []AuditIndicatorSite, limit int) []AuditIndicatorSite {
+	if len(sites) == 0 {
+		return nil
+	}
+	out := append([]AuditIndicatorSite(nil), sites...)
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].File != out[j].File {
+			return out[i].File < out[j].File
+		}
+		if out[i].Line != out[j].Line {
+			return out[i].Line < out[j].Line
+		}
+		if out[i].Method != out[j].Method {
+			return out[i].Method < out[j].Method
+		}
+		return out[i].Name < out[j].Name
+	})
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out
+}
+
+// boundedAuditIndicatorSiteRecords bounds one file's captured sites in the
+// same per-file order used by the global sort so the global top-N is exact.
+func boundedAuditIndicatorSiteRecords(sites []auditIndicatorSiteRecord, limit int) []auditIndicatorSiteRecord {
+	if len(sites) == 0 {
+		return nil
+	}
+	out := append([]auditIndicatorSiteRecord(nil), sites...)
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].line != out[j].line {
+			return out[i].line < out[j].line
+		}
+		if out[i].method != out[j].method {
+			return out[i].method < out[j].method
+		}
+		return out[i].name < out[j].name
+	})
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out
 }
 
 // scanIndicatorText detects conservative high-value audit indicators in final
@@ -799,13 +898,17 @@ type auditIndicatorToken struct {
 // literals cannot create false call sites. The only string read intentionally
 // is the target of dynamic `import("...")`, which becomes a stable top_name.
 func (s *auditSession) scanIndicatorText(method, text string) {
+	s.scanIndicatorTextAt(method, text, 1)
+}
+
+func (s *auditSession) scanIndicatorTextAt(method, text string, baseLine int) {
 	if s == nil || text == "" {
 		return
 	}
-	tokens := scanAuditIndicatorTokens(text)
-	record := func(kind, name string) {
-		s.summary.recordIndicator(method, kind, name)
+	if baseLine <= 0 {
+		baseLine = 1
 	}
+	tokens := scanAuditIndicatorTokens(text)
 	var scope *auditScope
 	if s.scope != nil {
 		scope = s.scope
@@ -813,6 +916,10 @@ func (s *auditSession) scanIndicatorText(method, text string) {
 	for i, tok := range tokens {
 		if !isAuditIdent(tok.text) {
 			continue
+		}
+		line := baseLine + tok.line - 1
+		record := func(kind, name string) {
+			s.summary.recordIndicatorAt(method, line, kind, name)
 		}
 		next := ""
 		if i+1 < len(tokens) {
@@ -891,10 +998,14 @@ func (s *auditSession) scanIndicatorText(method, text string) {
 func scanAuditIndicatorTokens(text string) []auditIndicatorToken {
 	out := make([]auditIndicatorToken, 0, len(text)/8)
 	i := 0
+	line := 1
 	for i < len(text) {
 		c := text[i]
 		switch {
 		case c == ' ' || c == '\t' || c == '\r' || c == '\n':
+			if c == '\n' {
+				line++
+			}
 			i++
 		case c == '/' && i+1 < len(text) && text[i+1] == '/':
 			i += 2
@@ -904,6 +1015,9 @@ func scanAuditIndicatorTokens(text string) []auditIndicatorToken {
 		case c == '/' && i+1 < len(text) && text[i+1] == '*':
 			i += 2
 			for i+1 < len(text) && !(text[i] == '*' && text[i+1] == '/') {
+				if text[i] == '\n' {
+					line++
+				}
 				i++
 			}
 			if i+1 < len(text) {
@@ -912,7 +1026,9 @@ func scanAuditIndicatorTokens(text string) []auditIndicatorToken {
 				i = len(text)
 			}
 		case c == '\'' || c == '"' || c == '`':
+			start := i
 			i = skipAuditQuoted(text, i)
+			line += strings.Count(text[start:i], "\n")
 		case isIdentByte(c):
 			start := i
 			for i < len(text) && isIdentByte(text[i]) {
@@ -922,10 +1038,10 @@ func scanAuditIndicatorTokens(text string) []auditIndicatorToken {
 			if tok[0] >= '0' && tok[0] <= '9' {
 				continue
 			}
-			out = append(out, auditIndicatorToken{text: tok, end: i})
+			out = append(out, auditIndicatorToken{text: tok, end: i, line: line})
 		default:
 			if c == '.' || c == '(' {
-				out = append(out, auditIndicatorToken{text: string(c), end: i + 1})
+				out = append(out, auditIndicatorToken{text: string(c), end: i + 1, line: line})
 			}
 			i++
 		}
@@ -1044,11 +1160,30 @@ func isAuditCryptoMethodName(name string) bool {
 	return false
 }
 
+// offsetAuditSummaryIndicatorLines shifts positive indicator site lines by
+// offset to match the final generated file, leaving file-level sites (line 0)
+// unchanged.
+func offsetAuditSummaryIndicatorLines(summary *auditSummaryState, offset int) {
+	if summary == nil || offset <= 0 {
+		return
+	}
+	for _, sites := range summary.indicatorSites {
+		for i := range sites {
+			if sites[i].line > 0 {
+				sites[i].line += offset
+			}
+		}
+	}
+}
+
 // summarySnapshot returns the session accumulator for aggregation. The
 // session is finalized before this is called and is never mutated afterwards.
 func (s *auditSession) summarySnapshot() *auditSummaryState {
 	if s == nil {
 		return nil
+	}
+	for kind, sites := range s.summary.indicatorSites {
+		s.summary.indicatorSites[kind] = boundedAuditIndicatorSiteRecords(sites, maxAuditSummarySites)
 	}
 	return &s.summary
 }

@@ -2,6 +2,7 @@ package decomp
 
 import (
 	"fmt"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -366,5 +367,241 @@ func TestAuditWarningDetailNeverEmpty(t *testing.T) {
 	if summary == nil || len(summary.Kinds) != 1 || len(summary.Kinds[0].TopNames) != 1 ||
 		summary.Kinds[0].TopNames[0].Name == "" {
 		t.Fatalf("summary lost name evidence: %+v", summary)
+	}
+}
+
+func TestAuditIndicatorSitesLinesAcrossRenderedAndMethodScans(t *testing.T) {
+	scopeA := &auditScope{
+		names:       map[string]bool{"fs": true, "napi": true},
+		moduleSinks: map[string]string{"fs": auditSinkFile},
+		nativeDirect: map[string]string{
+			"napi": "libfoo.so:doThing",
+		},
+		nativeImports: []NativeImport{{
+			Local:   "napi",
+			Import:  "doThing",
+			Request: "libfoo.so",
+			Used:    []string{"doThing"},
+		}},
+	}
+	sessionA := newAuditSession("entry/src/main/ets/A.ets", scopeA)
+	sessionA.auditRenderedTextAt("build", strings.Join([]string{
+		`  build() {`,
+		`    fs.openSync("a");`,
+		`    // fs.closeSync("not a call")`,
+		`    const s = "fs.unlinkSync()";`,
+		"    const t = `tmp",
+		`fs.unlinkSync();` + "`;",
+		`    /* fs.rmdirSync();`,
+		`       fs.mkdirSync(); */`,
+		`    eval("x");`,
+		`    napi();`,
+		`  }`,
+	}, "\n"), 20)
+
+	scopeB := &auditScope{
+		names:       map[string]bool{"fs": true},
+		moduleSinks: map[string]string{"fs": auditSinkFile},
+	}
+	methodB := &abc.Method{
+		Name:      "probe",
+		DebugInfo: &abc.DebugInfo{SourceFile: "probe.ts", LineStart: 3},
+	}
+	sessionB := newAuditSession("entry/src/main/ets/B.ets", scopeB)
+	sessionB.auditMethod(methodB, auditMethodInput{
+		stmts: []Stmt{
+			&ExprStmt{Value: &Call{Callee: &Prop{Obj: varExpr("fs"), Name: "writeSync"}}},
+			&ExprStmt{Value: &Call{Callee: varExpr("eval")}},
+		},
+		argBinds: []string{"a0"},
+		locals:   []string{"$t0"},
+		line:     10,
+	})
+
+	_, countsA := sessionA.result()
+	_, countsB := sessionB.result()
+	builder := newAuditSummaryBuilder()
+	// Files are added out of order to verify global file ordering.
+	builder.addFile("entry/src/main/ets/B.ets", 1, 1, countsB, sessionB.summarySnapshot())
+	builder.addFile("entry/src/main/ets/A.ets", 1, 1, countsA, sessionA.summarySnapshot())
+	summary := builder.build()
+	if summary == nil {
+		t.Fatal("missing summary")
+	}
+	byKind := map[string]AuditIndicatorSummary{}
+	for _, ind := range summary.Indicators {
+		byKind[ind.Kind] = ind
+	}
+	wantSites := map[string][]AuditIndicatorSite{
+		AuditIndicatorNativeExport: {
+			{File: "entry/src/main/ets/A.ets", Name: "libfoo.so:doThing"},
+		},
+		AuditIndicatorNativeCall: {
+			{File: "entry/src/main/ets/A.ets", Method: "build", Line: 29, Name: "libfoo.so:doThing"},
+		},
+		AuditIndicatorFileSink: {
+			{File: "entry/src/main/ets/A.ets", Method: "build", Line: 21, Name: "openSync"},
+			{File: "entry/src/main/ets/B.ets", Method: "probe", Line: 13, Name: "writeSync"},
+		},
+		AuditIndicatorDynamicCode: {
+			{File: "entry/src/main/ets/A.ets", Method: "build", Line: 28, Name: "eval"},
+			{File: "entry/src/main/ets/B.ets", Method: "probe", Line: 14, Name: "eval"},
+		},
+	}
+	for kind, want := range wantSites {
+		ind, ok := byKind[kind]
+		if !ok {
+			t.Fatalf("missing indicator %s (all=%+v)", kind, summary.Indicators)
+		}
+		if !reflect.DeepEqual(ind.Sites, want) {
+			t.Fatalf("%s sites = %+v, want %+v", kind, ind.Sites, want)
+		}
+	}
+	if got := byKind[AuditIndicatorDynamicCode].Count; got != 2 {
+		t.Fatalf("dynamic_code count = %d, want 2", got)
+	}
+}
+
+func TestAuditIndicatorSitesSortingBoundsAndDeterminism(t *testing.T) {
+	fileA := newAuditSession("entry/src/main/ets/A.ets", nil)
+	// Deliberately insert sites out of sorted order.
+	fileA.summary.recordIndicatorAt("m2", 5, AuditIndicatorDynamicCode, "eval")
+	fileA.summary.recordIndicatorAt("m1", 5, AuditIndicatorDynamicCode, "Function")
+	fileA.summary.recordIndicatorAt("m1", 5, AuditIndicatorDynamicCode, "eval")
+	fileA.summary.recordIndicatorAt("m0", 2, AuditIndicatorDynamicCode, "eval")
+
+	fileB := newAuditSession("entry/src/main/ets/B.ets", nil)
+	fileB.summary.recordIndicatorAt("other", 3, AuditIndicatorDynamicCode, "Function")
+	fileB.summary.recordIndicatorAt("other", 1, AuditIndicatorDynamicCode, "eval")
+
+	_, countsA := fileA.result()
+	_, countsB := fileB.result()
+	build := func(order ...string) *AuditSummary {
+		b := newAuditSummaryBuilder()
+		for _, f := range order {
+			switch f {
+			case "A":
+				b.addFile("entry/src/main/ets/A.ets", 1, 1, countsA, fileA.summarySnapshot())
+			case "B":
+				b.addFile("entry/src/main/ets/B.ets", 1, 1, countsB, fileB.summarySnapshot())
+			}
+		}
+		return b.build()
+	}
+	summary := build("B", "A")
+	if summary == nil || len(summary.Indicators) != 1 {
+		t.Fatalf("summary = %+v", summary)
+	}
+	want := []AuditIndicatorSite{
+		{File: "entry/src/main/ets/A.ets", Method: "m0", Line: 2, Name: "eval"},
+		{File: "entry/src/main/ets/A.ets", Method: "m1", Line: 5, Name: "Function"},
+		{File: "entry/src/main/ets/A.ets", Method: "m1", Line: 5, Name: "eval"},
+		{File: "entry/src/main/ets/A.ets", Method: "m2", Line: 5, Name: "eval"},
+		{File: "entry/src/main/ets/B.ets", Method: "other", Line: 1, Name: "eval"},
+		{File: "entry/src/main/ets/B.ets", Method: "other", Line: 3, Name: "Function"},
+	}
+	ind := summary.Indicators[0]
+	if !reflect.DeepEqual(ind.Sites, want) {
+		t.Fatalf("sites = %+v, want %+v", ind.Sites, want)
+	}
+	if other := build("A", "B"); !reflect.DeepEqual(summary, other) {
+		t.Fatalf("indicator sites depend on file order:\n%+v\n%+v", summary, other)
+	}
+
+	boundedA := newAuditSession("entry/src/main/ets/A.ets", nil)
+	for i := range maxAuditSummarySites + 7 {
+		boundedA.summary.recordIndicatorAt("m", maxAuditSummarySites+7-i, AuditIndicatorDynamicCode, "call")
+	}
+	boundedB := newAuditSession("entry/src/main/ets/B.ets", nil)
+	for i := range 5 {
+		boundedB.summary.recordIndicatorAt("m", i+1, AuditIndicatorDynamicCode, "later")
+	}
+	_, boundedCountsA := boundedA.result()
+	_, boundedCountsB := boundedB.result()
+	boundedBuilder := newAuditSummaryBuilder()
+	boundedBuilder.addFile("entry/src/main/ets/B.ets", 1, 1, boundedCountsB, boundedB.summarySnapshot())
+	boundedBuilder.addFile("entry/src/main/ets/A.ets", 1, 1, boundedCountsA, boundedA.summarySnapshot())
+	bounded := boundedBuilder.build()
+	if bounded == nil || len(bounded.Indicators) != 1 {
+		t.Fatalf("bounded summary = %+v", bounded)
+	}
+	boundedInd := bounded.Indicators[0]
+	if boundedInd.Count != maxAuditSummarySites+12 {
+		t.Fatalf("bounded count = %d, want %d", boundedInd.Count, maxAuditSummarySites+12)
+	}
+	if len(boundedInd.Sites) != maxAuditSummarySites {
+		t.Fatalf("sites len = %d, want %d", len(boundedInd.Sites), maxAuditSummarySites)
+	}
+	for i, site := range boundedInd.Sites {
+		if site.File != "entry/src/main/ets/A.ets" || site.Line != i+1 || site.Name != "call" {
+			t.Fatalf("bounded site[%d] = %+v", i, site)
+		}
+	}
+}
+
+func TestOffsetAuditSummaryIndicatorLines(t *testing.T) {
+	s := newAuditSession("entry/src/main/ets/Test.ets", nil)
+	s.summary.recordIndicatorAt("probe", 3, AuditIndicatorDynamicCode, "eval")
+	s.summary.recordIndicator("", AuditIndicatorNativeExport, "libfoo.so:doThing")
+	snap := s.summarySnapshot()
+	offsetAuditSummaryIndicatorLines(snap, 7)
+	builder := newAuditSummaryBuilder()
+	builder.addFile("entry/src/main/ets/Test.ets", 1, 1, AuditWarningCounts{}, snap)
+	summary := builder.build()
+	if summary == nil || len(summary.Indicators) != 2 {
+		t.Fatalf("summary = %+v", summary)
+	}
+	byKind := map[string]AuditIndicatorSummary{}
+	for _, ind := range summary.Indicators {
+		byKind[ind.Kind] = ind
+	}
+	wantDynamic := []AuditIndicatorSite{
+		{File: "entry/src/main/ets/Test.ets", Method: "probe", Line: 10, Name: "eval"},
+	}
+	if got := byKind[AuditIndicatorDynamicCode].Sites; !reflect.DeepEqual(got, wantDynamic) {
+		t.Fatalf("dynamic sites = %+v, want %+v", got, wantDynamic)
+	}
+	wantExport := []AuditIndicatorSite{
+		{File: "entry/src/main/ets/Test.ets", Name: "libfoo.so:doThing"},
+	}
+	if got := byKind[AuditIndicatorNativeExport].Sites; !reflect.DeepEqual(got, wantExport) {
+		t.Fatalf("export sites = %+v, want %+v", got, wantExport)
+	}
+}
+
+func TestAuditIndicatorSiteLinesMatchFinalOutput(t *testing.T) {
+	data, err := os.ReadFile("../../testdata/opcodes_value.abc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := abc.Open(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, stats, _ := BuildProjectWithWorkers(f, "opcodes_value.abc", "entry", 1)
+	if stats.AuditSummary == nil {
+		t.Fatal("missing audit summary")
+	}
+	linesByFile := map[string][]string{}
+	for _, sf := range files {
+		linesByFile[sf.Path] = strings.Split(string(sf.Content), "\n")
+	}
+	var dyn *AuditIndicatorSummary
+	for i := range stats.AuditSummary.Indicators {
+		if stats.AuditSummary.Indicators[i].Kind == AuditIndicatorDynamicImport {
+			dyn = &stats.AuditSummary.Indicators[i]
+		}
+	}
+	if dyn == nil || len(dyn.Sites) == 0 {
+		t.Fatalf("fixture produced no dynamic_import sites: %+v", stats.AuditSummary.Indicators)
+	}
+	for _, site := range dyn.Sites {
+		lines := linesByFile[site.File]
+		if site.Line <= 0 || site.Line > len(lines) {
+			t.Fatalf("site %+v line outside %s (%d lines)", site, site.File, len(lines))
+		}
+		if !strings.Contains(lines[site.Line-1], "import(") {
+			t.Fatalf("site %+v line = %q, want import call", site, lines[site.Line-1])
+		}
 	}
 }
