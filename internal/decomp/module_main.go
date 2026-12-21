@@ -1453,7 +1453,7 @@ func (ctx *moduleMainContext) enumInitCall(e Expr) bool {
 	}
 	if len(call.Args) == 1 {
 		arg, ok := call.Args[0].(*Var)
-		if !ok || !moduleTempName(arg.Name) {
+		if !ok || (arg.Name != callee.Name && !moduleTempName(arg.Name)) {
 			return false
 		}
 	}
@@ -1494,10 +1494,14 @@ func (ctx *moduleMainContext) enumInitBranch(stmts []Stmt, enumName string) bool
 					return false
 				}
 			}
+		case *ExprStmt:
+			if !ctx.enumInitCall(x.Value) {
+				return false
+			}
 		case *Assign:
 			switch t := x.Target.(type) {
 			case *Var:
-				if !moduleTempName(t.Name) {
+				if t.Name != enumName && !moduleTempName(t.Name) {
 					return false
 				}
 				switch v := x.Value.(type) {
