@@ -95,6 +95,12 @@ func foldAccDiamondList(stmts []Stmt, uses, stores map[string]int, raw string, c
 	}
 	out := make([]Stmt, 0, len(stmts))
 	for i := 0; i < len(stmts); {
+		if repl, consumed, ok := foldAccPushdownAt(stmts, i, uses, stores, raw); ok {
+			*changed = true
+			out = append(out, repl...)
+			i += consumed
+			continue
+		}
 		if i+1 < len(stmts) {
 			if d, ok := stmts[i].(*If); ok {
 				if repl, consumed, ok := foldAccDiamondAt(d, stmts, i, uses, stores, raw); ok {
@@ -122,6 +128,178 @@ func foldAccDiamondList(stmts []Stmt, uses, stores map[string]int, raw string, c
 		i++
 	}
 	return out
+}
+
+// foldAccPushdownAt folds the default-initializer accumulator diamond whose
+// false arm performs work before storing the accumulator:
+//
+//	let $acc;
+//	if (cond) { $acc = thenVal; }
+//	else { pre...; $acc = elseVal; }
+//	use($acc)
+//
+// The single-use consumer is pushed into both arms in place of the accumulator
+// store, giving
+//
+//	if (cond) { use(thenVal); }
+//	else { pre...; use(elseVal); }
+//
+// Evaluation order, the number of property reads, and every allocation in the
+// arms are preserved. The consumer shape is restricted to positions whose
+// leading evaluation is inert (a simple variable callee, return/throw value, or
+// bare-variable assignment), so no expression is moved across a side effect. A
+// leading pure coercion statement left by condition materialization may sit
+// between the declaration and the if; it is kept and later removed by
+// dropNoOpExprs.
+func foldAccPushdownAt(stmts []Stmt, i int, uses, stores map[string]int, raw string) ([]Stmt, int, bool) {
+	if i >= len(stmts) {
+		return nil, 0, false
+	}
+	start := i
+	decl := ""
+	idx := i
+	if l, ok := stmts[idx].(*Let); ok && l.Value == nil &&
+		strings.HasPrefix(l.Name, "$acc") && l.Name != "" {
+		decl = l.Name
+		idx++
+	}
+	var pre []Stmt
+	for idx < len(stmts) {
+		es, ok := stmts[idx].(*ExprStmt)
+		if !ok || !dropStandaloneExpr(es.Value) {
+			break
+		}
+		pre = append(pre, es)
+		idx++
+	}
+	if idx+1 >= len(stmts) {
+		return nil, 0, false
+	}
+	d, ok := stmts[idx].(*If)
+	if !ok || d.Cond == nil {
+		return nil, 0, false
+	}
+	// Handle the false-arm prelude shape; bare two-arm diamonds and
+	// then-arm preludes stay with the conservative folds below.
+	if len(d.Then) != 1 || len(d.Else) < 2 {
+		return nil, 0, false
+	}
+	thenName, thenPre, thenVal, ok := splitArmAccStore(d.Then)
+	if !ok {
+		return nil, 0, false
+	}
+	elseName, elsePre, elseVal, ok := splitArmAccStore(d.Else)
+	if !ok || thenName != elseName || !strings.HasPrefix(thenName, "$acc") {
+		return nil, 0, false
+	}
+	name := thenName
+	if decl != "" && decl != name {
+		return nil, 0, false
+	}
+	if mentionsIdent(raw, name) || uses[name] != 1 || stores[name] != 2 {
+		return nil, 0, false
+	}
+	if optExprUses(d.Cond, name) > 0 || optExprUses(thenVal, name) > 0 || optExprUses(elseVal, name) > 0 {
+		return nil, 0, false
+	}
+	for _, group := range [][]Stmt{pre, thenPre, elsePre} {
+		for _, s := range group {
+			if optStmtUses(s, name) > 0 {
+				return nil, 0, false
+			}
+		}
+	}
+	useIdx := idx + 1
+	use := stmts[useIdx]
+	if optStmtUses(use, name) != 1 {
+		return nil, 0, false
+	}
+	useThen, ok := pushAccUseStmt(use, name, thenVal)
+	if !ok {
+		return nil, 0, false
+	}
+	useElse, ok := pushAccUseStmt(use, name, elseVal)
+	if !ok {
+		return nil, 0, false
+	}
+	thenBody := make([]Stmt, 0, len(thenPre)+1)
+	thenBody = append(thenBody, thenPre...)
+	thenBody = append(thenBody, useThen)
+	elseBody := make([]Stmt, 0, len(elsePre)+1)
+	elseBody = append(elseBody, elsePre...)
+	elseBody = append(elseBody, useElse)
+	repl := make([]Stmt, 0, len(pre)+1)
+	repl = append(repl, pre...)
+	repl = append(repl, &If{Cond: d.Cond, Then: thenBody, Else: elseBody})
+	uses[name] = 0
+	stores[name] = 0
+	return repl, useIdx - start + 1, true
+}
+
+// splitArmAccStore splits an arm into its leading statements and the final
+// accumulator assignment.
+func splitArmAccStore(arm []Stmt) (string, []Stmt, Expr, bool) {
+	if len(arm) == 0 {
+		return "", nil, nil, false
+	}
+	a, ok := arm[len(arm)-1].(*Assign)
+	if !ok || a.Value == nil {
+		return "", nil, nil, false
+	}
+	v, ok := a.Target.(*Var)
+	if !ok || v.Name == "" {
+		return "", nil, nil, false
+	}
+	return v.Name, arm[:len(arm)-1], a.Value, true
+}
+
+// pushAccUseStmt substitutes value for the single leading read of name in a
+// bag of consumer shapes where evaluating the value at the read position is
+// equivalent to evaluating it in the preceding arm. Simple variable callees and
+// bare-variable targets have no observable evaluation before the value.
+func pushAccUseStmt(use Stmt, name string, value Expr) (Stmt, bool) {
+	switch x := use.(type) {
+	case *ExprStmt:
+		call, ok := x.Value.(*Call)
+		if !ok {
+			return nil, false
+		}
+		callee, ok := call.Callee.(*Var)
+		if !ok || callee.Name == "" || len(call.Args) != 1 {
+			return nil, false
+		}
+		arg, ok := call.Args[0].(*Var)
+		if !ok || arg.Name != name {
+			return nil, false
+		}
+		return &ExprStmt{Value: &Call{
+			Callee: &Var{Name: callee.Name},
+			Args:   []Expr{value},
+		}}, true
+	case *Return:
+		v, ok := x.Value.(*Var)
+		if !ok || v.Name != name {
+			return nil, false
+		}
+		return &Return{Value: value}, true
+	case *Throw:
+		v, ok := x.Value.(*Var)
+		if !ok || v.Name != name {
+			return nil, false
+		}
+		return &Throw{Value: value}, true
+	case *Assign:
+		target, ok := x.Target.(*Var)
+		if !ok || target.Name == "" {
+			return nil, false
+		}
+		v, ok := x.Value.(*Var)
+		if !ok || v.Name != name {
+			return nil, false
+		}
+		return &Assign{Target: &Var{Name: target.Name}, Value: value}, true
+	}
+	return nil, false
 }
 
 // foldAccDiamondAt rewrites a bare diamond (no preceding declaration).

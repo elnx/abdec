@@ -25,7 +25,7 @@ func dropStandaloneExpr(e Expr) bool {
 		}
 	case *Un:
 		switch strings.TrimSpace(x.Op) {
-		case "!", "typeof":
+		case "!", "!!", "typeof":
 			if pureReadExpr(x.X) {
 				return true
 			}

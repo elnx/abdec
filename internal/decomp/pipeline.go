@@ -25,9 +25,9 @@ var methodPostPasses = []methodPass{
 		return d.recoverForOfStmts(d.stmts)
 	}},
 	{name: "resolveLexAliases", run: func(d *dctx) []Stmt { return resolveLexAliases(d) }},
-	{name: "foldObjectLiterals", run: func(d *dctx) []Stmt { return foldObjectLiteralStores(d.stmts) }},
+	{name: "foldObjectLiterals", run: func(d *dctx) []Stmt { return foldContainerStores(d.stmts) }},
 	{name: "cleanup", run: func(d *dctx) []Stmt { return cleanup(d.stmts) }},
-	{name: "foldObjectLiteralsPostCleanup", run: func(d *dctx) []Stmt { return foldObjectLiteralStores(d.stmts) }},
+	{name: "foldObjectLiteralsPostCleanup", run: func(d *dctx) []Stmt { return foldContainerStores(d.stmts) }},
 	{name: "recoverShortCircuit", run: func(d *dctx) []Stmt { return d.recoverShortCircuit(d.stmts) }},
 	{name: "foldBranchValues", run: func(d *dctx) []Stmt { return foldBranchValues(d.stmts) }},
 	{name: "foldOrderedAccDiamonds", run: func(d *dctx) []Stmt { return foldOrderedAccDiamonds(d.stmts) }},
@@ -38,7 +38,7 @@ var methodPostPasses = []methodPass{
 	{name: "foldAccDiamonds", run: func(d *dctx) []Stmt { return foldAccDiamonds(d.stmts) }},
 	{name: "dropDeadLocalStores", run: func(d *dctx) []Stmt { return dropDeadLocalStores(d.stmts, d.decls) }},
 	{name: "dropNoOpExprs", run: func(d *dctx) []Stmt { return dropNoOpExprs(d.stmts) }},
-	{name: "foldObjectLiteralsLate", run: func(d *dctx) []Stmt { return foldObjectLiteralStores(d.stmts) }},
+	{name: "foldObjectLiteralsLate", run: func(d *dctx) []Stmt { return foldContainerStores(d.stmts) }},
 	{name: "pruneUnusedSuspensions", run: func(d *dctx) []Stmt { return pruneUnusedResumeLets(d.stmts) }},
 	{name: "recoverArkUIBuilderChains", run: func(d *dctx) []Stmt { return recoverArkUIBuilderChains(d.stmts) }},
 	{name: "hoistEscapingLets", run: func(d *dctx) []Stmt {

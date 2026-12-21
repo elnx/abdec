@@ -15,7 +15,9 @@ package decomp
 //     live after the try, because an exception can skip an overwriting store;
 //   - loops solve a monotone liveness fixed point, so a store is dropped only
 //     when the value is dead on the next iteration, on every exit and on the
-//     loop condition.
+//     loop condition;
+//   - switch cases are walked in source order with fallthrough, break targets
+//     after the switch, and continue targets the enclosing loop.
 //
 // A dead pure store is removed. A dead effectful store keeps its value as an
 // expression statement at the same position, preserving evaluation order and
@@ -565,17 +567,38 @@ func (a *deadStoreAnalyzer) liveInStmt(s Stmt, live liveSet, ctx deadFlowCtx) li
 	case *ForOf:
 		return a.forOfLiveIn(x, live, ctx)
 	case *Switch:
-		out := cloneLiveSet(live)
-		a.addExprReads(x.Discriminant, out)
-		for i := range x.Cases {
-			a.addExprReads(x.Cases[i].Value, out)
-			a.addAllReadsStmts(x.Cases[i].Body, out)
-		}
+		out, _ := a.switchLiveIn(x, live, ctx)
 		return out
 	case *Try:
 		return a.tryLiveIn(x, live, ctx)
 	}
 	return cloneLiveSet(live)
+}
+
+// switchLiveIn computes the live-in set of a switch statement and the live-in
+// set of every case body. Case bodies execute in source order and fall through
+// into the next case body when they complete normally, so both liveness and
+// elimination walk cases backwards. Case labels are evaluated in order until
+// one matches, so every case value read is conservatively live at entry; a
+// switch without a default can also fall through to after the switch, so the
+// outgoing set is included.
+func (a *deadStoreAnalyzer) switchLiveIn(x *Switch, liveOut liveSet, ctx deadFlowCtx) (liveSet, []liveSet) {
+	caseCtx := ctx
+	caseCtx.breakLive = cloneLiveSet(liveOut)
+	caseIn := make([]liveSet, len(x.Cases))
+	nextOut := cloneLiveSet(liveOut)
+	for i := len(x.Cases) - 1; i >= 0; i-- {
+		in := a.liveInList(x.Cases[i].Body, nextOut, caseCtx)
+		caseIn[i] = in
+		nextOut = cloneLiveSet(in)
+	}
+	before := cloneLiveSet(liveOut)
+	a.addExprReads(x.Discriminant, before)
+	for i := range x.Cases {
+		a.addExprReads(x.Cases[i].Value, before)
+		unionLiveInto(before, caseIn[i])
+	}
+	return before, caseIn
 }
 
 func (a *deadStoreAnalyzer) liveInList(stmts []Stmt, liveOut liveSet, ctx deadFlowCtx) liveSet {
@@ -738,9 +761,7 @@ func (a *deadStoreAnalyzer) eliminateStmt(s Stmt, live liveSet, ctx deadFlowCtx)
 		bodyIn := a.liveInList(x.Body, header, bodyCtx)
 		return []Stmt{x}, unionLiveSets(iterReads, live, bodyIn)
 	case *Switch:
-		// Switch fallthrough is not modeled; keep stores inside it and use a
-		// conservative read summary for statements before it.
-		return []Stmt{s}, a.liveInStmt(s, live, ctx)
+		return a.eliminateSwitch(x, live, ctx)
 	case *Try:
 		return a.eliminateTry(x, live, ctx)
 	default:
@@ -820,6 +841,29 @@ func (a *deadStoreAnalyzer) eliminateStore(s Stmt, name string, value Expr, typ 
 	delete(out, name)
 	a.addExprReads(value, out)
 	return []Stmt{s}, out
+}
+
+// eliminateSwitch eliminates dead stores inside the switch cases while
+// preserving source-order fallthrough. A break inside a case targets the
+// statement after the switch, and continue keeps the enclosing loop target.
+func (a *deadStoreAnalyzer) eliminateSwitch(x *Switch, liveOut liveSet, ctx deadFlowCtx) ([]Stmt, liveSet) {
+	caseCtx := ctx
+	caseCtx.breakLive = cloneLiveSet(liveOut)
+	caseIn := make([]liveSet, len(x.Cases))
+	nextOut := cloneLiveSet(liveOut)
+	for i := len(x.Cases) - 1; i >= 0; i-- {
+		repl, before := a.eliminateList(x.Cases[i].Body, nextOut, caseCtx)
+		x.Cases[i].Body = repl
+		caseIn[i] = before
+		nextOut = cloneLiveSet(before)
+	}
+	before := cloneLiveSet(liveOut)
+	a.addExprReads(x.Discriminant, before)
+	for i := range x.Cases {
+		a.addExprReads(x.Cases[i].Value, before)
+		unionLiveInto(before, caseIn[i])
+	}
+	return []Stmt{x}, before
 }
 
 func (a *deadStoreAnalyzer) eliminateTry(x *Try, live liveSet, ctx deadFlowCtx) ([]Stmt, liveSet) {
