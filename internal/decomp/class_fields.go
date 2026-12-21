@@ -78,6 +78,24 @@ func (p *classFieldPlan) setInit(f *classField, init, typ string) {
 	}
 }
 
+func (p *classFieldPlan) remove(name string) {
+	if p == nil || name == "" {
+		return
+	}
+	if _, ok := p.byName[name]; !ok {
+		return
+	}
+	delete(p.byName, name)
+	out := p.fields[:0]
+	for _, f := range p.fields {
+		if f != nil && f.name == name {
+			continue
+		}
+		out = append(out, f)
+	}
+	p.fields = out
+}
+
 var scaffoldCompilerFields = map[string]bool{
 	"pkgName":               true,
 	"isCommonjs":            true,
@@ -168,10 +186,10 @@ func methodStaticMarker(m *abc.Method) bool {
 	return rest[j] == '<'
 }
 
-// normalizeMethodStmts produces the source-level statement view of a cached
-// method (receiver aliases dropped, receiver/parameter renames applied) without
-// mutating the cached Result.
-func normalizeMethodStmts(f *abc.File, m *abc.Method, cache *methodCache, e *methodEntry, w bodyRewrite) []Stmt {
+// normalizeMethodStmtsBase produces the source-level statement view of a
+// cached method (receiver aliases dropped, receiver/parameter renames applied)
+// without mutating the cached Result or applying class-state rewrites.
+func normalizeMethodStmtsBase(f *abc.File, m *abc.Method, cache *methodCache, e *methodEntry, w bodyRewrite) []Stmt {
 	if e == nil || e.res == nil {
 		return nil
 	}
@@ -181,7 +199,19 @@ func normalizeMethodStmts(f *abc.File, m *abc.Method, cache *methodCache, e *met
 	}
 	stmts = renameStmts(stmts, w.renames)
 	mt := methodTypesForEntry(f, m, e)
-	stmts = applyRewrittenCasts(f, m, stmts, mt, w.renames)
+	return applyRewrittenCasts(f, m, stmts, mt, w.renames)
+}
+
+// normalizeMethodStmts produces the source-level statement view of a cached
+// method and applies any recovered ArkUI V1 state-field rewrites for it.
+func normalizeMethodStmts(f *abc.File, m *abc.Method, cache *methodCache, e *methodEntry, w bodyRewrite) []Stmt {
+	stmts := normalizeMethodStmtsBase(f, m, cache, e, w)
+	if stmts == nil {
+		return nil
+	}
+	if plan := arkuiStatePlanForMethod(cache, m); plan != nil {
+		stmts = plan.rewriteMethodStmts(m, stmts)
+	}
 	return stmts
 }
 
@@ -208,9 +238,13 @@ func buildClassFieldPlan(f *abc.File, c *abc.Class, cache *methodCache, names me
 	if len(names.byPtr) == 0 {
 		names = classMethodNamesCached(f, c)
 	}
+	statePlan := buildArkuiStatePlan(f, c, cache, names)
 	// Field metadata first: it carries source types and access modifiers.
 	for _, fl := range c.Fields {
 		if fl == nil {
+			continue
+		}
+		if statePlan.skipBackingField(fl.Name) {
 			continue
 		}
 		field := plan.add(fl.Name, cleanFieldType(fl.TypeText), fl.AccessFlags)
@@ -221,6 +255,9 @@ func buildClassFieldPlan(f *abc.File, c *abc.Class, cache *methodCache, names me
 			}
 		}
 	}
+	// Recovered ArkUI V1 state fields carry their source-level name, type,
+	// initializer and inferred decorator.
+	statePlan.applyFields(plan)
 	// Static initializers provide static field declarations and initializers.
 	enumMembers := moduleEnumMembersForClass(f, cache, c)
 	for _, m := range c.Methods {
@@ -229,6 +266,9 @@ func buildClassFieldPlan(f *abc.File, c *abc.Class, cache *methodCache, names me
 		}
 		res := analyzeStaticInitializer(f, c, m, cache, names, c.Name, enumMembers)
 		for _, a := range res.assigns {
+			if statePlan.skipBackingField(a.name) {
+				continue
+			}
 			field := plan.add(a.name, a.typ, accessStatic)
 			if res.pure {
 				plan.setInit(field, a.init, a.typ)
@@ -240,6 +280,9 @@ func buildClassFieldPlan(f *abc.File, c *abc.Class, cache *methodCache, names me
 			}
 		}
 		for _, name := range res.fields {
+			if statePlan.skipBackingField(name) {
+				continue
+			}
 			plan.add(name, "any", accessStatic)
 		}
 		// When the static initializer is not fully representable, the
@@ -273,6 +316,9 @@ func buildClassFieldPlan(f *abc.File, c *abc.Class, cache *methodCache, names me
 		stmts, _ = normalizeConstructorReceiverCells(stmts)
 		typeOf := methodFieldTypeResolver(f, m, cache)
 		collectFieldAssignments(stmts, func(name string, value Expr, static bool) {
+			if statePlan.skipBackingField(name) {
+				return
+			}
 			flags := uint32(0)
 			if static {
 				flags = accessStatic
@@ -294,6 +340,9 @@ func buildClassFieldPlan(f *abc.File, c *abc.Class, cache *methodCache, names me
 		staticMethod := methodStaticMarker(m)
 		typeOf := methodFieldTypeResolver(f, m, cache)
 		collectFieldAssignments(stmts, func(name string, value Expr, static bool) {
+			if statePlan.skipBackingField(name) {
+				return
+			}
 			if staticMethod {
 				static = true
 			}
@@ -309,6 +358,12 @@ func buildClassFieldPlan(f *abc.File, c *abc.Class, cache *methodCache, names me
 	if capturePlan := nestedPlanForClass(cache, c); capturePlan != nil {
 		for _, cf := range capturePlan.fields {
 			plan.add(cf.field, cf.typ, accessPrivate)
+		}
+	}
+	statePlan.pruneBackingFields(plan)
+	for m := range statePlan.skip {
+		if m != nil {
+			plan.consumed[m] = true
 		}
 	}
 	return plan

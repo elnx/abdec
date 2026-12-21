@@ -219,6 +219,21 @@ func cName(c *abc.Class) string {
 	return c.Name
 }
 
+// isSyntheticArgName reports whether name is one of the decompiler's rendered
+// argument placeholders (arg0, arg1, ...). Such names denote method parameters
+// and must never be treated as free globals when hoisting initializers.
+func isSyntheticArgName(name string) bool {
+	if len(name) < 4 || !strings.HasPrefix(name, "arg") {
+		return false
+	}
+	for i := 3; i < len(name); i++ {
+		if name[i] < '0' || name[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // safeFieldInitExpr recognizes side-effect-free constant expressions that can
 // move to a class field initializer without capturing constructor locals.
 func safeFieldInitExpr(e Expr, locals map[string]bool) bool {
@@ -233,7 +248,7 @@ func safeFieldInitExpr(e Expr, locals map[string]bool) bool {
 		if name == "" || name == "this" || name == "super" || name == "args" || name == "arguments" {
 			return false
 		}
-		if isArgVarName(name) || strings.HasPrefix(name, "$") || locals[name] {
+		if isArgVarName(name) || isSyntheticArgName(name) || strings.HasPrefix(name, "$") || locals[name] {
 			return false
 		}
 		return true
@@ -312,6 +327,9 @@ func constructorHoistInitsInClass(f *abc.File, c *abc.Class, m *abc.Method, cach
 	}
 	allRefs := referencedNames(stmts)
 	locals := map[string]bool{}
+	for name := range arkuiMethodParamNames(m, w) {
+		locals[name] = true
+	}
 	forEachStmt(stmts, func(s Stmt) {
 		switch x := s.(type) {
 		case *Let:
