@@ -117,6 +117,15 @@ type arkuiBuildCtx struct {
 	// builder method/function preamble instead of treating them as compiler
 	// scaffolding, because user preamble statements may still read them.
 	keepCaptureDecls bool
+
+	// bindings maps lexical environment slots of enclosing rendered builder
+	// scopes to the identifier emitted for them in the reconstructed tree.
+	// Nested builder lambdas use it to resolve capture aliases to an existing
+	// binding instead of redeclaring an uninitialized placeholder.
+	bindings map[lexOwnSlotKey]string
+	// boundNames tracks identifiers already bound by enclosing rendered builder
+	// scopes so nested ForEach item builders avoid shadowing a captured name.
+	boundNames map[string]bool
 }
 
 // arkuiAugmentClassInfo extends arkuiClassInfoFor with an initialRender-based
@@ -335,8 +344,15 @@ func (ctx *arkuiBuildCtx) builderStmts(m *abc.Method) ([]Stmt, bodyRewrite, bool
 	if !ok {
 		return nil, w, false
 	}
-	if renames := ctx.itemCaptureRenames(m); len(renames) > 0 {
-		stmts = renameStmts(stmts, renames)
+	renames := map[string]string{}
+	if r := ctx.itemCaptureRenames(m); len(r) > 0 {
+		maps.Copy(renames, r)
+	}
+	if r := ctx.captureBindingRenames(m, stmts); len(r) > 0 {
+		maps.Copy(renames, r)
+	}
+	if len(renames) > 0 {
+		stmts = applyCaptureBindingRenames(stmts, renames)
 	}
 	if renames := captureReceiverRenames(stmts, ctx.recv); len(renames) > 0 {
 		stmts = renameStmts(stmts, renames)
@@ -439,6 +455,235 @@ func (ctx *arkuiBuildCtx) itemCaptureRenames(lm *abc.Method) map[string]string {
 		return nil
 	}
 	return out
+}
+
+// arkuiRenderedArgNames maps each visible argument register of m to the
+// identifier emitted in its rendered signature for rewrite w.
+func arkuiRenderedArgNames(m *abc.Method, w bodyRewrite) map[int]string {
+	out := map[int]string{}
+	if m == nil || m.Code == nil {
+		return out
+	}
+	n := int(m.Code.NumArgs)
+	hidden := hiddenArgCount(m, n)
+	for argIdx := hidden; argIdx < n; argIdx++ {
+		i := argIdx - hidden
+		name := ""
+		if w.realParams && i >= 0 && i < len(w.params) {
+			name = w.params[i].name
+		}
+		if name == "" {
+			if renamed, ok := w.renames[argVarName(argIdx)]; ok && renamed != "" {
+				name = renamed
+			}
+		}
+		if name == "" {
+			name = argVarName(argIdx)
+		}
+		if name == "" || name == "this" || !validIdent(name) {
+			continue
+		}
+		out[argIdx] = name
+	}
+	return out
+}
+
+// arkuiSlotArgBindings returns the rendered names of the argument-backed
+// lexical slots defined by m. Nested closures can then replace their capture
+// aliases with the binding visible in the reconstructed builder tree.
+func arkuiSlotArgBindings(f *abc.File, m *abc.Method, argNames map[int]string) map[lexOwnSlotKey]string {
+	out := map[lexOwnSlotKey]string{}
+	if f == nil || m == nil || len(argNames) == 0 {
+		return out
+	}
+	graph := methodClosureGraph(f, m)
+	if graph == nil {
+		return out
+	}
+	for key, arg := range graph.slotArgs {
+		if key.method != m.ID || graph.slotArgBad[key] {
+			continue
+		}
+		name := argNames[arg]
+		if name == "" || name == "this" || strings.HasPrefix(name, "$") {
+			continue
+		}
+		out[key] = name
+	}
+	return out
+}
+
+// installBuilderMethodBindings records the rendered argument names of a
+// recovered builder method so nested builder lambdas can resolve lexical
+// captures to those parameters instead of declaring dangling placeholders.
+func (ctx *arkuiBuildCtx) installBuilderMethodBindings(m *abc.Method, w bodyRewrite) {
+	if ctx == nil || ctx.f == nil || m == nil {
+		return
+	}
+	argNames := arkuiRenderedArgNames(m, w)
+	if len(argNames) == 0 {
+		return
+	}
+	for key, name := range arkuiSlotArgBindings(ctx.f, m, argNames) {
+		if ctx.bindings == nil {
+			ctx.bindings = map[lexOwnSlotKey]string{}
+		}
+		ctx.bindings[key] = name
+	}
+	if ctx.boundNames == nil {
+		ctx.boundNames = map[string]bool{}
+	}
+	for _, name := range argNames {
+		ctx.boundNames[name] = true
+	}
+}
+
+func captureAssignedNames(stmts []Stmt) map[string]bool {
+	out := map[string]bool{}
+	for _, st := range stmts {
+		a, ok := st.(*Assign)
+		if !ok {
+			continue
+		}
+		if v, ok := a.Target.(*Var); ok && v.Name != "" {
+			out[v.Name] = true
+		}
+	}
+	return out
+}
+
+func captureLocalBoundNames(stmts []Stmt) map[string]bool {
+	out := map[string]bool{}
+	for _, st := range stmts {
+		switch s := st.(type) {
+		case *Let:
+			if s.Decl && s.Value == nil && strings.HasPrefix(s.Name, "$capture_") {
+				continue
+			}
+			if s.Name != "" && !strings.HasPrefix(s.Name, "$") {
+				out[s.Name] = true
+			}
+		case *Assign:
+			if v, ok := s.Target.(*Var); ok && v.Name != "" && !strings.HasPrefix(v.Name, "$") {
+				out[v.Name] = true
+			}
+		}
+	}
+	return out
+}
+
+// captureBindingRenames resolves a builder lambda's capture aliases to the
+// rendered identifiers recorded for enclosing builder scopes. It handles both
+// explicit $capture_* aliases and bare register-like names that the IR left as
+// the nearest frame's capture spelling.
+func (ctx *arkuiBuildCtx) captureBindingRenames(lm *abc.Method, stmts []Stmt) map[string]string {
+	if ctx == nil || ctx.f == nil || lm == nil || lm.Code == nil || len(ctx.bindings) == 0 {
+		return nil
+	}
+	graph := methodClosureGraph(ctx.f, lm)
+	if graph == nil {
+		return nil
+	}
+	chain := graph.captures[lm.ID]
+	if chain == nil {
+		return nil
+	}
+	assigned := captureAssignedNames(stmts)
+	localBound := captureLocalBoundNames(stmts)
+	legacyCache := map[uint32]bool{}
+	legacyOf := func(om *abc.Method) bool {
+		if om == nil {
+			return false
+		}
+		if v, ok := legacyCache[om.ID]; ok {
+			return v
+		}
+		v := methodHasCapturedOwnLocals(ctx.f, om)
+		legacyCache[om.ID] = v
+		return v
+	}
+	out := map[string]string{}
+	bare := map[string]string{}
+	for level := range chain.levels {
+		if level >= len(chain.origins) {
+			continue
+		}
+		origin := chain.origins[level]
+		if !origin.valid {
+			continue
+		}
+		envIdx := origin.env
+		if legacyOf(ctx.f.MethodAt(origin.method)) {
+			envIdx++
+		}
+		for slot, raw := range chain.levels[level] {
+			key := lexOwnSlotKey{method: origin.method, off: origin.off, slot: slot}
+			target := ctx.bindings[key]
+			if target == "" || target == "this" || strings.HasPrefix(target, "$") {
+				continue
+			}
+			addAlias := func(candidate string) {
+				if candidate == "" || candidate == target || assigned[candidate] {
+					return
+				}
+				out[candidate] = target
+			}
+			if lexSourceName(raw) && raw != "this" && raw != "args" && raw != "arguments" && !strings.HasPrefix(raw, "$") {
+				addAlias(lexAliasBase(raw, lexAliasKey{captured: true, level: level, slot: slot}))
+				addAlias(lexAliasBase(raw, lexAliasKey{env: envIdx, slot: slot}))
+				if raw != target && !assigned[raw] && !localBound[raw] && !isReservedWord(raw) {
+					if _, exists := bare[raw]; !exists {
+						bare[raw] = target
+					}
+				}
+			} else if chain.seenAt(level, slot) {
+				addAlias(fmt.Sprintf("$capture_value_l%ds%d", level, slot))
+				addAlias(fmt.Sprintf("$capture_value_e%ds%d", envIdx, slot))
+			}
+		}
+	}
+	for name, target := range bare {
+		if name != "" && target != "" && name != target && out[name] == "" {
+			out[name] = target
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// applyCaptureBindingRenames removes declaration-only capture placeholders that
+// now refer to an enclosing rendered binding and rewrites their reads.
+func applyCaptureBindingRenames(stmts []Stmt, renames map[string]string) []Stmt {
+	if len(renames) == 0 || len(stmts) == 0 {
+		return stmts
+	}
+	assigned := captureAssignedNames(stmts)
+	drop := false
+	for _, st := range stmts {
+		l, ok := st.(*Let)
+		if !ok || !l.Decl || l.Value != nil || !strings.HasPrefix(l.Name, "$capture_") {
+			continue
+		}
+		if target := renames[l.Name]; target != "" && target != l.Name && !assigned[l.Name] {
+			drop = true
+			break
+		}
+	}
+	if drop {
+		filtered := make([]Stmt, 0, len(stmts))
+		for _, st := range stmts {
+			if l, ok := st.(*Let); ok && l.Decl && l.Value == nil && strings.HasPrefix(l.Name, "$capture_") {
+				if target := renames[l.Name]; target != "" && target != l.Name && !assigned[l.Name] {
+					continue
+				}
+			}
+			filtered = append(filtered, st)
+		}
+		stmts = filtered
+	}
+	return renameStmts(stmts, renames)
 }
 
 // arkuiGeneratedMethodSuffix parses a compiler duplicate-numbered method name
@@ -818,6 +1063,7 @@ func parseArkUIBuilderMethodBody(f *abc.File, cache *methodCache, byName map[str
 		result:           result,
 		keepCaptureDecls: true,
 	}
+	ctx.installBuilderMethodBindings(m, w)
 	nodes, _ := parseArkUISequence(ctx, stmts, "", nil)
 	if !arkuiRecoveredComponentNode(nodes) {
 		return nil, false
@@ -1342,6 +1588,23 @@ func (st *builderLambdaState) letStmt(s *Let) bool {
 	return true
 }
 
+// arkuiBuilderPureRead reports whether e is a side-effect-free property path
+// or literal. The ArkTS compiler leaves bare reads such as `this.viewModel;`
+// between create and attribute calls when lowering conditionals; skipping
+// them lets the surrounding chain stay recoverable without reordering any
+// effectful statement.
+func arkuiBuilderPureRead(e Expr) bool {
+	switch x := e.(type) {
+	case *Const, *Var:
+		return true
+	case *Prop:
+		return arkuiBuilderPureRead(x.Obj)
+	case *Index:
+		return arkuiBuilderPureRead(x.Obj) && arkuiBuilderPureRead(x.Idx)
+	}
+	return false
+}
+
 func parseArkUIBuilderLambda(ctx *arkuiBuildCtx, ref arkuiLambdaRef, comp string, locals map[string]*arkuiLocalBinding) (*arkuiBuildNode, bool) {
 	stmts, _, ok := ctx.lambdaStmts(ref)
 	if !ok {
@@ -1407,6 +1670,9 @@ func parseArkUIBuilderLambda(ctx *arkuiBuildCtx, ref arkuiLambdaRef, comp string
 			}
 		case *ExprStmt:
 			if !st.exprStmt(s.Value) {
+				if arkuiBuilderPureRead(s.Value) {
+					continue
+				}
 				addUnknown(raw)
 			}
 		default:
@@ -2053,8 +2319,9 @@ func parseArkUIIfNode(ctx *arkuiBuildCtx, ref arkuiLambdaRef, comp string, local
 	}
 	hasCreate := false
 	var lowered *If
+	loweredAt := -1
 	var rawBefore []Stmt
-	for _, raw := range stmts {
+	for i, raw := range stmts {
 		switch s := raw.(type) {
 		case *Comment:
 			continue
@@ -2088,10 +2355,22 @@ func parseArkUIIfNode(ctx *arkuiBuildCtx, ref arkuiLambdaRef, comp string, local
 		case *ExprStmt:
 			call, ok := s.Value.(*Call)
 			if !ok {
+				if arkuiBuilderPureRead(s.Value) {
+					continue
+				}
 				return nil, false
 			}
 			prop, ok := call.Callee.(*Prop)
-			if !ok || prop.Name != "create" || len(call.Args) != 0 {
+			if !ok {
+				return nil, false
+			}
+			if lowered != nil && prop.Name == "ifElseBranchUpdateFunction" && len(call.Args) == 2 {
+				// Early-return lowering places the fallback branch-update
+				// after the guard if. It is parsed after the loop from the
+				// immutable tail.
+				continue
+			}
+			if prop.Name != "create" || len(call.Args) != 0 {
 				return nil, false
 			}
 			recv, ok := prop.Obj.(*Var)
@@ -2109,7 +2388,15 @@ func parseArkUIIfNode(ctx *arkuiBuildCtx, ref arkuiLambdaRef, comp string, local
 			if lowered != nil {
 				return nil, false
 			}
+			// Compiler-lowered conditions can assign a temporary through one
+			// or more preceding ifs after If.create(). Fold those before
+			// treating the remaining branch-update if as the component
+			// conditional.
+			if hasCreate && st.ifStmt(s) {
+				continue
+			}
 			lowered = s
+			loweredAt = i
 		default:
 			return nil, false
 		}
@@ -2117,14 +2404,224 @@ func parseArkUIIfNode(ctx *arkuiBuildCtx, ref arkuiLambdaRef, comp string, local
 	if !hasCreate || lowered == nil {
 		return nil, false
 	}
-	node, ok := ctx.parseArkUILoweredIf(st, lowered, comp, scope)
-	if !ok {
+	tail := stmts[loweredAt+1:]
+	tailHasUpdate := false
+	for _, raw := range tail {
+		switch s := raw.(type) {
+		case *Comment:
+		case *Return:
+			if s.Value != nil {
+				return nil, false
+			}
+		case *ExprStmt:
+			call, ok := s.Value.(*Call)
+			if !ok {
+				return nil, false
+			}
+			prop, ok := call.Callee.(*Prop)
+			if !ok || prop.Name != "ifElseBranchUpdateFunction" || len(call.Args) != 2 || tailHasUpdate {
+				return nil, false
+			}
+			tailHasUpdate = true
+		default:
+			return nil, false
+		}
+	}
+	var node *arkuiBuildNode
+	var parsed bool
+	if !tailHasUpdate {
+		node, parsed = ctx.parseArkUILoweredIf(st, lowered, comp, scope)
+	} else {
+		node, parsed = ctx.parseArkUIEarlyReturnIf(st, lowered, tail, comp, scope)
+	}
+	if !parsed {
 		return nil, false
 	}
 	if len(rawBefore) > 0 {
 		node.RawBefore = append(rawBefore, node.RawBefore...)
 	}
 	return node, true
+}
+
+// parseArkUIEarlyReturnIf reconstructs the compiler's early-return lowering of
+// a conditional component:
+//
+//	if (guard && inner) { branchUpdate(0, then); return; }
+//	branchUpdate(1, else); return;
+//
+// Nested guard ifs and pure condition-temporary assignments are folded into one
+// condition expression, preserving short-circuit evaluation order.
+func (ctx *arkuiBuildCtx) parseArkUIEarlyReturnIf(st *builderLambdaState, guard *If, tail []Stmt, comp string, locals map[string]*arkuiLocalBinding) (*arkuiBuildNode, bool) {
+	cond, thenUpdate, ok := ctx.arkuiEarlyGuard(st, guard, locals)
+	if !ok {
+		return nil, false
+	}
+	var elseUpdate arkuiIfUpdate
+	hasElse := false
+	for _, raw := range tail {
+		switch s := raw.(type) {
+		case *Comment:
+			continue
+		case *Return:
+			if s.Value != nil {
+				return nil, false
+			}
+		case *ExprStmt:
+			if hasElse {
+				return nil, false
+			}
+			upd, ok := ctx.arkuiIfUpdateFromStmt(st, s, locals)
+			if !ok {
+				return nil, false
+			}
+			elseUpdate = upd
+			hasElse = true
+		default:
+			return nil, false
+		}
+	}
+	if !hasElse {
+		return nil, false
+	}
+	thenIdx, elseIdx := thenUpdate.idx, elseUpdate.idx
+	switch {
+	case thenIdx < 0 && elseIdx >= 0:
+		if elseIdx > 0 {
+			thenIdx = elseIdx - 1
+		} else {
+			thenIdx = elseIdx + 1
+		}
+	case thenIdx >= 0 && elseIdx < 0:
+		elseIdx = thenIdx + 1
+	case thenIdx < 0 && elseIdx < 0:
+		thenIdx, elseIdx = 1, 0
+	}
+	if thenIdx == elseIdx {
+		return nil, false
+	}
+	if thenIdx < elseIdx {
+		return &arkuiBuildNode{
+			Name:   comp,
+			IfCond: cond,
+			IfThen: ctx.arkuiIfUpdateNodes(thenUpdate, locals),
+			IfElse: ctx.arkuiIfUpdateNodes(elseUpdate, locals),
+		}, true
+	}
+	return &arkuiBuildNode{
+		Name:   comp,
+		IfCond: arkuiNegateExpr(cond),
+		IfThen: ctx.arkuiIfUpdateNodes(elseUpdate, locals),
+		IfElse: ctx.arkuiIfUpdateNodes(thenUpdate, locals),
+	}, true
+}
+
+func (ctx *arkuiBuildCtx) arkuiEarlyGuard(st *builderLambdaState, guard *If, locals map[string]*arkuiLocalBinding) (Expr, arkuiIfUpdate, bool) {
+	if guard == nil || !arkuiOnlyComments(guard.Else) {
+		return nil, arkuiIfUpdate{}, false
+	}
+	cond := st.inlineExpr(guard.Cond)
+	if st.bad || cond == nil {
+		return nil, arkuiIfUpdate{}, false
+	}
+	local := st.cloneForBranch()
+	for i, raw := range guard.Then {
+		switch s := raw.(type) {
+		case *Comment:
+			continue
+		case *Let:
+			if s.Decl && s.Value == nil && strings.HasPrefix(s.Name, "$capture_") {
+				continue
+			}
+			if s.Name == "" || (s.Value != nil && exprHasSideEffect(s.Value)) {
+				return nil, arkuiIfUpdate{}, false
+			}
+			if !local.letStmt(s) {
+				return nil, arkuiIfUpdate{}, false
+			}
+		case *Assign:
+			if _, ok := s.Target.(*Var); !ok || exprHasSideEffect(s.Value) {
+				return nil, arkuiIfUpdate{}, false
+			}
+			if !local.assignStmt(s) {
+				return nil, arkuiIfUpdate{}, false
+			}
+		case *If:
+			if arkuiEarlyFoldIfSafe(s) && local.ifStmt(s) {
+				continue
+			}
+			if !arkuiOnlyComments(guard.Then[i+1:]) {
+				return nil, arkuiIfUpdate{}, false
+			}
+			nestedCond, update, ok := ctx.arkuiEarlyGuard(local, s, locals)
+			if !ok {
+				return nil, arkuiIfUpdate{}, false
+			}
+			return &Bin{Op: "&&", L: cond, R: nestedCond}, update, true
+		case *ExprStmt:
+			upd, ok := ctx.arkuiIfUpdateFromStmt(local, s, locals)
+			if !ok {
+				return nil, arkuiIfUpdate{}, false
+			}
+			for _, rest := range guard.Then[i+1:] {
+				switch rr := rest.(type) {
+				case *Comment:
+				case *Return:
+					if rr.Value != nil {
+						return nil, arkuiIfUpdate{}, false
+					}
+				default:
+					return nil, arkuiIfUpdate{}, false
+				}
+			}
+			return cond, upd, true
+		default:
+			return nil, arkuiIfUpdate{}, false
+		}
+	}
+	return nil, arkuiIfUpdate{}, false
+}
+
+func arkuiOnlyComments(stmts []Stmt) bool {
+	for _, st := range stmts {
+		if _, ok := st.(*Comment); !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func arkuiEarlyFoldIfSafe(s *If) bool {
+	if s == nil || exprHasSideEffect(s.Cond) {
+		return false
+	}
+	var safeStmts func([]Stmt) bool
+	safeStmts = func(list []Stmt) bool {
+		for _, raw := range list {
+			switch x := raw.(type) {
+			case *Comment:
+				continue
+			case *Let:
+				if x.Decl && x.Value == nil && strings.HasPrefix(x.Name, "$capture_") {
+					continue
+				}
+				if x.Value != nil && exprHasSideEffect(x.Value) {
+					return false
+				}
+			case *Assign:
+				if _, ok := x.Target.(*Var); !ok || exprHasSideEffect(x.Value) {
+					return false
+				}
+			case *If:
+				if !arkuiEarlyFoldIfSafe(x) {
+					return false
+				}
+			default:
+				return false
+			}
+		}
+		return true
+	}
+	return safeStmts(s.Then) && safeStmts(s.Else)
 }
 
 func (ctx *arkuiBuildCtx) arkuiIfUpdateFromStmt(st *builderLambdaState, s Stmt, locals map[string]*arkuiLocalBinding) (arkuiIfUpdate, bool) {
@@ -2481,6 +2978,9 @@ func parseArkUICustomComponentNode(ctx *arkuiBuildCtx, ref arkuiLambdaRef, comp 
 			case *ExprStmt:
 				call, ok := s.Value.(*Call)
 				if !ok {
+					if arkuiBuilderPureRead(s.Value) {
+						continue
+					}
 					return false
 				}
 				prop, ok := call.Callee.(*Prop)
@@ -2601,6 +3101,9 @@ func parseArkUIForEachNode(ctx *arkuiBuildCtx, ref arkuiLambdaRef, comp string, 
 		case *ExprStmt:
 			call, ok := s.Value.(*Call)
 			if !ok {
+				if arkuiBuilderPureRead(s.Value) {
+					continue
+				}
 				return nil, false
 			}
 			prop, ok := call.Callee.(*Prop)
@@ -2698,11 +3201,28 @@ func (ctx *arkuiBuildCtx) arkuiParseForEachItem(ref arkuiLambdaRef, locals map[s
 	if ref.method != nil {
 		is := stripArkUIParameterAliases(stmts, rewrite)
 		is = stripArkUIItemAliases(is, rewrite)
-		itemArgNames, itemHints := arkuiBuilderArgNames(ref.method)
+		itemArgNames, itemHints, argRenames := ctx.arkuiForEachItemArgNames(ref.method, rewrite, stmts)
+		if len(argRenames) > 0 {
+			is = renameStmts(is, argRenames)
+		}
 		prevItem, prevNames := ctx.itemBuilder, ctx.itemArgNames
+		prevBindings, prevBound := ctx.bindings, ctx.boundNames
+		ctx.bindings = maps.Clone(prevBindings)
+		if ctx.bindings == nil {
+			ctx.bindings = map[lexOwnSlotKey]string{}
+		}
+		maps.Copy(ctx.bindings, arkuiSlotArgBindings(ctx.f, ref.method, itemArgNames))
+		ctx.boundNames = maps.Clone(prevBound)
+		if ctx.boundNames == nil {
+			ctx.boundNames = map[string]bool{}
+		}
+		for _, name := range itemHints {
+			ctx.boundNames[name] = true
+		}
 		ctx.itemBuilder, ctx.itemArgNames = ref.method, itemArgNames
 		children, _ := parseArkUISequence(ctx, is, "", nil)
 		ctx.itemBuilder, ctx.itemArgNames = prevItem, prevNames
+		ctx.bindings, ctx.boundNames = prevBindings, prevBound
 		return children, itemHints, true
 	}
 	hints := append([]string(nil), ref.arrow.Params...)
@@ -2712,6 +3232,104 @@ func (ctx *arkuiBuildCtx) arkuiParseForEachItem(ref arkuiLambdaRef, locals map[s
 	}
 	children, _ := parseArkUISequence(ctx, stmts, "", childLocals)
 	return children, hints, true
+}
+
+// arkuiForEachItemArgNames chooses stable rendered names for the item
+// generator's arguments before its subtree is parsed. Recovered closure
+// argument names win, then alias assignments from the stripped prologue, then
+// conventional item/index fallbacks. Names already bound by an enclosing
+// builder scope are suffixed so a nested arrow cannot shadow a captured outer
+// binding.
+func (ctx *arkuiBuildCtx) arkuiForEachItemArgNames(m *abc.Method, w bodyRewrite, stmts []Stmt) (map[int]string, []string, map[string]string) {
+	out := map[int]string{}
+	if m == nil || m.Code == nil {
+		return out, nil, nil
+	}
+	n := int(m.Code.NumArgs)
+	hidden := hiddenArgCount(m, n)
+	fallbackArgs, fallbackOrder := arkuiBuilderArgNames(m)
+	rendered := arkuiRenderedArgNames(m, w)
+	oldToArg := map[string]int{}
+	for idx, name := range rendered {
+		oldToArg[name] = idx
+	}
+	aliasForArg := map[int]string{}
+scanAliases:
+	for _, st := range stmts {
+		switch x := st.(type) {
+		case *Let:
+			continue
+		case *Assign:
+			t, tok := x.Target.(*Var)
+			v, vok := x.Value.(*Var)
+			if tok && vok {
+				if idx, ok := oldToArg[v.Name]; ok && t.Name != "" && t.Name != v.Name &&
+					validIdent(t.Name) && !isArgVarName(t.Name) && !isSyntheticArgName(t.Name) && !isReservedWord(t.Name) && !strings.HasPrefix(t.Name, "$") {
+					if aliasForArg[idx] == "" {
+						aliasForArg[idx] = t.Name
+					}
+				}
+			}
+		default:
+			break scanAliases
+		}
+	}
+	graph := methodClosureGraph(ctx.f, m)
+	used := map[string]bool{}
+	for name := range ctx.boundNames {
+		used[name] = true
+	}
+	var hints []string
+	for argIdx := hidden; argIdx < n; argIdx++ {
+		i := argIdx - hidden
+		name := ""
+		if graph != nil {
+			if recovered, ok := graph.argNameFor(m.ID, argIdx); ok &&
+				validIdent(recovered) && !isReservedWord(recovered) &&
+				!strings.HasPrefix(recovered, "$") && recovered != "this" && !isArgVarName(recovered) && !isSyntheticArgName(recovered) {
+				name = recovered
+			}
+		}
+		if name == "" {
+			name = aliasForArg[argIdx]
+		}
+		if name == "" {
+			if renderedName := rendered[argIdx]; renderedName != "" && renderedName != "this" && !isArgVarName(renderedName) && !isSyntheticArgName(renderedName) {
+				name = renderedName
+			}
+		}
+		if name == "" || !validIdent(name) || isReservedWord(name) || strings.HasPrefix(name, "$") || isArgVarName(name) || isSyntheticArgName(name) || name == "this" {
+			if _, ok := fallbackArgs[argIdx]; ok {
+				name = fallbackArgs[argIdx]
+			} else if i >= 0 && i < len(fallbackOrder) {
+				name = fallbackOrder[i]
+			} else {
+				name = fmt.Sprintf("arg%d", i)
+			}
+		}
+		base := name
+		for suffix := 2; used[name] || !validIdent(name) || isReservedWord(name) || strings.HasPrefix(name, "$"); suffix++ {
+			name = fmt.Sprintf("%s_%d", base, suffix)
+		}
+		used[name] = true
+		out[argIdx] = name
+		hints = append(hints, name)
+	}
+	argRenames := map[string]string{}
+	for old, idx := range oldToArg {
+		if newName := out[idx]; newName != "" && old != "" && old != newName {
+			argRenames[old] = newName
+		}
+	}
+	for idx, alias := range aliasForArg {
+		if newName := out[idx]; newName != "" && alias != "" && alias != newName {
+			argRenames[alias] = newName
+		}
+	}
+	if len(argRenames) == 0 {
+		argRenames = nil
+	}
+	return out, hints, argRenames
 }
 
 // stripArkUIItemAliases drops top-level compiler aliases of the item
@@ -2970,6 +3588,60 @@ func arkuiItemBuilderParams(children []*arkuiBuildNode, keyParams, itemHints []s
 			walkExpr(x.Target)
 		}
 	}
+	var walkStmt func(Stmt)
+	var walkStmts func([]Stmt)
+	walkStmts = func(list []Stmt) {
+		for _, st := range list {
+			walkStmt(st)
+		}
+	}
+	walkStmt = func(st Stmt) {
+		switch x := st.(type) {
+		case *Let:
+			walkExpr(x.Value)
+		case *Assign:
+			if _, ok := x.Target.(*Var); !ok {
+				walkExpr(x.Target)
+			}
+			walkExpr(x.Value)
+		case *ExprStmt:
+			walkExpr(x.Value)
+		case *Return:
+			walkExpr(x.Value)
+		case *Throw:
+			walkExpr(x.Value)
+		case *If:
+			walkExpr(x.Cond)
+			walkStmts(x.Then)
+			walkStmts(x.Else)
+		case *While:
+			walkExpr(x.Cond)
+			walkStmts(x.Body)
+		case *DoWhile:
+			walkExpr(x.Cond)
+			walkStmts(x.Body)
+		case *For:
+			walkStmts(x.Init)
+			walkExpr(x.Cond)
+			walkStmts(x.Post)
+			walkStmts(x.Body)
+		case *ForOf:
+			walkExpr(x.Iterable)
+			walkStmts(x.Body)
+		case *Switch:
+			walkExpr(x.Discriminant)
+			for _, c := range x.Cases {
+				walkExpr(c.Value)
+				walkStmts(c.Body)
+			}
+		case *Try:
+			walkStmts(x.Body)
+			for _, c := range x.Catches {
+				walkStmts(c.Body)
+			}
+			walkStmts(x.Finally)
+		}
+	}
 	var walkNode func(*arkuiBuildNode)
 	walkNode = func(n *arkuiBuildNode) {
 		if n == nil {
@@ -2986,6 +3658,9 @@ func arkuiItemBuilderParams(children []*arkuiBuildNode, keyParams, itemHints []s
 		walkExpr(n.IfCond)
 		walkExpr(n.ForEachArr)
 		walkExpr(n.ForEachKey)
+		walkStmts(n.Raw)
+		walkStmts(n.RawBefore)
+		walkStmts(n.RawAfter)
 		for _, ch := range n.IfThen {
 			walkNode(ch)
 		}
