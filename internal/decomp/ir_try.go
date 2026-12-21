@@ -495,22 +495,6 @@ func irTryGuardOnly(c *cfg, tr *tryRegion) bool {
 	return true
 }
 
-// irTryGuardRethrow reports whether every handler of a guard-only protected
-// range merely rethrows the caught exception. Compiler register moves are
-// allowed because the range itself has no source statements and a pure
-// rethrow preserves exception propagation exactly.
-func irTryGuardRethrow(c *cfg, tr *tryRegion) bool {
-	if c == nil || tr == nil || len(tr.catches) == 0 {
-		return false
-	}
-	for _, h := range tr.catches {
-		if h.finalizer || !pureRethrowHandler(c, h, true) {
-			return false
-		}
-	}
-	return true
-}
-
 // irClassPrologueOps lists the compiler instructions that may appear in a
 // class-definition prologue protected range. Source calls, branches, arithmetic
 // and control transfers are intentionally absent so only proven synthetic
@@ -689,12 +673,7 @@ func irValidateTries(c *cfg, regions *region) (string, bool) {
 			return "try span", false
 		}
 		if irTryGuardOnly(c, tr) {
-			// A guard-only protected range has no source statement; accept it
-			// only when every handler is a pure rethrow so eliding the try
-			// cannot drop real catch behavior.
-			if !irTryGuardRethrow(c, tr) {
-				return "guard-only try", false
-			}
+			return "guard-only try", false
 		}
 		// A class definition inside a protected range is a compiler module
 		// prologue whose class binding is rendered by the class model and

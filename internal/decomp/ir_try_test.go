@@ -240,19 +240,17 @@ func guardOnlyTryBytes(handlerCode []byte) ([]byte, []abc.TryBlock) {
 	}}
 }
 
-func TestIRTryGuardOnlyElidedSilently(t *testing.T) {
+func TestIRTryGuardOnlyFallsBackLegacy(t *testing.T) {
 	code, tries := guardOnlyTryBytes([]byte{
 		0x61, 0x00, // sta v0
 		0x60, 0x00, // lda v0
 		0xfe, 0x00, // throw
 	})
 	m := probeTryMethod("guard_only", code, tries)
-	d, ok := decompileIR(&abc.File{}, m)
-	if !ok {
-		reason, _ := irSupportReason(&abc.File{}, m)
-		t.Fatalf("decompileIR rejected guard-only try: %s", reason)
+	if reason, ok := irSupportReason(&abc.File{}, m); ok || reason != "guard-only try" {
+		t.Fatalf("guard-only try support = (%q,%v), want guard-only try", reason, ok)
 	}
-	got := StmtsToString(d.stmts)
+	got, _ := decompileProbeTry(t, m)
 	if strings.Contains(got, "try {") || strings.Contains(got, "elided") || strings.Contains(got, "catch") {
 		t.Fatalf("guard-only try was not silently elided:\n%s", got)
 	}
