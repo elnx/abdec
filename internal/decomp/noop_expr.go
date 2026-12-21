@@ -1,12 +1,14 @@
 package decomp
 
-// dropNoOpExprs removes expression statements whose value is provably pure and
-// cannot throw. Dead accumulator/condition materialization occasionally leaves
-// a comparison or variable read as a statement; it has no observable effect and
-// only adds noise to the output.
+// dropNoOpExprs removes expression statements whose value is provably pure.
+// Dead accumulator/condition materialization occasionally leaves a comparison,
+// boolean coercion or variable read as a statement; it has no observable effect
+// and only adds noise to the output.
 //
-// Calls, allocations, property/index reads, opaque text, await, and mutating
-// unary operators are left in place: they may throw or have side effects.
+// Calls, allocations, bare property/index reads, opaque text, await, and
+// mutating unary operators are left in place: they may throw or have side
+// effects. Pure comparisons and boolean coercions of read-only chains (the
+// shape left by ordered-condition materialization) are dropped as well.
 func dropNoOpExprs(stmts []Stmt) []Stmt {
 	stmts = foldStringConcats(stmts)
 	return dropNoOpExprsList(simplifyBranchShapes(stmts))
@@ -19,6 +21,17 @@ func dropNoOpExprsList(stmts []Stmt) []Stmt {
 		case *If:
 			x.Then = dropNoOpExprsList(x.Then)
 			x.Else = dropNoOpExprsList(x.Else)
+			if len(x.Then) == 0 {
+				if len(x.Else) == 0 {
+					if !dropStandaloneExpr(x.Cond) {
+						out = append(out, &ExprStmt{Value: x.Cond})
+					}
+					continue
+				}
+				x.Cond = negateTruthiness(x.Cond)
+				x.Then = x.Else
+				x.Else = nil
+			}
 		case *While:
 			x.Body = dropNoOpExprsList(x.Body)
 		case *DoWhile:
@@ -40,7 +53,7 @@ func dropNoOpExprsList(stmts []Stmt) []Stmt {
 			}
 			x.Finally = dropNoOpExprsList(x.Finally)
 		case *ExprStmt:
-			if tempSafe(x.Value) {
+			if dropStandaloneExpr(x.Value) {
 				continue
 			}
 		}

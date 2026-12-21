@@ -33,9 +33,12 @@ var methodPostPasses = []methodPass{
 	{name: "foldOrderedAccDiamonds", run: func(d *dctx) []Stmt { return foldOrderedAccDiamonds(d.stmts) }},
 	{name: "reduceTemps", run: func(d *dctx) []Stmt { return d.reduceTemps(d.stmts) }},
 	{name: "inlineMovableTemps", run: func(d *dctx) []Stmt { return inlineMovableTemps(d.stmts) }},
+	{name: "foldSingleUseTemps", run: func(d *dctx) []Stmt { return foldSingleUseTemps(d.stmts) }},
 	{name: "simplifyBoolConditions", run: func(d *dctx) []Stmt { return simplifyBoolConditions(d.stmts) }},
+	{name: "foldAccDiamonds", run: func(d *dctx) []Stmt { return foldAccDiamonds(d.stmts) }},
 	{name: "dropDeadLocalStores", run: func(d *dctx) []Stmt { return dropDeadLocalStores(d.stmts, d.decls) }},
 	{name: "dropNoOpExprs", run: func(d *dctx) []Stmt { return dropNoOpExprs(d.stmts) }},
+	{name: "foldObjectLiteralsLate", run: func(d *dctx) []Stmt { return foldObjectLiteralStores(d.stmts) }},
 	{name: "pruneUnusedSuspensions", run: func(d *dctx) []Stmt { return pruneUnusedResumeLets(d.stmts) }},
 	{name: "recoverArkUIBuilderChains", run: func(d *dctx) []Stmt { return recoverArkUIBuilderChains(d.stmts) }},
 	{name: "hoistEscapingLets", run: func(d *dctx) []Stmt {
