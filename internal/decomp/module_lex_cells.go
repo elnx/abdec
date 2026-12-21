@@ -107,11 +107,12 @@ func moduleLexCellDecls(f *abc.File, c *abc.Class, m *abc.Method) []*modVarDecl 
 		return nil
 	}
 	sort.Slice(keys, func(i, j int) bool { return keys[i].slot < keys[j].slot })
+	declared := moduleDeclaredNames(c)
 	out := make([]*modVarDecl, 0, len(keys))
 	seen := map[string]bool{}
 	for _, key := range keys {
 		name := graph.ownSlots[key].name
-		if name == "" || !validIdent(name) || isReservedWord(name) || seen[name] {
+		if name == "" || !validIdent(name) || isReservedWord(name) || seen[name] || declared[name] {
 			continue
 		}
 		seen[name] = true

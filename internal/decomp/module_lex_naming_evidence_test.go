@@ -45,6 +45,30 @@ func TestModuleLexNameAvoidsExistingBinding(t *testing.T) {
 	}
 }
 
+func TestModuleLexDebugNameDoesNotRedeclareModuleSymbol(t *testing.T) {
+	code := lexConcat(
+		lexNewEnv(1),
+		modLdTrue(),
+		lexSta(0),
+		lexStLexVar(0, 0),
+		lexDefineFunc(3),
+		lexRet(),
+	)
+	debug := &abc.DebugInfo{Locals: []abc.LocalVariable{
+		{Name: "msg", Register: 0, StartPC: 0, EndPC: uint32(len(code))},
+	}}
+	closure := lexConcat(lexLdLexVar(0, 0), lexRet())
+	f, c := lexSlotFixtureFile(t,
+		lexSlotFixtureMethod{name: "func_main_0", code: code, numVRegs: 2, debugInfo: debug},
+		lexSlotFixtureMethod{name: "#*#closure", code: closure, numVRegs: 1},
+		lexSlotFixtureMethod{name: "#*#msg"},
+	)
+	_ = buildClosureGraph(f, c)
+	if out := renderModuleVars(f, []*abc.Class{c}, nil); strings.Contains(out, "let msg: any;") {
+		t.Fatalf("module cell redeclared an existing module symbol:\n%s", out)
+	}
+}
+
 func TestModuleLexUsesDebugLocalProvenance(t *testing.T) {
 	code := lexConcat(
 		lexNewEnv(1),
