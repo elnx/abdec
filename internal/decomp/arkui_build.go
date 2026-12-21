@@ -516,11 +516,35 @@ func arkuiSlotArgBindings(f *abc.File, m *abc.Method, argNames map[int]string) m
 // installBuilderMethodBindings records the rendered argument names of a
 // recovered builder method so nested builder lambdas can resolve lexical
 // captures to those parameters instead of declaring dangling placeholders.
-func (ctx *arkuiBuildCtx) installBuilderMethodBindings(m *abc.Method, w bodyRewrite) {
+func (ctx *arkuiBuildCtx) installBuilderMethodBindings(m *abc.Method, w bodyRewrite, stmts []Stmt) {
 	if ctx == nil || ctx.f == nil || m == nil {
 		return
 	}
 	argNames := arkuiRenderedArgNames(m, w)
+	// A variadic-rendered top-level builder function also binds the hidden
+	// receiver/argument registers it references in its prologue
+	// (`let a2 = args[2]`). Captured slots backed by those registers must
+	// resolve to the same rendered names.
+	if !w.realParams && m.Code != nil {
+		n := int(m.Code.NumArgs)
+		read := referencedNames(stmts)
+		for i := range n {
+			if i == w.skipArg {
+				continue
+			}
+			if _, exists := argNames[i]; exists {
+				continue
+			}
+			name := argVarName(i)
+			if renamed, ok := w.renames[argVarName(i)]; ok && renamed != "" {
+				name = renamed
+			}
+			if name == "" || name == "this" || !validIdent(name) || !read[name] {
+				continue
+			}
+			argNames[i] = name
+		}
+	}
 	if len(argNames) == 0 {
 		return
 	}
@@ -1063,7 +1087,7 @@ func parseArkUIBuilderMethodBody(f *abc.File, cache *methodCache, byName map[str
 		result:           result,
 		keepCaptureDecls: true,
 	}
-	ctx.installBuilderMethodBindings(m, w)
+	ctx.installBuilderMethodBindings(m, w, stmts)
 	nodes, _ := parseArkUISequence(ctx, stmts, "", nil)
 	if !arkuiRecoveredComponentNode(nodes) {
 		return nil, false

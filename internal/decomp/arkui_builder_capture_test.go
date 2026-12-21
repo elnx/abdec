@@ -297,3 +297,85 @@ func TestArkUIBuilderFoldsConditionTempsAndSkipsPureReads(t *testing.T) {
 		t.Fatalf("condition folding or pure-read skip failed:\n%s", out)
 	}
 }
+
+func TestArkUIBuilderTopLevelFunctionBindsHiddenReceiverCapture(t *testing.T) {
+	outer := &abc.Method{ID: 0x71, Name: "#*#builderFn", Code: &abc.Code{NumArgs: 5, Bytes: []byte{1}}}
+	child := &abc.Method{ID: 0x72, Name: "#*#childBuilder", Code: &abc.Code{NumArgs: 3}}
+	main := &abc.Method{ID: 0x73, Name: "func_main_0", Code: &abc.Code{}}
+	c := &abc.Class{
+		ID:         0x300,
+		Name:       "module",
+		Descriptor: "L&entry/src/main/ets/util/module&;",
+		Methods:    []*abc.Method{outer, child, main},
+	}
+	f := &abc.File{
+		Frozen:    true,
+		Classes:   []*abc.Class{c},
+		ClassByID: map[uint32]*abc.Class{c.ID: c},
+		MethodByID: map[uint32]*abc.Method{
+			outer.ID: outer,
+			child.ID: child,
+			main.ID:  main,
+		},
+	}
+	cache := newMethodCache()
+	for _, m := range c.Methods {
+		m.ClassID = c.ID
+	}
+	cache.m[outer] = &methodEntry{res: &Result{Stmts: []Stmt{
+		&Assign{Target: varExpr("v0"), Value: &Ternary{
+			Cond: &Un{Op: "!", X: varExpr("a4")},
+			Then: varExpr("a2"),
+			Else: varExpr("a4"),
+		}},
+		arkuiCmpObserve("childBuilder", "Text"),
+		arkuiCmpPop("Text"),
+		&Return{},
+	}}}
+	cache.m[child] = &methodEntry{res: &Result{Stmts: []Stmt{
+		&Let{Name: "$capture_a2_e1s8", Decl: true, Type: "any"},
+		arkUIStep("Text", "create", propExpr("$capture_a2_e1s8", "title")),
+		&Return{},
+	}}}
+	cache.m[main] = &methodEntry{res: &Result{}}
+	arkuiCaptureGraphFixture(c, &closureGraph{
+		captures: map[uint32]*lexCaptureChain{
+			child.ID: {
+				levels:  []map[int]string{{8: "a2"}},
+				flags:   []map[int]lexNameFlag{{8: lexNameGeneric}},
+				seen:    []map[int]bool{{8: true}},
+				origins: []lexFrameOrigin{{method: outer.ID, off: 0, env: 0, valid: true}},
+			},
+		},
+		slotArgs: map[lexOwnSlotKey]int{
+			{method: outer.ID, off: 0, slot: 8}: 2,
+		},
+		hasCapturedLocal: map[uint32]bool{outer.ID: true},
+	})
+	t.Cleanup(func() { classGraphCache.Delete(c) })
+	layout := buildModuleLayout(c, nil)
+	if layout.failSafe {
+		t.Fatal("top-level builder fixture unexpectedly fell back")
+	}
+	var out strings.Builder
+	renderModuleLayout(&out, f, c, layout, map[string]int{}, cache, &groupBuild{}, map[string]bool{"builderFn": true}, map[string]bool{})
+	text := out.String()
+	start := strings.Index(text, "export function builderFn(")
+	if start < 0 {
+		t.Fatalf("missing recovered top-level builder function:\n%s", text)
+	}
+	end := strings.Index(text[start:], "\n}\n")
+	if end < 0 {
+		t.Fatalf("unterminated recovered builder function:\n%s", text)
+	}
+	fnText := text[start : start+end]
+	if strings.Contains(fnText, "$capture_a2_e1s8") {
+		t.Fatalf("hidden receiver capture placeholder leaked into builder function:\n%s", fnText)
+	}
+	if !strings.Contains(fnText, `Text(a2.title)`) {
+		t.Fatalf("hidden receiver capture was not resolved to the rendered args binding:\n%s", fnText)
+	}
+	if !strings.Contains(fnText, "let a2 = args[2], a4 = args[4];") {
+		t.Fatalf("variadic top-level function prologue did not bind the hidden receiver argument:\n%s", fnText)
+	}
+}
