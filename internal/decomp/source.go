@@ -296,6 +296,7 @@ type methodCache struct {
 	fieldPlans       map[*abc.Class]*classFieldPlan
 	methodFieldPlans map[*abc.Method]*classFieldPlan
 	fieldTypeCache   map[*classFieldPlan]map[string]string
+	arkuiBodies      map[*abc.Method]*arkuiBuilderBody
 }
 
 func newMethodCache() *methodCache {
@@ -1031,6 +1032,9 @@ func renderClass(b *strings.Builder, f *abc.File, c *abc.Class, seen map[string]
 	if fieldPlan.statePlan != nil && plan != nil && plan.build != nil {
 		fieldPlan.statePlan.rewriteArkuiBuildResult(plan.build)
 	}
+	if plan != nil {
+		arkuiRewriteBuilderBodies(plan.builderBodies, fieldPlan.statePlan)
+	}
 	cache.setClassFieldPlan(c, fieldPlan)
 	if cache.audit != nil {
 		cache.audit.setClassContext(f, c, cache, fieldPlan)
@@ -1086,7 +1090,7 @@ func renderClass(b *strings.Builder, f *abc.File, c *abc.Class, seen map[string]
 			fmt.Fprintf(b, "  %s%s(%s): %s;\n\n", mods, mn, params, ret)
 			continue
 		}
-		for _, decor := range moduleMethodDecorators(f, c, mn) {
+		for _, decor := range arkuiMethodDecorators(f, c, mn, plan, m) {
 			fmt.Fprintf(b, "  %s\n", decor)
 		}
 		fmt.Fprintf(b, "  %s%s(%s): %s {\n", mods, mn, params, ret)
@@ -1542,6 +1546,17 @@ func renderMethodBodyWithRewrite(b *strings.Builder, f *abc.File, m *abc.Method,
 			b.WriteString(typ)
 		}
 		b.WriteString(";\n")
+	}
+	if filter == nil && cache != nil {
+		if body := arkuiBuilderBodyForRender(f, m, cache); body != nil {
+			baseLine := cache.lineNumber(b)
+			text := arkuiRenderBuilderBodyText(body.Roots, 2)
+			b.WriteString(text)
+			if cache.audit != nil {
+				cache.audit.auditRenderedTextAt(cache.audit.methodName(m), text, baseLine)
+			}
+			return
+		}
 	}
 	for _, s := range stmts {
 		s.writeStmt(b, 2)

@@ -112,6 +112,11 @@ type arkuiBuildCtx struct {
 	// with the rendered ForEach parameters.
 	itemBuilder  *abc.Method
 	itemArgNames map[int]string
+
+	// keepCaptureDecls preserves uninitialized $capture_ declarations in a
+	// builder method/function preamble instead of treating them as compiler
+	// scaffolding, because user preamble statements may still read them.
+	keepCaptureDecls bool
 }
 
 // arkuiAugmentClassInfo extends arkuiClassInfoFor with an initialRender-based
@@ -286,10 +291,21 @@ func addArkUIRawStmt(roots *[]*arkuiBuildNode, stack []*arkuiBuildNode, st Stmt)
 }
 
 type arkuiPagePlan struct {
-	build        *arkuiBuildResult
-	skip         map[*abc.Method]bool
-	ctorFilter   map[*abc.Method]bool
-	suppressMain bool
+	build         *arkuiBuildResult
+	skip          map[*abc.Method]bool
+	ctorFilter    map[*abc.Method]bool
+	builderBodies map[*abc.Method]*arkuiBuilderBody
+	suppressMain  bool
+}
+
+// arkuiBuilderBody is a recovered component tree for one ArkUI builder method
+// or top-level builder function. Preamble and unrecognized statements remain
+// as raw nodes in root order, so only the component stream is rewritten.
+type arkuiBuilderBody struct {
+	Roots []*arkuiBuildNode
+	// Builder records compiler-emitted component-stream evidence for an
+	// inferred @Builder method decorator. It is never set from names alone.
+	Builder bool
 }
 
 // renderedStmtsFor applies the same source-level receiver/argument rewrite that
@@ -730,6 +746,232 @@ func reconstructArkUIBuild(f *abc.File, c *abc.Class, names methodNames, cache *
 	return res
 }
 
+// reconstructArkUIBuilderMethods recovers component streams in @Builder-style
+// methods of an ArkUI struct. initialRender/build are handled separately; user
+// methods with compiler-emitted observeComponentCreation2 statements are
+// parsed with the same sequence parser, preserving preamble declarations and
+// unrecognized statements in place.
+func reconstructArkUIBuilderMethods(f *abc.File, c *abc.Class, names methodNames, cache *methodCache, build *arkuiBuildResult) map[*abc.Method]*arkuiBuilderBody {
+	if f == nil || c == nil || cache == nil || build == nil {
+		return nil
+	}
+	byName := methodNameIndex(c, names)
+	var out map[*abc.Method]*arkuiBuilderBody
+	for _, m := range c.Methods {
+		if m == nil || m.Code == nil || build.BuilderLambdas[m] {
+			continue
+		}
+		mn, ok := names.byPtr[m]
+		if !ok || !arkuiBuilderMethodNameEligible(m, mn, build) {
+			continue
+		}
+		body, ok := parseArkUIBuilderMethodBody(f, cache, byName, build, m)
+		if !ok {
+			continue
+		}
+		body.Builder = true
+		if out == nil {
+			out = map[*abc.Method]*arkuiBuilderBody{}
+		}
+		out[m] = body
+	}
+	return out
+}
+
+func arkuiBuilderMethodNameEligible(m *abc.Method, mn string, build *arkuiBuildResult) bool {
+	if m == nil || mn == "" || strings.HasPrefix(mn, "$") {
+		return false
+	}
+	if build != nil && m == build.InitialRender {
+		return false
+	}
+	if mn == "build" || mn == "initialRender" || mn == "constructor" || m.IsConstructor() {
+		return false
+	}
+	switch mn {
+	case "rerender", arkuiEntryMarkerMethod, arkuiV2ResetMethod:
+		return false
+	}
+	return true
+}
+
+func parseArkUIBuilderMethodBody(f *abc.File, cache *methodCache, byName map[string]*abc.Method, result *arkuiBuildResult, m *abc.Method) (*arkuiBuilderBody, bool) {
+	if f == nil || cache == nil || m == nil || m.Code == nil {
+		return nil, false
+	}
+	e := cache.get(f, m)
+	if e == nil || e.err != nil || e.res == nil {
+		return nil, false
+	}
+	if !arkuiStmtsHaveBuilderObserve(e.res.Stmts) {
+		return nil, false
+	}
+	stmts, w, ok := renderedStmtsFor(f, m, cache)
+	if !ok || !arkuiStmtsHaveBuilderObserve(stmts) {
+		return nil, false
+	}
+	ctx := &arkuiBuildCtx{
+		f:                f,
+		cache:            cache,
+		byName:           byName,
+		recv:             receiverArgTokens(w, e.res.Stmts),
+		result:           result,
+		keepCaptureDecls: true,
+	}
+	nodes, _ := parseArkUISequence(ctx, stmts, "", nil)
+	if !arkuiRecoveredComponentNode(nodes) {
+		return nil, false
+	}
+	return &arkuiBuilderBody{Roots: nodes, Builder: true}, true
+}
+
+// arkuiStmtsHaveBuilderObserve reports whether a statement list contains a
+// top-level component observation (possibly inside a plain if branch). Arrow
+// bodies are not searched, so an ordinary method with an embedded callback is
+// not mistaken for a builder stream.
+func arkuiStmtsHaveBuilderObserve(stmts []Stmt) bool {
+	for _, st := range stmts {
+		switch s := st.(type) {
+		case *ExprStmt:
+			if call, ok := s.Value.(*Call); ok {
+				if prop, ok := call.Callee.(*Prop); ok && prop.Name == arkuiObserveComponentCall {
+					return true
+				}
+			}
+		case *If:
+			if arkuiStmtsHaveBuilderObserve(s.Then) || arkuiStmtsHaveBuilderObserve(s.Else) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func arkuiRecoveredComponentNode(nodes []*arkuiBuildNode) bool {
+	for _, n := range nodes {
+		if n == nil || n.skip {
+			continue
+		}
+		if len(n.Raw) > 0 {
+			if arkuiRecoveredComponentNode(n.Children) {
+				return true
+			}
+			continue
+		}
+		if n.Name != "" {
+			return true
+		}
+		if arkuiRecoveredComponentNode(n.Children) ||
+			arkuiRecoveredComponentNode(n.IfThen) ||
+			arkuiRecoveredComponentNode(n.IfElse) {
+			return true
+		}
+	}
+	return false
+}
+
+// arkuiBuilderBodyForRender resolves a recovered builder body for a struct
+// method from the page plan cache or lazily for a top-level module builder
+// function. Ordinary methods return nil without parsing.
+func arkuiBuilderBodyForRender(f *abc.File, m *abc.Method, cache *methodCache) *arkuiBuilderBody {
+	if f == nil || m == nil || cache == nil || m.Code == nil {
+		return nil
+	}
+	if body := cache.arkuiBuilderBody(m); body != nil {
+		return body
+	}
+	if parseModuleMethod(m).kind != moduleMethodTopNamed {
+		return nil
+	}
+	if m.Name == "func_main_0" || strings.HasPrefix(m.Name, "$") {
+		return nil
+	}
+	c := f.ClassAt(m.ClassID)
+	if c == nil {
+		for _, cand := range f.Classes {
+			if cand != nil && slices.Contains(cand.Methods, m) {
+				c = cand
+				break
+			}
+		}
+	}
+	if c == nil {
+		return nil
+	}
+	names := classMethodNamesCached(f, c)
+	body, ok := parseArkUIBuilderMethodBody(f, cache, methodNameIndex(c, names), &arkuiBuildResult{BuilderLambdas: map[*abc.Method]bool{}}, m)
+	if !ok {
+		return nil
+	}
+	body.Builder = true
+	cache.setArkuiBuilderBody(m, body)
+	return body
+}
+
+func (c *methodCache) arkuiBuilderBody(m *abc.Method) *arkuiBuilderBody {
+	if c == nil || m == nil || len(c.arkuiBodies) == 0 {
+		return nil
+	}
+	return c.arkuiBodies[m]
+}
+
+func (c *methodCache) setArkuiBuilderBody(m *abc.Method, body *arkuiBuilderBody) {
+	if c == nil || m == nil || body == nil {
+		return
+	}
+	if c.arkuiBodies == nil {
+		c.arkuiBodies = map[*abc.Method]*arkuiBuilderBody{}
+	}
+	c.arkuiBodies[m] = body
+}
+
+// arkuiRewriteBuilderBodies applies recovered ArkUI V1 state rewrites to
+// builder method trees after the class field plan is known.
+func arkuiRewriteBuilderBodies(bodies map[*abc.Method]*arkuiBuilderBody, sp *arkuiStatePlan) {
+	if len(bodies) == 0 || sp == nil || len(sp.safeByBacking) == 0 {
+		return
+	}
+	for _, body := range bodies {
+		if body == nil {
+			continue
+		}
+		sp.rewriteArkuiBuildResult(&arkuiBuildResult{Roots: body.Roots})
+	}
+}
+
+// arkuiMethodDecorators adds @Builder only when a recovered component stream
+// proves the method is an ArkUI builder method.
+func arkuiMethodDecorators(f *abc.File, c *abc.Class, mn string, plan *arkuiPagePlan, m *abc.Method) []string {
+	decors := moduleMethodDecorators(f, c, mn)
+	if plan == nil || m == nil {
+		return decors
+	}
+	body := plan.builderBodies[m]
+	if body == nil || !body.Builder {
+		return decors
+	}
+	for _, decor := range decors {
+		if strings.TrimSpace(decor) == "@Builder" {
+			return decors
+		}
+	}
+	return append(append([]string(nil), decors...), "@Builder")
+}
+
+// arkuiRenderBuilderBodyText renders recovered component nodes at the given
+// indentation for use inside a method or function body.
+func arkuiRenderBuilderBodyText(roots []*arkuiBuildNode, indent int) string {
+	var b strings.Builder
+	for _, n := range roots {
+		if n == nil || n.skip {
+			continue
+		}
+		writeArkUIComponentNode(&b, n, indent)
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
 // arkuiIsCanRetakeCall reports whether e is a call to If.canRetake(...).
 func arkuiIsCanRetakeCall(e Expr) bool {
 	call, ok := e.(*Call)
@@ -837,6 +1079,9 @@ func parseArkUISequence(ctx *arkuiBuildCtx, stmts []Stmt, allowEmptyPopComp stri
 			continue
 		case *Let:
 			if s.Decl && s.Value == nil && strings.HasPrefix(s.Name, "$capture_") {
+				if ctx.keepCaptureDecls {
+					addArkUIRawStmt(&roots, stack, s)
+				}
 				continue
 			}
 			if declName, _, ref, ok := ctx.localCallableForStmt(s, scope); ok && declName != "" {
@@ -1138,6 +1383,9 @@ func parseArkUIBuilderLambda(ctx *arkuiBuildCtx, ref arkuiLambdaRef, comp string
 			continue
 		case *Let:
 			if s.Decl && s.Value == nil && strings.HasPrefix(s.Name, "$capture_") {
+				if ctx.keepCaptureDecls {
+					addUnknown(raw)
+				}
 				continue
 			}
 			if s.Decl {
@@ -1805,6 +2053,7 @@ func parseArkUIIfNode(ctx *arkuiBuildCtx, ref arkuiLambdaRef, comp string, local
 	}
 	hasCreate := false
 	var lowered *If
+	var rawBefore []Stmt
 	for _, raw := range stmts {
 		switch s := raw.(type) {
 		case *Comment:
@@ -1816,6 +2065,9 @@ func parseArkUIIfNode(ctx *arkuiBuildCtx, ref arkuiLambdaRef, comp string, local
 			continue
 		case *Let:
 			if s.Decl && s.Value == nil && strings.HasPrefix(s.Name, "$capture_") {
+				if ctx.keepCaptureDecls {
+					return nil, false
+				}
 				continue
 			}
 			if declName, _, lref, ok := ctx.localCallableForStmt(s, scope); ok && declName != "" {
@@ -1848,6 +2100,12 @@ func parseArkUIIfNode(ctx *arkuiBuildCtx, ref arkuiLambdaRef, comp string, local
 			}
 			hasCreate = true
 		case *If:
+			if !hasCreate && lowered == nil {
+				// Compiler default-parameter setup can precede If.create().
+				// Preserve it verbatim before the recovered conditional.
+				rawBefore = append(rawBefore, s)
+				continue
+			}
 			if lowered != nil {
 				return nil, false
 			}
@@ -1862,6 +2120,9 @@ func parseArkUIIfNode(ctx *arkuiBuildCtx, ref arkuiLambdaRef, comp string, local
 	node, ok := ctx.parseArkUILoweredIf(st, lowered, comp, scope)
 	if !ok {
 		return nil, false
+	}
+	if len(rawBefore) > 0 {
+		node.RawBefore = append(rawBefore, node.RawBefore...)
 	}
 	return node, true
 }
@@ -2157,6 +2418,9 @@ func parseArkUICustomComponentNode(ctx *arkuiBuildCtx, ref arkuiLambdaRef, comp 
 				continue
 			case *Let:
 				if s.Decl && s.Value == nil && strings.HasPrefix(s.Name, "$capture_") {
+					if ctx.keepCaptureDecls {
+						return false
+					}
 					continue
 				}
 				if _, isArrow := s.Value.(*Arrow); isArrow {
@@ -2310,6 +2574,9 @@ func parseArkUIForEachNode(ctx *arkuiBuildCtx, ref arkuiLambdaRef, comp string, 
 			continue
 		case *Let:
 			if s.Decl && s.Value == nil && strings.HasPrefix(s.Name, "$capture_") {
+				if ctx.keepCaptureDecls {
+					return nil, false
+				}
 				continue
 			}
 			if declName, _, lref, ok := ctx.localCallableForStmt(s, scope); ok && declName != "" {
@@ -3357,11 +3624,16 @@ func buildArkUIPagePlan(f *abc.File, c *abc.Class, info arkuiClassInfo, names me
 	if build == nil {
 		return nil
 	}
+	builderBodies := reconstructArkUIBuilderMethods(f, c, names, cache, build)
 	plan := &arkuiPagePlan{
-		build:        build,
-		skip:         map[*abc.Method]bool{build.InitialRender: true},
-		ctorFilter:   map[*abc.Method]bool{},
-		suppressMain: arkuiSuppressModuleMain(f, c, cache),
+		build:         build,
+		skip:          map[*abc.Method]bool{build.InitialRender: true},
+		ctorFilter:    map[*abc.Method]bool{},
+		builderBodies: builderBodies,
+		suppressMain:  arkuiSuppressModuleMain(f, c, cache),
+	}
+	for m, body := range builderBodies {
+		cache.setArkuiBuilderBody(m, body)
 	}
 	for lm := range build.BuilderLambdas {
 		plan.skip[lm] = true
