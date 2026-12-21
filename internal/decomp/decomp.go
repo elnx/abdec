@@ -28,6 +28,10 @@ type Result struct {
 	Notes     []string
 	// IR reports that the value-IR backend produced this method.
 	IR bool
+	// FallbackReason records why the value-IR backend declined the method.
+	// It is empty for IR methods and for methods with no code; legacy-only
+	// paths that never attempt IR (captured-local methods) also leave it empty.
+	FallbackReason string
 }
 
 type env struct {
@@ -183,12 +187,12 @@ func Method(f *abc.File, m *abc.Method) (res *Result, err error) {
 	if m.Code == nil || len(m.Code.Bytes) == 0 {
 		return &Result{}, nil
 	}
-	d, ok := tryDecompileIR(f, m)
+	d, fallbackReason, ok := tryDecompileIR(f, m)
 	if !ok {
 		d = decompileMethod(f, m)
 	}
 	runPostPasses(d)
-	res = &Result{Stmts: d.stmts, Notes: d.notes, IR: d.ir}
+	res = &Result{Stmts: d.stmts, Notes: d.notes, IR: d.ir, FallbackReason: fallbackReason}
 	res.Decls, res.DeclTypes = d.resultDecls()
 	d.annotateTypes(res)
 	return res, nil

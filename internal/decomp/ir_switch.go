@@ -24,15 +24,16 @@ func irEnabled() bool {
 // The support check and lifter are fail-closed, but the backend is new code;
 // during the migration a method must not be lost if it hits an unexpected
 // shape. The legacy emitter then owns the method exactly as before.
-func tryDecompileIR(f *abc.File, m *abc.Method) (d *dctx, ok bool) {
+func tryDecompileIR(f *abc.File, m *abc.Method) (d *dctx, reason string, ok bool) {
 	if !irEnabled() {
-		return nil, false
+		return nil, "ir disabled", false
 	}
 	defer func() {
 		if recover() != nil {
 			d = nil
+			reason = "panic"
 			ok = false
 		}
 	}()
-	return decompileIR(f, m)
+	return decompileIRReason(f, m)
 }

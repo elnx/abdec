@@ -14,7 +14,7 @@ import (
 func (d *dctx) recoverForOfStmts(stmts []Stmt) []Stmt {
 	proto := newForOfProtocol(stmts)
 	stmts = forOfRewriteList(d, stmts, proto, false, false, nil)
-	stmts = forOfPruneDeadTempAssigns(stmts)
+	stmts = forOfPruneDeadTempAssigns(stmts, proto)
 	return forOfDropOrphanFixupLabels(stmts)
 }
 
@@ -100,6 +100,7 @@ func forOfRewriteList(d *dctx, stmts []Stmt, proto *forOfProtocol, inLoop, inCat
 		prepared = forOfDropRawBreakCloseGuards(prepared, proto)
 		prepared = forOfDropBreakCloseGuards(prepared, proto)
 	}
+	prepared = forOfDropLoopSetupExprs(prepared)
 	return forOfCleanStmtList(prepared, proto, inCatch)
 }
 
@@ -489,6 +490,7 @@ func forOfMarkerLoopAt(d *dctx, stmts []Stmt, i int, proto *forOfProtocol, avoid
 		start = setupStart
 	}
 	elem := forOfFreshNameAvoid(d, bodyRaw, avoid, "v")
+	bodyRaw = forOfUnwrapBodyTries(bodyRaw, proto)
 	newBody := make([]Stmt, 0, len(bodyRaw))
 	for _, s := range forOfCleanBody(bodyRaw, proto) {
 		newBody = append(newBody, forOfSubstValueStmt(s, res.name, elem))
@@ -808,6 +810,7 @@ func forOfFlatLoopAt(d *dctx, stmts []Stmt, i int, proto *forOfProtocol, avoid [
 		return nil, 0, 0, false
 	}
 	elem := forOfFreshNameAvoid(d, bodyRaw, avoid, "v")
+	bodyRaw = forOfUnwrapBodyTries(bodyRaw, proto)
 	newBody := make([]Stmt, 0, len(bodyRaw))
 	for _, s := range forOfCleanBody(bodyRaw, proto) {
 		newBody = append(newBody, forOfSubstValueStmt(s, res.name, elem))
@@ -951,68 +954,142 @@ func forOfDropCloseMarkerComment(stmts []Stmt) []Stmt {
 // forOfPruneDeadTempAssigns drops pure assignments to compiler temporaries
 // that are not read anywhere in the method. Loop recovery leaves materialized
 // register spills after a removed iterator setup; they can name temporaries
-// that no longer exist.
-func forOfPruneDeadTempAssigns(stmts []Stmt) []Stmt {
+// that no longer exist. Protocol value stores such as `v = getIterator(x).next`
+// are also consumed when the target has no remaining reader.
+func forOfPruneDeadTempAssigns(stmts []Stmt, proto *forOfProtocol) []Stmt {
 	counts := map[string]int{}
 	forOfCollectReads(stmts, counts)
-	return forOfDropDeadTempAssignsList(stmts, counts)
+	return forOfDropDeadTempAssignsList(stmts, counts, proto)
 }
 
-func forOfDropDeadTempAssignsList(stmts []Stmt, counts map[string]int) []Stmt {
+func forOfDropDeadTempAssignsList(stmts []Stmt, counts map[string]int, proto *forOfProtocol) []Stmt {
 	out := make([]Stmt, 0, len(stmts))
 	for _, s := range stmts {
 		if a, ok := s.(*Assign); ok {
 			if v, ok := a.Target.(*Var); ok &&
 				!strings.HasPrefix(v.Name, "$lex") && !strings.HasPrefix(v.Name, "$capture") &&
-				(forLooksLikeTemp(v.Name) || strings.HasPrefix(v.Name, "$")) &&
-				counts[v.Name] == 0 && pureExpr(a.Value) {
-				continue
+				(forLooksLikeTemp(v.Name) || strings.HasPrefix(v.Name, "$")) {
+				pure := pureExpr(a.Value)
+				selfReads := 0
+				if proto != nil && forOfProtocolStoreValue(a.Value) {
+					pure = true
+					selfReads = forOfReadCountExpr(a.Value, v.Name)
+				}
+				if pure && (counts[v.Name] == 0 || selfReads > 0 && counts[v.Name] == selfReads) {
+					continue
+				}
 			}
 		}
 		switch x := s.(type) {
 		case *If:
 			cp := *x
-			cp.Then = forOfDropDeadTempAssignsList(x.Then, counts)
-			cp.Else = forOfDropDeadTempAssignsList(x.Else, counts)
+			cp.Then = forOfDropDeadTempAssignsList(x.Then, counts, proto)
+			cp.Else = forOfDropDeadTempAssignsList(x.Else, counts, proto)
 			s = &cp
 		case *While:
 			cp := *x
-			cp.Body = forOfDropDeadTempAssignsList(x.Body, counts)
+			cp.Body = forOfDropDeadTempAssignsList(x.Body, counts, proto)
 			s = &cp
 		case *DoWhile:
 			cp := *x
-			cp.Body = forOfDropDeadTempAssignsList(x.Body, counts)
+			cp.Body = forOfDropDeadTempAssignsList(x.Body, counts, proto)
 			s = &cp
 		case *For:
 			cp := *x
-			cp.Init = forOfDropDeadTempAssignsList(x.Init, counts)
-			cp.Post = forOfDropDeadTempAssignsList(x.Post, counts)
-			cp.Body = forOfDropDeadTempAssignsList(x.Body, counts)
+			cp.Init = forOfDropDeadTempAssignsList(x.Init, counts, proto)
+			cp.Post = forOfDropDeadTempAssignsList(x.Post, counts, proto)
+			cp.Body = forOfDropDeadTempAssignsList(x.Body, counts, proto)
 			s = &cp
 		case *ForOf:
 			cp := *x
-			cp.Body = forOfDropDeadTempAssignsList(x.Body, counts)
+			cp.Body = forOfDropDeadTempAssignsList(x.Body, counts, proto)
 			s = &cp
 		case *Switch:
 			cp := *x
 			cp.Cases = make([]SwitchCase, len(x.Cases))
 			for i, c := range x.Cases {
-				cp.Cases[i] = SwitchCase{Value: c.Value, Body: forOfDropDeadTempAssignsList(c.Body, counts)}
+				cp.Cases[i] = SwitchCase{Value: c.Value, Body: forOfDropDeadTempAssignsList(c.Body, counts, proto)}
 			}
 			s = &cp
 		case *Try:
 			cp := *x
-			cp.Body = forOfDropDeadTempAssignsList(x.Body, counts)
+			cp.Body = forOfDropDeadTempAssignsList(x.Body, counts, proto)
 			cp.Catches = make([]Catch, len(x.Catches))
 			for i, h := range x.Catches {
-				cp.Catches[i] = Catch{Type: h.Type, Param: h.Param, Body: forOfDropDeadTempAssignsList(h.Body, counts)}
+				cp.Catches[i] = Catch{Type: h.Type, Param: h.Param, Body: forOfDropDeadTempAssignsList(h.Body, counts, proto)}
 			}
-			cp.Finally = forOfDropDeadTempAssignsList(x.Finally, counts)
+			cp.Finally = forOfDropDeadTempAssignsList(x.Finally, counts, proto)
 			s = &cp
 		}
 		out = append(out, s)
 	}
 	return out
+}
+
+// forOfProtocolStoreValue reports a value expression that only reads the
+// compiler iterator protocol, such as getIterator(x).next. A Call is excluded
+// so a close call with side effects is never discarded as a dead store.
+func forOfProtocolStoreValue(e Expr) bool {
+	switch x := e.(type) {
+	case *Raw:
+		return forOfRawIteratorValue(x.Text)
+	case *ProtocolExpr:
+		return true
+	case *Prop:
+		return (x.Name == "next" || x.Name == "done") && forOfProtocolStoreValue(x.Obj)
+	}
+	return false
+}
+
+// forOfDropLoopSetupExprs removes the bare `getIterator(xs);` setup expression
+// the compiler emits immediately before a recovered iterator loop. The setup is
+// already represented by the loop header; leaving the expression behind keeps
+// protocol text in otherwise clean for-of output. Only a setup naming the same
+// iterable directly before a ForOf is removed.
+func forOfDropLoopSetupExprs(stmts []Stmt) []Stmt {
+	if len(stmts) < 2 {
+		return stmts
+	}
+	drop := map[int]bool{}
+	for i, s := range stmts {
+		loop, ok := s.(*ForOf)
+		if !ok {
+			continue
+		}
+		for j := i - 1; j >= 0; j-- {
+			if _, ok := stmts[j].(*Comment); ok {
+				continue
+			}
+			ex, ok := stmts[j].(*ExprStmt)
+			if !ok {
+				break
+			}
+			if !forOfSetupExprMatchesIterable(ex.Value, loop.Iterable) {
+				break
+			}
+			drop[j] = true
+		}
+	}
+	if len(drop) == 0 {
+		return stmts
+	}
+	out := make([]Stmt, 0, len(stmts)-len(drop))
+	for i, s := range stmts {
+		if !drop[i] {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func forOfSetupExprMatchesIterable(e Expr, iterable Expr) bool {
+	if arg, ok := forOfIterRawArg(e); ok {
+		return forOfSameIterable(&Raw{Text: arg}, iterable)
+	}
+	if args, ok := forOfRawArgs(e, "getpropiterator"); ok && len(args) == 1 {
+		return forOfSameIterable(&Raw{Text: args[0]}, iterable)
+	}
+	return false
 }
 
 func forOfCollectReads(stmts []Stmt, counts map[string]int) {
@@ -1454,6 +1531,7 @@ func forOfLabeledLoopAt(d *dctx, stmts []Stmt, i int, proto *forOfProtocol, avoi
 	}
 	// Rewrite the remaining result alias copies before cleaning so protocol
 	// cleanup does not mistake a value extraction for a dead temporary store.
+	bodyRaw = forOfUnwrapBodyTries(bodyRaw, proto)
 	newBody := make([]Stmt, 0, len(prefixDecls)+len(bodyRaw))
 	for _, s := range forOfCleanBody(prefixDecls, proto) {
 		newBody = append(newBody, forOfSubstValueStmt(s, res.name, elem))

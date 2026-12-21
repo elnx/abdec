@@ -22,25 +22,34 @@ import "github.com/elnx/abdec/internal/abc"
 // emitter's context. On failure it returns nil,false and leaves f/m untouched;
 // the old emitter remains the fallback.
 func decompileIR(f *abc.File, m *abc.Method) (*dctx, bool) {
+	d, _, ok := decompileIRReason(f, m)
+	return d, ok
+}
+
+// decompileIRReason is decompileIR with the deterministic reason the value-IR
+// backend rejected the method. The reason is empty on success and always a
+// fixed string from the support contract or backend stage, never formatted from
+// map iteration or memory addresses.
+func decompileIRReason(f *abc.File, m *abc.Method) (*dctx, string, bool) {
 	// Decide the bytecode-only part first: an unsupported method must not pay
 	// for a CFG.
-	if _, ok := irPrecheck(m); !ok {
-		return nil, false
+	if reason, ok := irPrecheck(m); !ok {
+		return nil, reason, false
 	}
 	d := newDctx(f, m)
 	d.regions = irChooseRegionsMode(d.cfg, d.regions, !anonymousLambdaMethod(m))
 	d.regionByStart = indexRegionStarts(d.regions)
-	if _, ok := irCheckCFG(d.cfg, d.regions); !ok {
-		return nil, false
+	if reason, ok := irCheckCFG(d.cfg, d.regions); !ok {
+		return nil, reason, false
 	}
 	meth, ok := liftIR(d)
 	if !ok {
-		return nil, false
+		return nil, "lift failed", false
 	}
 	irOptimize(meth)
 	if !emitIR(d, meth) {
-		return nil, false
+		return nil, "emit failed", false
 	}
 	d.ir = true
-	return d, true
+	return d, "", true
 }

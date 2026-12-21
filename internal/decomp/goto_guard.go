@@ -539,7 +539,7 @@ func simplifyLoopGotos(stmts []Stmt) []Stmt {
 		blocked:   map[string]bool{},
 		ambiguous: map[string]bool{},
 	}
-	r.collectList(stmts, nil, false)
+	r.collectList(stmts, nil, false, false)
 	if len(r.labels) == 0 {
 		return stmts
 	}
@@ -597,6 +597,7 @@ const (
 	loopGotoHeader loopGotoCandidateKind = iota + 1
 	loopGotoContinueStub
 	loopGotoReturnUndefined
+	loopGotoBodyEnd
 )
 
 type loopGotoCandidate struct {
@@ -629,11 +630,29 @@ func (r *loopGotoRewriter) add(name string, cand loopGotoCandidate) {
 	r.labels[name] = cand
 }
 
-func (r *loopGotoRewriter) collectList(list []Stmt, curLoop Stmt, inFinally bool) {
+// loopTrailingLabel reports whether the only statements after list[i] are
+// comments or other labels, so jumping to list[i] reaches the end of the loop
+// body and is equivalent to continue.
+func loopTrailingLabel(list []Stmt, i int) bool {
+	for j := i + 1; j < len(list); j++ {
+		switch list[j].(type) {
+		case *Comment, *Label:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func (r *loopGotoRewriter) collectList(list []Stmt, curLoop Stmt, inFinally, bodyEnd bool) {
 	for i, s := range list {
 		switch x := s.(type) {
 		case *Label:
 			r.defs[x.Name]++
+			if bodyEnd && !inFinally && curLoop != nil && loopSupportsContinue(curLoop) && loopTrailingLabel(list, i) {
+				r.add(x.Name, loopGotoCandidate{kind: loopGotoBodyEnd, loop: curLoop})
+				continue
+			}
 			n := i + 1
 			for n < len(list) {
 				if _, ok := list[n].(*Comment); ok {
@@ -668,28 +687,28 @@ func (r *loopGotoRewriter) collectList(list []Stmt, curLoop Stmt, inFinally bool
 				}
 			}
 		case *If:
-			r.collectList(x.Then, curLoop, inFinally)
-			r.collectList(x.Else, curLoop, inFinally)
+			r.collectList(x.Then, curLoop, inFinally, false)
+			r.collectList(x.Else, curLoop, inFinally, false)
 		case *While:
-			r.collectList(x.Body, x, inFinally)
+			r.collectList(x.Body, x, inFinally, true)
 		case *DoWhile:
-			r.collectList(x.Body, x, inFinally)
+			r.collectList(x.Body, x, inFinally, true)
 		case *For:
-			r.collectList(x.Init, curLoop, inFinally)
-			r.collectList(x.Post, curLoop, inFinally)
-			r.collectList(x.Body, x, inFinally)
+			r.collectList(x.Init, curLoop, inFinally, false)
+			r.collectList(x.Post, curLoop, inFinally, false)
+			r.collectList(x.Body, x, inFinally, true)
 		case *ForOf:
-			r.collectList(x.Body, x, inFinally)
+			r.collectList(x.Body, x, inFinally, true)
 		case *Switch:
 			for _, c := range x.Cases {
-				r.collectList(c.Body, curLoop, inFinally)
+				r.collectList(c.Body, curLoop, inFinally, false)
 			}
 		case *Try:
-			r.collectList(x.Body, curLoop, inFinally)
+			r.collectList(x.Body, curLoop, inFinally, false)
 			for _, h := range x.Catches {
-				r.collectList(h.Body, curLoop, inFinally)
+				r.collectList(h.Body, curLoop, inFinally, false)
 			}
-			r.collectList(x.Finally, curLoop, true)
+			r.collectList(x.Finally, curLoop, true, false)
 		}
 	}
 }
@@ -728,7 +747,7 @@ func (r *loopGotoRewriter) replacement(g *Goto, curLoop Stmt, inFinally bool) (S
 			return &Return{Value: undefinedExpr()}, true
 		}
 		return &Return{}, true
-	case loopGotoHeader, loopGotoContinueStub:
+	case loopGotoHeader, loopGotoContinueStub, loopGotoBodyEnd:
 		if curLoop == nil || cand.loop != curLoop || !loopSupportsContinue(curLoop) {
 			return nil, false
 		}
@@ -832,8 +851,13 @@ func (r *loopGotoRewriter) dropHeaderLabels(list []Stmt, refs map[string]bool) [
 		switch x := s.(type) {
 		case *Label:
 			if cand, ok := r.labels[x.Name]; ok &&
-				(cand.kind == loopGotoHeader || cand.kind == loopGotoReturnUndefined) &&
+				(cand.kind == loopGotoHeader || cand.kind == loopGotoReturnUndefined || cand.kind == loopGotoBodyEnd) &&
 				!r.blocked[x.Name] && !refs[x.Name] {
+				if n := len(out); n > 0 {
+					if c, ok := out[n-1].(*Comment); ok && strings.HasPrefix(c.Text, "unstructured jump to block ") {
+						out = out[:n-1]
+					}
+				}
 				continue
 			}
 			out = append(out, s)

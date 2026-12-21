@@ -70,6 +70,7 @@ func (d *dctx) recoverForOfIterator(lp *While) (Stmt, bool) {
 		return nil, false
 	}
 	elem := forOfFreshName(d, body, "v")
+	body = forOfUnwrapBodyTries(body, proto)
 	newBody := make([]Stmt, 0, len(body))
 	for _, s := range forOfCleanBody(body, proto) {
 		newBody = append(newBody, forOfSubstValueStmt(s, shape.resultName, elem))
@@ -111,6 +112,7 @@ func (d *dctx) recoverForOfKeys(lp *While) (Stmt, bool) {
 	if !ok {
 		return nil, false
 	}
+	body = forOfUnwrapBodyTries(body, proto)
 	newBody := forOfPruneDeadStores(d, forOfCleanBody(body, proto), "")
 	if forOfMentionsStmts(newBody, shape.iterName) {
 		return nil, false
@@ -1449,6 +1451,216 @@ func (p *forOfProtocol) unwrapTry(t *Try) ([]Stmt, bool) {
 		return nil, false
 	}
 	return t.Body, true
+}
+
+// closeRethrowTry recognizes the compiler's iterator-close try/catch wrapper
+// around a loop body. Every catch handler must only stage protocol values and
+// rethrow the caught exception on every path; the protected body may contain
+// source statements including continue/break. Non-protocol handlers (empty,
+// swallowing, or carrying any user statement) are rejected so their catch
+// semantics stay visible.
+func (p *forOfProtocol) closeRethrowTry(t *Try) ([]Stmt, bool) {
+	if t == nil || len(t.Catches) == 0 || len(t.Finally) != 0 {
+		return nil, false
+	}
+	for _, h := range t.Catches {
+		if h.Type != "" && h.Type != "any" {
+			return nil, false
+		}
+		if h.Param != "" && h.Param != "$exception" {
+			return nil, false
+		}
+		param := h.Param
+		if param == "" {
+			param = "$exception"
+		}
+		always, ok := p.handlerRethrowsAll(h.Body, param, map[string]bool{})
+		if !ok || !always {
+			return nil, false
+		}
+		if h.Param != "" && forOfMentionsParam(t.Body, h.Param, p) {
+			return nil, false
+		}
+	}
+	return t.Body, true
+}
+
+// handlerRethrowsAll reports whether every path through a close handler only
+// stages protocol temporaries and reaches a rethrow of the caught exception.
+// The second result is false when a statement cannot be classified at all.
+func (p *forOfProtocol) handlerRethrowsAll(stmts []Stmt, param string, aliases map[string]bool) (bool, bool) {
+	sawThrow := false
+	for _, s := range stmts {
+		if sawThrow {
+			switch x := s.(type) {
+			case *Comment:
+				continue
+			case *Throw:
+				if !p.rethrowExpr(x.Value, param, aliases) {
+					return false, false
+				}
+				continue
+			default:
+				return false, false
+			}
+		}
+		switch x := s.(type) {
+		case *Comment:
+			continue
+		case *Let:
+			if x.Value == nil {
+				if x.Name != "" && forOfCloseNoiseName(x.Name) {
+					continue
+				}
+				return false, false
+			}
+			if p.rethrowAlias(x.Value, param, aliases) {
+				if x.Name != "" && forOfCloseNoiseName(x.Name) {
+					aliases[x.Name] = true
+					continue
+				}
+				return false, false
+			}
+			if forOfCloseNoiseName(x.Name) && p.handlerStagingValue(x.Value, param, aliases) {
+				continue
+			}
+			return false, false
+		case *Assign:
+			v, ok := x.Target.(*Var)
+			if !ok || !forOfCloseNoiseName(v.Name) {
+				return false, false
+			}
+			if p.rethrowAlias(x.Value, param, aliases) {
+				aliases[v.Name] = true
+				continue
+			}
+			if !p.handlerStagingValue(x.Value, param, aliases) {
+				return false, false
+			}
+		case *ExprStmt:
+			if !p.handlerStagingValue(x.Value, param, aliases) {
+				return false, false
+			}
+		case *Try:
+			if !p.protocolTry(x) {
+				return false, false
+			}
+		case *Throw:
+			if !p.rethrowExpr(x.Value, param, aliases) {
+				return false, false
+			}
+			sawThrow = true
+		case *If:
+			if !p.handlerCondSafe(x.Cond, param, aliases) {
+				return false, false
+			}
+			thenAliases := cloneBoolMap(aliases)
+			thenAlways, ok := p.handlerRethrowsAll(x.Then, param, thenAliases)
+			if !ok {
+				return false, false
+			}
+			if len(x.Else) > 0 {
+				elseAliases := cloneBoolMap(aliases)
+				elseAlways, ok := p.handlerRethrowsAll(x.Else, param, elseAliases)
+				if !ok {
+					return false, false
+				}
+				if thenAlways && elseAlways {
+					sawThrow = true
+					continue
+				}
+				return false, false
+			}
+			if thenAlways {
+				// The false path continues with the remaining handler statements.
+				continue
+			}
+			return false, false
+		default:
+			return false, false
+		}
+	}
+	return sawThrow, true
+}
+
+// handlerStagingValue reports whether e is a side-effect-free protocol value
+// or exception alias that a close handler may stage before rethrowing.
+func (p *forOfProtocol) handlerStagingValue(e Expr, param string, aliases map[string]bool) bool {
+	if e == nil {
+		return true
+	}
+	switch x := e.(type) {
+	case *Var:
+		return x.Name == param || aliases[x.Name] || p.tempName(x.Name) || forLooksLikeTemp(x.Name)
+	case *Const:
+		return true
+	case *Un:
+		return (x.Op == "!" || x.Op == "!!") && p.handlerStagingValue(x.X, param, aliases)
+	}
+	return p.protocolValue(e)
+}
+
+func (p *forOfProtocol) rethrowAlias(e Expr, param string, aliases map[string]bool) bool {
+	v, ok := e.(*Var)
+	if !ok {
+		return false
+	}
+	return v.Name == param || aliases[v.Name]
+}
+
+func (p *forOfProtocol) rethrowExpr(e Expr, param string, aliases map[string]bool) bool {
+	if e == nil {
+		return false
+	}
+	if v, ok := e.(*Var); ok {
+		return v.Name == param || aliases[v.Name]
+	}
+	return false
+}
+
+// handlerCondSafe accepts pure conditions built only from literal constants,
+// the caught exception, and compiler temporaries. User reads or calls in a
+// handler condition fail closed because dropping the handler would drop them.
+func (p *forOfProtocol) handlerCondSafe(e Expr, param string, aliases map[string]bool) bool {
+	switch x := e.(type) {
+	case *Const:
+		return true
+	case *Var:
+		return x.Name == param || aliases[x.Name] || p.tempName(x.Name) || forLooksLikeTemp(x.Name)
+	case *Un:
+		return (x.Op == "!" || x.Op == "!!") && p.handlerCondSafe(x.X, param, aliases)
+	case *Bin:
+		switch x.Op {
+		case "==", "!=", "===", "!==", "&&", "||":
+			return p.handlerCondSafe(x.L, param, aliases) && p.handlerCondSafe(x.R, param, aliases)
+		}
+	}
+	return false
+}
+
+// forOfUnwrapBodyTries unwraps compiler iterator-close try/catch wrappers at
+// the top level of a loop body. Nested tries keep the existing conservative
+// cleanup so user try/catch statements inside the body stay visible.
+func forOfUnwrapBodyTries(body []Stmt, proto *forOfProtocol) []Stmt {
+	if len(body) == 0 {
+		return body
+	}
+	out := make([]Stmt, 0, len(body))
+	changed := false
+	for _, s := range body {
+		if t, ok := s.(*Try); ok {
+			if inner, ok := proto.closeRethrowTry(t); ok {
+				out = append(out, inner...)
+				changed = true
+				continue
+			}
+		}
+		out = append(out, s)
+	}
+	if !changed {
+		return body
+	}
+	return out
 }
 
 func (p *forOfProtocol) closeStmt(st Stmt) bool {
