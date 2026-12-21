@@ -428,12 +428,14 @@ func lexGuardNameAfter(f *abc.File, m *abc.Method, c *cfg, off int) string {
 		if mn == "throw.undefinedifholewithname" {
 			return stringOperand(f, m, next)
 		}
-		if next.Insn.Jump || isReturn(mn) {
-			return ""
-		}
+		// Only register transport may sit between an environment access and
+		// its hole guard. Calls, loads, stores and other environment accesses
+		// start an unrelated sequence; scanning past them misattributes a
+		// later module-var guard (e.g. hilog) to an earlier captured read.
 		switch mn {
-		case "throw", "rethrow", "throw.undefinedifhole",
-			"ldlexvar", "stlexvar", "newlexenv", "newlexenvwithname", "poplexenv":
+		case "mov", "sta", "nop":
+			continue
+		default:
 			return ""
 		}
 	}

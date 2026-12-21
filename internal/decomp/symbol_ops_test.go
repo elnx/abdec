@@ -431,6 +431,41 @@ func TestUnrelatedGuardDoesNotNameCapture(t *testing.T) {
 	}
 }
 
+// TestHoleGuardDoesNotCrossAnotherLoad checks that a hole guard after an
+// unrelated load is not attributed to an earlier captured read. In release
+// bytecode, `ldlexvar; sta; lda; call...; ldexternalmodulevar; sta;
+// throw.undefinedifholewithname "hilog"` used to name the captured slot after
+// the later module import.
+func TestHoleGuardDoesNotCrossAnotherLoad(t *testing.T) {
+	outer := lexConcat(
+		lexNewEnv(2),
+		lexLda(8), lexStLexVar(0, 0),
+		lexLda(9), lexStLexVar(0, 1),
+		lexDefineFunc(3),
+		lexRet(),
+	)
+	inner := lexConcat(
+		lexLdLexVar(0, 1),
+		lexSta(0),
+		lexLda(1),
+		lexHoleGuard(1), // "other", belonging to the later load, not the capture
+		lexRet(),
+	)
+	f, c := lexSlotFixtureFile(t,
+		lexSlotFixtureMethod{name: "#~@1>#outer", code: outer, numVRegs: 7, numArgs: 6},
+		lexSlotFixtureMethod{name: "#~@1>@2**#inner", code: inner, numVRegs: 2},
+	)
+	d := newTestDctx()
+	d.f, d.m = f, c.Methods[1]
+	d.loadLexVar(testInst(0x003c, immOperand(0), immOperand(1)))
+	if got := exprString(d.acc()); got == "other" {
+		t.Fatalf("later hole guard misattributed to capture: %s", got)
+	}
+	if got := exprString(d.acc()); got != "a2" {
+		t.Fatalf("captured read = %s, want a2", got)
+	}
+}
+
 // TestGuardValueCapturedByLambda checks that a value named by a hole guard in
 // the defining method keeps that name when it is stored into the environment a
 // lambda closes over.
