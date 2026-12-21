@@ -53,6 +53,16 @@ func (s *auditSession) addResidual(method, kind, name string) {
 	s.summary.recordResidual(method, kind, name)
 }
 
+// scanRenderedText scans one rendered method body for residuals and
+// high-value audit indicators using the same final text.
+func (s *auditSession) scanRenderedText(method, text string) {
+	if s == nil || text == "" {
+		return
+	}
+	s.scanRenderedResiduals(method, text)
+	s.scanIndicatorText(method, text)
+}
+
 // scanRenderedResiduals classifies synthetic/scaffold tokens in rendered
 // source text. It is intentionally byte-oriented and skips string literals and
 // block comments so user strings do not inflate residual counts; line comments
@@ -88,7 +98,7 @@ func (s *auditSession) scanMethodResiduals(method string, in auditMethodInput) {
 	if len(in.stmts) > 0 {
 		b.WriteString(stmtsString(in.stmts, 0))
 	}
-	s.scanRenderedResiduals(method, b.String())
+	s.scanRenderedText(method, b.String())
 }
 
 func scanAuditResiduals(text string, visit func(kind, name string)) {

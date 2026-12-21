@@ -121,6 +121,9 @@ func run() error {
 		if line := auditResidualSummaryLine(a.Source, a.AuditSummary); line != "" {
 			fmt.Println(line)
 		}
+		if line := auditIndicatorSummaryLine(a.Source, a.AuditSummary); line != "" {
+			fmt.Println(line)
+		}
 	}
 	return nil
 }
@@ -239,6 +242,28 @@ func auditResidualSummaryLine(source string, summary *decomp.AuditSummary) strin
 	}
 	return fmt.Sprintf("  %-40s audit residuals: %d (%s)", source,
 		summary.Residuals.Total, summary.Residuals.Summary())
+}
+
+// auditIndicatorSummaryLine renders the concise CLI audit indicator summary
+// for one ABC. Indicators are informational and never included in warning
+// totals.
+func auditIndicatorSummaryLine(source string, summary *decomp.AuditSummary) string {
+	if summary == nil || len(summary.Indicators) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(summary.Indicators))
+	total := 0
+	for _, ind := range summary.Indicators {
+		if ind.Count == 0 {
+			continue
+		}
+		total += ind.Count
+		parts = append(parts, fmt.Sprintf("%s=%d", ind.Kind, ind.Count))
+	}
+	if total == 0 {
+		return ""
+	}
+	return fmt.Sprintf("  %-40s audit indicators: %d (%s)", source, total, strings.Join(parts, ", "))
 }
 
 func writeReport(w *project.Writer, rep *report) error {

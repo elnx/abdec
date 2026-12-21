@@ -192,7 +192,7 @@ func TestAuditUndeclaredBackingMemberWarning(t *testing.T) {
 	scope := &auditScope{
 		names:        map[string]bool{},
 		classContext: true,
-		classFields:  map[string]bool{"__known": true, "field": true},
+		classFields:  map[string]bool{"__known": true, "field": true, "__field": true},
 		classMethods: map[*abc.Method]bool{m: true},
 	}
 	s := newAuditSession("entry/src/main/ets/Test.ets", scope)
@@ -202,6 +202,7 @@ func TestAuditUndeclaredBackingMemberWarning(t *testing.T) {
 			&Assign{Target: &Prop{Obj: varExpr("this"), Name: "__missing"}, Value: intExpr(1)},
 			&ExprStmt{Value: &Prop{Obj: varExpr("this"), Name: "__missing2"}},
 			&ExprStmt{Value: &Prop{Obj: varExpr("this"), Name: "__known"}},
+			&ExprStmt{Value: &Prop{Obj: varExpr("this"), Name: "__field"}},
 			&ExprStmt{Value: &Prop{Obj: varExpr("this"), Name: "__proto__"}},
 			&ExprStmt{Value: &Prop{Obj: varExpr("this"), Name: "normal"}},
 		},

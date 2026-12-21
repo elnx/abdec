@@ -180,22 +180,45 @@ type auditScope struct {
 	classContext bool
 	classFields  map[string]bool
 	classMethods map[*abc.Method]bool
+
+	// Audit indicator metadata derived from the file's module imports and
+	// native imports. moduleSinks maps an imported local binding to one of
+	// the conservative sink categories (file, network, clipboard, crypto,
+	// webview). nativeDirect maps a direct native import local to its stable
+	// module:export display name; nativeNamespace records namespace imports
+	// whose member calls are native call sites.
+	moduleSinks     map[string]string
+	nativeDirect    map[string]string
+	nativeNamespace map[string]string
+	nativeImports   []NativeImport
 }
 
 func newAuditScope(f *abc.File, classes []*abc.Class, imports []abc.ModuleImport, native []NativeImport) *auditScope {
 	s := &auditScope{
-		names:        map[string]bool{},
-		classFields:  map[string]bool{},
-		classMethods: map[*abc.Method]bool{},
+		names:           map[string]bool{},
+		classFields:     map[string]bool{},
+		classMethods:    map[*abc.Method]bool{},
+		moduleSinks:     map[string]string{},
+		nativeDirect:    map[string]string{},
+		nativeNamespace: map[string]string{},
 	}
 	for _, imp := range imports {
 		if imp.LocalName != "" {
 			s.names[imp.LocalName] = true
+			if category := auditImportSinkCategory(imp); category != "" {
+				s.moduleSinks[imp.LocalName] = category
+			}
 		}
 	}
 	for _, imp := range native {
 		if imp.Local != "" {
 			s.names[imp.Local] = true
+			s.nativeImports = append(s.nativeImports, imp)
+			if imp.Namespace {
+				s.nativeNamespace[imp.Local] = imp.Request
+			} else {
+				s.nativeDirect[imp.Local] = auditNativeDisplayName(imp)
+			}
 		}
 	}
 	for _, d := range collectModuleVars(f, classes) {
@@ -244,6 +267,52 @@ func newAuditScope(f *abc.File, classes []*abc.Class, imports []abc.ModuleImport
 	return s
 }
 
+func auditPublicRequest(req string) string {
+	if after, ok := strings.CutPrefix(req, "@ohos:"); ok {
+		return "@ohos." + after
+	}
+	return req
+}
+
+// auditImportSinkCategory classifies a module import into one conservative
+// audit sink category. Unknown/project-local imports return "" and are ignored.
+func auditImportSinkCategory(imp abc.ModuleImport) string {
+	req := auditPublicRequest(imp.Request)
+	name := imp.ImportName
+	if name == "" || name == "default" {
+		name = imp.LocalName
+	}
+	switch {
+	case req == "@ohos.pasteboard" || req == "@kit.BasicServicesKit" && name == "pasteboard":
+		return auditSinkClipboard
+	case req == "@ohos.security.cryptoFramework" || strings.HasPrefix(req, "@ohos.security.crypto") ||
+		req == "@kit.CryptoArchitectureKit":
+		return auditSinkCrypto
+	case strings.HasPrefix(req, "@ohos.file.") ||
+		req == "@kit.CoreFileKit" && (name == "fs" || name == "fileIo" || name == "fileUri" || name == "picker"):
+		return auditSinkFile
+	case strings.HasPrefix(req, "@ohos.web.") || req == "@kit.ArkWeb":
+		return auditSinkWebView
+	case strings.HasPrefix(req, "@ohos.net.") || req == "@ohos.request" || req == "@kit.NetworkKit":
+		return auditSinkNetwork
+	}
+	return ""
+}
+
+func auditNativeDisplayName(imp NativeImport) string {
+	export := imp.Import
+	if export == "" || export == "default" {
+		export = imp.Local
+		if len(imp.Used) > 0 && imp.Used[0] != "" {
+			export = imp.Used[0]
+		}
+	}
+	if imp.Request != "" {
+		return imp.Request + ":" + export
+	}
+	return export
+}
+
 func (s *auditScope) has(name string) bool {
 	return s != nil && s.names[name]
 }
@@ -268,22 +337,171 @@ const (
 
 // auditSession collects validation warnings for one generated source file.
 type auditSession struct {
-	file         string
-	scope        *auditScope
-	methodNames  map[*abc.Method]string
-	warnings     []AuditWarning
-	kindRetained map[string]int
-	counts       AuditWarningCounts
-	summary      auditSummaryState
+	file          string
+	scope         *auditScope
+	methodNames   map[*abc.Method]string
+	classFields   map[string]bool
+	classBackings map[string]bool
+	warnings      []AuditWarning
+	kindRetained  map[string]int
+	counts        AuditWarningCounts
+	summary       auditSummaryState
 }
 
 func newAuditSession(file string, scope *auditScope) *auditSession {
-	return &auditSession{
+	s := &auditSession{
 		file:         file,
 		scope:        scope,
 		methodNames:  map[*abc.Method]string{},
 		kindRetained: map[string]int{},
 	}
+	if scope != nil {
+		for _, imp := range scope.nativeImports {
+			for _, used := range imp.Used {
+				if used == "" {
+					continue
+				}
+				name := used
+				if imp.Request != "" {
+					name = imp.Request + ":" + used
+				}
+				s.summary.recordIndicator("", AuditIndicatorNativeExport, name)
+			}
+		}
+	}
+	return s
+}
+
+// setClassFieldPlan records the fields renderClass actually emitted for the
+// class whose methods are audited next. ArkUI classes recover source-level
+// fields (for example @State `x`) while their methods use compiler backing
+// cells (`this.__x`); knowing the rendered field names prevents false
+// undeclared_backing_member warnings without hiding genuinely unknown cells.
+func (s *auditSession) setClassFieldPlan(plan *classFieldPlan) {
+	if s == nil {
+		return
+	}
+	if plan == nil {
+		s.classFields = nil
+		return
+	}
+	fields := make(map[string]bool, len(plan.fields))
+	for _, f := range plan.fields {
+		if f != nil && f.name != "" {
+			fields[f.name] = true
+		}
+	}
+	s.classFields = fields
+}
+
+// setClassContext records the rendered class fields and compiler state
+// backing cells for the class whose methods are audited next.
+func (s *auditSession) setClassContext(f *abc.File, c *abc.Class, cache *methodCache, plan *classFieldPlan) {
+	if s == nil {
+		return
+	}
+	s.setClassFieldPlan(plan)
+	s.classBackings = nil
+	if c == nil || cache == nil {
+		return
+	}
+	backings := map[string]bool{}
+	for _, m := range c.Methods {
+		if m == nil || m.Code == nil {
+			continue
+		}
+		if !(m.IsConstructor() || m.Name == "constructor" || isStaticInitializerMethod(m)) {
+			continue
+		}
+		e := cache.get(f, m)
+		if e == nil || e.res == nil {
+			continue
+		}
+		stmts := normalizeMethodStmtsBase(f, m, cache, e, cachedBodyRewrite(m, e))
+		collectCompilerBackingAssignments(stmts, backings)
+	}
+	if len(backings) > 0 {
+		s.classBackings = backings
+	}
+}
+
+func collectCompilerBackingAssignments(stmts []Stmt, out map[string]bool) {
+	if len(stmts) == 0 || out == nil {
+		return
+	}
+	forEachStmt(stmts, func(stmt Stmt) {
+		assign, ok := stmt.(*Assign)
+		if !ok || assign == nil {
+			return
+		}
+		target, ok := assign.Target.(*Prop)
+		if !ok || target == nil || !strings.HasPrefix(target.Name, "__") || len(target.Name) <= 2 {
+			return
+		}
+		recv, ok := target.Obj.(*Var)
+		if !ok || recv == nil || recv.Name != "this" {
+			return
+		}
+		if strings.HasPrefix(target.Name, "__class_brand_") {
+			if _, ok := assign.Value.(*Const); ok {
+				out[target.Name] = true
+			}
+			return
+		}
+		switch value := assign.Value.(type) {
+		case *New:
+			callee, ok := value.Callee.(*Var)
+			if ok && callee != nil &&
+				(strings.HasPrefix(callee.Name, "ObservedProperty") || strings.HasPrefix(callee.Name, "SynchedProperty")) {
+				out[target.Name] = true
+			}
+		case *Call:
+			callee, ok := value.Callee.(*Prop)
+			if !ok || callee == nil {
+				return
+			}
+			helperRecv, ok := callee.Obj.(*Var)
+			if ok && helperRecv != nil && helperRecv.Name == "this" && isArkuiBackingInitializerMethod(callee.Name) {
+				out[target.Name] = true
+			}
+		}
+	})
+}
+
+func isArkuiBackingInitializerMethod(name string) bool {
+	switch name {
+	case "initializeConsume", "initializeState",
+		"initializeStorageProp", "initializeStorageLink",
+		"initializeLocalStorageProp", "initializeLocalStorageLink",
+		"createStorageProp", "createStorageLink",
+		"createLocalStorageProp", "createLocalStorageLink":
+		return true
+	}
+	return false
+}
+
+func (s *auditSession) hasClassField(name string) bool {
+	if s != nil && s.classFields != nil {
+		if s.classFields[name] {
+			return true
+		}
+		if base, ok := strings.CutPrefix(name, "__"); ok && s.classFields[base] {
+			return true
+		}
+	}
+	if s != nil && s.classBackings[name] {
+		return true
+	}
+	if s == nil {
+		return false
+	}
+	if s.scope.hasClassField(name) {
+		return true
+	}
+	if base, ok := strings.CutPrefix(name, "__"); ok && s.scope.hasClassField(base) {
+		return true
+	}
+	return false
 }
 
 func (s *auditSession) setMethodName(m *abc.Method, name string) {
@@ -322,6 +540,9 @@ func (s *auditSession) addAt(method string, line int, kind, detail string) {
 func (s *auditSession) addAtOrigin(method string, line int, kind, detail string, origin auditWarningOrigin) {
 	if s == nil || kind == "" {
 		return
+	}
+	if strings.TrimSpace(detail) == "" {
+		detail = kind
 	}
 	s.counts.add(kind, 1)
 	s.summary.record(method, kind, detail, origin)
@@ -1359,7 +1580,7 @@ func (a *auditAnalyzer) checkBackingMember(name string) {
 	if len(name) <= 2 || !strings.HasPrefix(name, "__") || knownObjectDunderMembers[name] {
 		return
 	}
-	if a.scope.hasClassField(name) {
+	if a.session.hasClassField(name) {
 		return
 	}
 	key := "backing:" + name
@@ -1553,7 +1774,7 @@ func (s *auditSession) auditRenderedTextAt(method, text string, baseLine int) {
 	if s == nil || text == "" {
 		return
 	}
-	s.scanRenderedResiduals(method, text)
+	s.scanRenderedText(method, text)
 	if baseLine <= 0 {
 		baseLine = 1
 	}

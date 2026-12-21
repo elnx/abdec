@@ -1031,6 +1031,9 @@ func renderClass(b *strings.Builder, f *abc.File, c *abc.Class, seen map[string]
 		fieldPlan.statePlan.rewriteArkuiBuildResult(plan.build)
 	}
 	cache.setClassFieldPlan(c, fieldPlan)
+	if cache.audit != nil {
+		cache.audit.setClassContext(f, c, cache, fieldPlan)
+	}
 	renderClassFieldsWithPlan(b, fieldPlan)
 
 	for _, m := range c.Methods {

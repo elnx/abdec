@@ -21,6 +21,69 @@ const (
 	maxAuditSummaryNameLen     = 160
 )
 
+// Audit indicator kinds. They are conservative, rendered-output signals that
+// help an auditor prioritise native, dynamic-code, WebView and platform sink
+// call sites. Counts are informational and never contribute to
+// AuditWarningCounts.Total or AuditSummary.Total.
+const (
+	AuditIndicatorNativeExport  = "napi_used_export"
+	AuditIndicatorNativeCall    = "napi_call"
+	AuditIndicatorDynamicImport = "dynamic_import"
+	AuditIndicatorDynamicCode   = "dynamic_code"
+	AuditIndicatorWebViewLoad   = "webview_load"
+	AuditIndicatorWebViewScript = "webview_script"
+	AuditIndicatorWebViewAPI    = "webview_api"
+	AuditIndicatorFileSink      = "file_sink"
+	AuditIndicatorNetworkSink   = "network_sink"
+	AuditIndicatorClipboardSink = "clipboard_sink"
+	AuditIndicatorCryptoSink    = "crypto_sink"
+)
+
+// auditIndicatorKinds lists every indicator kind in the stable order used by
+// the summary builder.
+var auditIndicatorKinds = [...]string{
+	AuditIndicatorNativeExport,
+	AuditIndicatorNativeCall,
+	AuditIndicatorDynamicImport,
+	AuditIndicatorDynamicCode,
+	AuditIndicatorWebViewLoad,
+	AuditIndicatorWebViewScript,
+	AuditIndicatorWebViewAPI,
+	AuditIndicatorFileSink,
+	AuditIndicatorNetworkSink,
+	AuditIndicatorClipboardSink,
+	AuditIndicatorCryptoSink,
+}
+
+const (
+	auditSinkFile      = "file"
+	auditSinkNetwork   = "network"
+	auditSinkClipboard = "clipboard"
+	auditSinkCrypto    = "crypto"
+	auditSinkWebView   = "webview"
+)
+
+// AuditIndicatorSummary summarizes one rendered-output indicator with bounded
+// top offenders.
+type AuditIndicatorSummary struct {
+	Kind       string             `json:"kind"`
+	Count      int                `json:"count"`
+	TopNames   []AuditNameCount   `json:"top_names,omitempty"`
+	TopFiles   []AuditNameCount   `json:"top_files,omitempty"`
+	TopMethods []AuditMethodCount `json:"top_methods,omitempty"`
+}
+
+// AuditFileIndexEntry is one compact per-file audit triage entry. The index
+// covers every file with warnings, fallback methods or residuals; it is sorted
+// by file path so auditors can locate files beyond the bounded top_files list.
+type AuditFileIndexEntry struct {
+	File            string              `json:"file"`
+	Warnings        int                 `json:"warnings,omitempty"`
+	FallbackMethods int                 `json:"fallback_methods,omitempty"`
+	Residuals       int                 `json:"residuals,omitempty"`
+	Counts          *AuditWarningCounts `json:"counts,omitempty"`
+}
+
 // AuditNameCount is one named count in an audit summary.
 type AuditNameCount struct {
 	Name  string `json:"name"`
@@ -92,17 +155,19 @@ type AuditResidualSummary struct {
 // AuditSummary is the complete, bounded top-offender summary for one ABC or
 // HAP report entry.
 type AuditSummary struct {
-	Total            int                   `json:"total"`
-	Methods          int                   `json:"methods,omitempty"`
-	IRMethods        int                   `json:"ir_methods,omitempty"`
-	FallbackMethods  int                   `json:"fallback_methods,omitempty"`
-	RawWarnings      int                   `json:"raw_warnings,omitempty"`
-	RenderedWarnings int                   `json:"rendered_warnings,omitempty"`
-	Kinds            []AuditKindSummary    `json:"kinds,omitempty"`
-	TopFiles         []AuditFileSummary    `json:"top_files,omitempty"`
-	TopMethods       []AuditMethodCount    `json:"top_methods,omitempty"`
-	IgnoredAmbient   *AuditAmbientSummary  `json:"ignored_ambient,omitempty"`
-	Residuals        *AuditResidualSummary `json:"residuals,omitempty"`
+	Total            int                     `json:"total"`
+	Methods          int                     `json:"methods,omitempty"`
+	IRMethods        int                     `json:"ir_methods,omitempty"`
+	FallbackMethods  int                     `json:"fallback_methods,omitempty"`
+	RawWarnings      int                     `json:"raw_warnings,omitempty"`
+	RenderedWarnings int                     `json:"rendered_warnings,omitempty"`
+	Kinds            []AuditKindSummary      `json:"kinds,omitempty"`
+	TopFiles         []AuditFileSummary      `json:"top_files,omitempty"`
+	TopMethods       []AuditMethodCount      `json:"top_methods,omitempty"`
+	FileIndex        []AuditFileIndexEntry   `json:"file_index,omitempty"`
+	Indicators       []AuditIndicatorSummary `json:"indicators,omitempty"`
+	IgnoredAmbient   *AuditAmbientSummary    `json:"ignored_ambient,omitempty"`
+	Residuals        *AuditResidualSummary   `json:"residuals,omitempty"`
 }
 
 type auditMethodKey struct {
@@ -127,6 +192,10 @@ type auditSummaryState struct {
 	residualCounts  map[string]int
 	residualNames   map[string]map[string]int
 	residualMethods map[string]map[string]int
+
+	indicatorCounts  map[string]int
+	indicatorNames   map[string]map[string]int
+	indicatorMethods map[string]map[string]int
 }
 
 func (s *auditSummaryState) record(method, kind, detail string, origin auditWarningOrigin) {
@@ -204,6 +273,39 @@ func (s *auditSummaryState) recordResidual(method, kind, name string) {
 		s.residualMethods[kind] = methods
 	}
 	methods[method]++
+}
+
+func (s *auditSummaryState) recordIndicator(method, kind, name string) {
+	if s == nil || kind == "" {
+		return
+	}
+	if s.indicatorCounts == nil {
+		s.indicatorCounts = map[string]int{}
+	}
+	s.indicatorCounts[kind]++
+	name = strings.TrimSpace(name)
+	if name != "" {
+		if s.indicatorNames == nil {
+			s.indicatorNames = map[string]map[string]int{}
+		}
+		names := s.indicatorNames[kind]
+		if names == nil {
+			names = map[string]int{}
+			s.indicatorNames[kind] = names
+		}
+		names[truncateAuditSummaryName(name)]++
+	}
+	if method != "" {
+		if s.indicatorMethods == nil {
+			s.indicatorMethods = map[string]map[string]int{}
+		}
+		methods := s.indicatorMethods[kind]
+		if methods == nil {
+			methods = map[string]int{}
+			s.indicatorMethods[kind] = methods
+		}
+		methods[method]++
+	}
 }
 
 func auditSummaryName(kind, detail string) string {
@@ -335,6 +437,13 @@ type auditSummaryBuilder struct {
 	residualMethods    map[string]map[auditMethodKey]int
 	residualTopFiles   map[string]int
 	residualTopMethods map[auditMethodKey]int
+
+	fileIndex        []AuditFileIndexEntry
+	indicatorTotal   int
+	indicatorCounts  map[string]int
+	indicatorNames   map[string]map[string]int
+	indicatorFiles   map[string]map[string]int
+	indicatorMethods map[string]map[auditMethodKey]int
 }
 
 func newAuditSummaryBuilder() *auditSummaryBuilder {
@@ -350,12 +459,24 @@ func newAuditSummaryBuilder() *auditSummaryBuilder {
 		residualMethods:    map[string]map[auditMethodKey]int{},
 		residualTopFiles:   map[string]int{},
 		residualTopMethods: map[auditMethodKey]int{},
+		indicatorCounts:    map[string]int{},
+		indicatorNames:     map[string]map[string]int{},
+		indicatorFiles:     map[string]map[string]int{},
+		indicatorMethods:   map[string]map[auditMethodKey]int{},
 	}
 }
 
 func (b *auditSummaryBuilder) addFile(file string, methods, irMethods int, counts AuditWarningCounts, state *auditSummaryState) {
 	total := counts.Total()
 	fallback := max(methods-irMethods, 0)
+	fileResidual := 0
+	if state != nil {
+		for _, n := range state.residualCounts {
+			if n > 0 {
+				fileResidual += n
+			}
+		}
+	}
 	b.total += total
 	b.methods += methods
 	b.irMethods += irMethods
@@ -379,6 +500,19 @@ func (b *auditSummaryBuilder) addFile(file string, methods, irMethods int, count
 		c := counts
 		fileSummary.Counts = &c
 		b.files = append(b.files, fileSummary)
+	}
+	if total > 0 || fallback > 0 || fileResidual > 0 {
+		entry := AuditFileIndexEntry{
+			File:            file,
+			Warnings:        total,
+			FallbackMethods: fallback,
+			Residuals:       fileResidual,
+		}
+		if total > 0 {
+			c := counts
+			entry.Counts = &c
+		}
+		b.fileIndex = append(b.fileIndex, entry)
 	}
 	for _, kind := range auditWarningKinds {
 		count := auditWarningKindCount(counts, kind)
@@ -471,11 +605,46 @@ func (b *auditSummaryBuilder) addFile(file string, methods, irMethods int, count
 				b.residualTopMethods[key] += count
 			}
 		}
+		for kind, n := range state.indicatorCounts {
+			if n <= 0 {
+				continue
+			}
+			b.indicatorTotal += n
+			b.indicatorCounts[kind] += n
+			files := b.indicatorFiles[kind]
+			if files == nil {
+				files = map[string]int{}
+				b.indicatorFiles[kind] = files
+			}
+			files[file] += n
+			if names := state.indicatorNames[kind]; len(names) > 0 {
+				dst := b.indicatorNames[kind]
+				if dst == nil {
+					dst = map[string]int{}
+					b.indicatorNames[kind] = dst
+				}
+				for name, count := range names {
+					dst[name] += count
+				}
+			}
+			methods := b.indicatorMethods[kind]
+			if methods == nil {
+				methods = map[auditMethodKey]int{}
+				b.indicatorMethods[kind] = methods
+			}
+			for method, count := range state.indicatorMethods[kind] {
+				if method == "" {
+					continue
+				}
+				methods[auditMethodKey{file: file, method: method}] += count
+			}
+		}
 	}
 }
 
 func (b *auditSummaryBuilder) build() *AuditSummary {
-	if b == nil || (b.total == 0 && b.ambientTotal == 0 && b.residualTotal == 0) {
+	if b == nil || (b.total == 0 && b.ambientTotal == 0 && b.residualTotal == 0 &&
+		b.indicatorTotal == 0 && len(b.fileIndex) == 0) {
 		return nil
 	}
 	out := &AuditSummary{
@@ -487,6 +656,7 @@ func (b *auditSummaryBuilder) build() *AuditSummary {
 		RenderedWarnings: b.renderedWarnings,
 		TopFiles:         topAuditFiles(b.files, maxAuditSummaryTopFiles),
 		TopMethods:       topAuditMethods(b.methodTotals, maxAuditSummaryTopMethods),
+		FileIndex:        sortedAuditFileIndex(b.fileIndex),
 	}
 	for _, kind := range auditWarningKinds {
 		count := b.kindCounts[kind]
@@ -532,6 +702,30 @@ func (b *auditSummaryBuilder) build() *AuditSummary {
 		}
 		out.Residuals = rs
 	}
+	for _, kind := range auditIndicatorKinds {
+		count := b.indicatorCounts[kind]
+		if count == 0 {
+			continue
+		}
+		out.Indicators = append(out.Indicators, AuditIndicatorSummary{
+			Kind:       kind,
+			Count:      count,
+			TopNames:   topAuditNames(b.indicatorNames[kind], maxAuditSummaryNames),
+			TopFiles:   topAuditNames(b.indicatorFiles[kind], maxAuditSummaryKindFiles),
+			TopMethods: topAuditMethods(b.indicatorMethods[kind], maxAuditSummaryKindMethods),
+		})
+	}
+	return out
+}
+
+func sortedAuditFileIndex(entries []AuditFileIndexEntry) []AuditFileIndexEntry {
+	if len(entries) == 0 {
+		return nil
+	}
+	out := append([]AuditFileIndexEntry(nil), entries...)
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].File < out[j].File
+	})
 	return out
 }
 
@@ -593,6 +787,261 @@ func topAuditFiles(files []AuditFileSummary, limit int) []AuditFileSummary {
 		out = out[:limit]
 	}
 	return out
+}
+
+type auditIndicatorToken struct {
+	text string
+	end  int
+}
+
+// scanIndicatorText detects conservative high-value audit indicators in final
+// rendered method text. It is purely lexical and skips comments and strings so
+// literals cannot create false call sites. The only string read intentionally
+// is the target of dynamic `import("...")`, which becomes a stable top_name.
+func (s *auditSession) scanIndicatorText(method, text string) {
+	if s == nil || text == "" {
+		return
+	}
+	tokens := scanAuditIndicatorTokens(text)
+	record := func(kind, name string) {
+		s.summary.recordIndicator(method, kind, name)
+	}
+	var scope *auditScope
+	if s.scope != nil {
+		scope = s.scope
+	}
+	for i, tok := range tokens {
+		if !isAuditIdent(tok.text) {
+			continue
+		}
+		next := ""
+		if i+1 < len(tokens) {
+			next = tokens[i+1].text
+		}
+		prev := ""
+		if i > 0 {
+			prev = tokens[i-1].text
+		}
+		isCall := next == "("
+		if tok.text == "import" && isCall && prev != "." {
+			pos := tok.end
+			if i+1 < len(tokens) {
+				pos = tokens[i+1].end
+			}
+			record(AuditIndicatorDynamicImport, auditImportTargetFromText(text, pos))
+			continue
+		}
+		if tok.text == "eval" && isCall && prev != "." {
+			record(AuditIndicatorDynamicCode, "eval")
+		}
+		if tok.text == "Function" && isCall && prev != "." {
+			record(AuditIndicatorDynamicCode, "Function")
+		}
+		if !isCall {
+			continue
+		}
+		if prev != "." && scope != nil {
+			if name, ok := scope.nativeDirect[tok.text]; ok {
+				record(AuditIndicatorNativeCall, name)
+				continue
+			}
+		}
+		// alias.member(...): resolve imported module sinks and native
+		// namespace calls. Requiring the alias not to follow a dot avoids
+		// treating this.fs.openSync as the imported fs module.
+		if i >= 2 && tokens[i-1].text == "." && isAuditIdent(tokens[i-2].text) &&
+			(i < 3 || tokens[i-3].text != ".") {
+			alias := tokens[i-2].text
+			if scope != nil {
+				if req, ok := scope.nativeNamespace[alias]; ok {
+					name := tok.text
+					if req != "" {
+						name = req + ":" + tok.text
+					}
+					record(AuditIndicatorNativeCall, name)
+					continue
+				}
+				if category := scope.moduleSinks[alias]; category != "" {
+					recordAuditIndicatorCategory(category, tok.text, record)
+					continue
+				}
+				if isAuditGlobalObject(alias) && (tok.text == "eval" || tok.text == "Function") {
+					record(AuditIndicatorDynamicCode, tok.text)
+					continue
+				}
+			}
+		}
+		// Method-name allowlists keep detection conservative when the
+		// receiver is a temporary or alias rather than an imported module.
+		switch {
+		case isAuditWebViewScriptMethod(tok.text):
+			record(AuditIndicatorWebViewScript, tok.text)
+		case isAuditWebViewLoadMethod(tok.text):
+			record(AuditIndicatorWebViewLoad, tok.text)
+		case isAuditNetworkMethodName(tok.text):
+			record(AuditIndicatorNetworkSink, tok.text)
+		case isAuditClipboardMethodName(tok.text):
+			record(AuditIndicatorClipboardSink, tok.text)
+		case isAuditCryptoMethodName(tok.text):
+			record(AuditIndicatorCryptoSink, tok.text)
+		}
+	}
+}
+
+func scanAuditIndicatorTokens(text string) []auditIndicatorToken {
+	out := make([]auditIndicatorToken, 0, len(text)/8)
+	i := 0
+	for i < len(text) {
+		c := text[i]
+		switch {
+		case c == ' ' || c == '\t' || c == '\r' || c == '\n':
+			i++
+		case c == '/' && i+1 < len(text) && text[i+1] == '/':
+			i += 2
+			for i < len(text) && text[i] != '\n' {
+				i++
+			}
+		case c == '/' && i+1 < len(text) && text[i+1] == '*':
+			i += 2
+			for i+1 < len(text) && !(text[i] == '*' && text[i+1] == '/') {
+				i++
+			}
+			if i+1 < len(text) {
+				i += 2
+			} else {
+				i = len(text)
+			}
+		case c == '\'' || c == '"' || c == '`':
+			i = skipAuditQuoted(text, i)
+		case isIdentByte(c):
+			start := i
+			for i < len(text) && isIdentByte(text[i]) {
+				i++
+			}
+			tok := text[start:i]
+			if tok[0] >= '0' && tok[0] <= '9' {
+				continue
+			}
+			out = append(out, auditIndicatorToken{text: tok, end: i})
+		default:
+			if c == '.' || c == '(' {
+				out = append(out, auditIndicatorToken{text: string(c), end: i + 1})
+			}
+			i++
+		}
+	}
+	return out
+}
+
+func isAuditIdent(s string) bool {
+	if s == "" || !isIdentByte(s[0]) || s[0] >= '0' && s[0] <= '9' {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		if !isIdentByte(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func isAuditGlobalObject(name string) bool {
+	switch name {
+	case "globalThis", "window", "global", "self":
+		return true
+	}
+	return false
+}
+
+func auditImportTargetFromText(text string, pos int) string {
+	for pos < len(text) && (text[pos] == ' ' || text[pos] == '\t' || text[pos] == '\r' || text[pos] == '\n') {
+		pos++
+	}
+	if pos >= len(text) {
+		return "dynamic"
+	}
+	q := text[pos]
+	if q != '\'' && q != '"' && q != '`' {
+		return "dynamic"
+	}
+	end := skipAuditQuoted(text, pos)
+	if end <= pos+1 || end > len(text) || text[end-1] != q {
+		return "dynamic"
+	}
+	lit := text[pos:end]
+	if unquoted, err := strconv.Unquote(lit); err == nil {
+		return unquoted
+	}
+	if len(lit) >= 2 {
+		return lit[1 : len(lit)-1]
+	}
+	return "dynamic"
+}
+
+func recordAuditIndicatorCategory(category, member string, record func(kind, name string)) {
+	switch category {
+	case auditSinkFile:
+		record(AuditIndicatorFileSink, member)
+	case auditSinkNetwork:
+		record(AuditIndicatorNetworkSink, member)
+	case auditSinkClipboard:
+		record(AuditIndicatorClipboardSink, member)
+	case auditSinkCrypto:
+		record(AuditIndicatorCryptoSink, member)
+	case auditSinkWebView:
+		switch {
+		case isAuditWebViewScriptMethod(member):
+			record(AuditIndicatorWebViewScript, member)
+		case isAuditWebViewLoadMethod(member):
+			record(AuditIndicatorWebViewLoad, member)
+		default:
+			record(AuditIndicatorWebViewAPI, member)
+		}
+	}
+}
+
+func isAuditWebViewScriptMethod(name string) bool {
+	switch name {
+	case "runJavaScript", "runJavaScriptExt", "runJavaScriptForAgentModeAsync",
+		"javaScriptProxy", "registerJavaScriptProxy",
+		"javaScriptOnDocumentStart", "javaScriptOnDocumentEnd":
+		return true
+	}
+	return false
+}
+
+func isAuditWebViewLoadMethod(name string) bool {
+	switch name {
+	case "loadUrl", "loadData", "loadDataWithBaseUrl", "onLoadIntercept", "preloadUrl":
+		return true
+	}
+	return false
+}
+
+func isAuditNetworkMethodName(name string) bool {
+	switch name {
+	case "createHttp", "createWebSocket", "downloadFile", "uploadFile", "requestInStream":
+		return true
+	}
+	return false
+}
+
+func isAuditClipboardMethodName(name string) bool {
+	switch name {
+	case "getSystemPasteboard":
+		return true
+	}
+	return false
+}
+
+func isAuditCryptoMethodName(name string) bool {
+	switch name {
+	case "createCipher", "createDecipher", "createSign", "createVerify",
+		"createMac", "createMd", "createRandom", "generateKeyPair", "generateKey",
+		"createSymKeyGenerator", "createAsyKeyGenerator", "createKeyAgreement":
+		return true
+	}
+	return false
 }
 
 // summarySnapshot returns the session accumulator for aggregation. The
