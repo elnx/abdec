@@ -22,6 +22,7 @@ const (
 	AuditEmptyIfBranch           = "empty_if_branch"
 	AuditIdenticalTernaryArms    = "identical_ternary_arms"
 	AuditUndefinedPropertyAccess = "undefined_property_access"
+	AuditUndeclaredBackingMember = "undeclared_backing_member"
 	AuditUnsupportedOpcode       = "unsupported_opcode"
 	AuditUnknownOpcode           = "unknown_opcode"
 )
@@ -38,6 +39,7 @@ var auditWarningKinds = [...]string{
 	AuditEmptyIfBranch,
 	AuditIdenticalTernaryArms,
 	AuditUndefinedPropertyAccess,
+	AuditUndeclaredBackingMember,
 	AuditUnsupportedOpcode,
 	AuditUnknownOpcode,
 }
@@ -82,6 +84,7 @@ type AuditWarningCounts struct {
 	EmptyIfBranch           int `json:"empty_if_branch,omitempty"`
 	IdenticalTernaryArms    int `json:"identical_ternary_arms,omitempty"`
 	UndefinedPropertyAccess int `json:"undefined_property_access,omitempty"`
+	UndeclaredBackingMember int `json:"undeclared_backing_member,omitempty"`
 	UnsupportedOpcode       int `json:"unsupported_opcode,omitempty"`
 	UnknownOpcode           int `json:"unknown_opcode,omitempty"`
 }
@@ -106,6 +109,8 @@ func (c *AuditWarningCounts) add(kind string, n int) {
 		c.IdenticalTernaryArms += n
 	case AuditUndefinedPropertyAccess:
 		c.UndefinedPropertyAccess += n
+	case AuditUndeclaredBackingMember:
+		c.UndeclaredBackingMember += n
 	case AuditUnsupportedOpcode:
 		c.UnsupportedOpcode += n
 	case AuditUnknownOpcode:
@@ -123,6 +128,7 @@ func (c *AuditWarningCounts) merge(other AuditWarningCounts) {
 	c.EmptyIfBranch += other.EmptyIfBranch
 	c.IdenticalTernaryArms += other.IdenticalTernaryArms
 	c.UndefinedPropertyAccess += other.UndefinedPropertyAccess
+	c.UndeclaredBackingMember += other.UndeclaredBackingMember
 	c.UnsupportedOpcode += other.UnsupportedOpcode
 	c.UnknownOpcode += other.UnknownOpcode
 }
@@ -132,7 +138,7 @@ func (c AuditWarningCounts) Total() int {
 	return c.UnboundCapture + c.UninitializedCapture + c.UnresolvedLabel +
 		c.UnstructuredControlFlow + c.FreeIdentifier + c.SuspiciousCondition +
 		c.EmptyIfBranch + c.IdenticalTernaryArms + c.UndefinedPropertyAccess +
-		c.UnsupportedOpcode + c.UnknownOpcode
+		c.UndeclaredBackingMember + c.UnsupportedOpcode + c.UnknownOpcode
 }
 
 // Summary renders nonzero counts in a stable, human-readable order.
@@ -151,6 +157,7 @@ func (c AuditWarningCounts) Summary() string {
 		{AuditEmptyIfBranch, c.EmptyIfBranch},
 		{AuditIdenticalTernaryArms, c.IdenticalTernaryArms},
 		{AuditUndefinedPropertyAccess, c.UndefinedPropertyAccess},
+		{AuditUndeclaredBackingMember, c.UndeclaredBackingMember},
 		{AuditUnsupportedOpcode, c.UnsupportedOpcode},
 		{AuditUnknownOpcode, c.UnknownOpcode},
 	}
@@ -167,10 +174,20 @@ func (c AuditWarningCounts) Summary() string {
 // imports, module variables, exports, top-level functions and class names.
 type auditScope struct {
 	names map[string]bool
+
+	// classContext is set when the file has at least one class record, so
+	// backing-member checks only run where class context is available.
+	classContext bool
+	classFields  map[string]bool
+	classMethods map[*abc.Method]bool
 }
 
 func newAuditScope(f *abc.File, classes []*abc.Class, imports []abc.ModuleImport, native []NativeImport) *auditScope {
-	s := &auditScope{names: map[string]bool{}}
+	s := &auditScope{
+		names:        map[string]bool{},
+		classFields:  map[string]bool{},
+		classMethods: map[*abc.Method]bool{},
+	}
 	for _, imp := range imports {
 		if imp.LocalName != "" {
 			s.names[imp.LocalName] = true
@@ -189,6 +206,17 @@ func newAuditScope(f *abc.File, classes []*abc.Class, imports []abc.ModuleImport
 	for _, c := range classes {
 		if c == nil {
 			continue
+		}
+		s.classContext = true
+		for _, field := range c.Fields {
+			if field != nil && field.Name != "" {
+				s.classFields[field.Name] = true
+			}
+		}
+		for _, method := range c.Methods {
+			if method != nil {
+				s.classMethods[method] = true
+			}
 		}
 		if c.Name != "" && validIdent(c.Name) {
 			s.names[c.Name] = true
@@ -218,6 +246,14 @@ func newAuditScope(f *abc.File, classes []*abc.Class, imports []abc.ModuleImport
 
 func (s *auditScope) has(name string) bool {
 	return s != nil && s.names[name]
+}
+
+func (s *auditScope) hasClassField(name string) bool {
+	return s != nil && s.classFields[name]
+}
+
+func (s *auditScope) methodInClass(m *abc.Method) bool {
+	return s != nil && s.classContext && m != nil && s.classMethods[m]
 }
 
 // auditWarningOrigin identifies which validator path emitted a warning. It is
@@ -617,6 +653,7 @@ type auditAnalyzer struct {
 	declared map[string]bool
 	assigned map[string]bool
 
+	inClass      bool
 	warned       map[string]bool
 	checkedConds map[Expr]bool
 	labels       map[string]bool
@@ -640,6 +677,7 @@ func (s *auditSession) auditMethod(m *abc.Method, in auditMethodInput) {
 		line:         in.line,
 		proven:       in.provenCaptures,
 		bound:        map[string]bool{"this": true, "arguments": true, "$exception": true, "$item": true},
+		inClass:      s.scope.methodInClass(m),
 		declared:     map[string]bool{},
 		assigned:     map[string]bool{},
 		warned:       map[string]bool{},
@@ -686,6 +724,7 @@ func (s *auditSession) auditMethod(m *abc.Method, in auditMethodInput) {
 	a.collectMarkers(in.stmts)
 	a.reportMarkers()
 	a.walkStmts(in.stmts, initState)
+	s.scanMethodResiduals(a.method, in)
 }
 
 // collectBindings records every name declared by the method body and every
@@ -1229,6 +1268,9 @@ func (a *auditAnalyzer) visitExpr(e Expr, state map[string]bool) {
 		if isUndefinedReceiver(x.Obj) {
 			a.add(AuditUndefinedPropertyAccess, "property access on undefined: "+exprString(x))
 		}
+		if v, ok := x.Obj.(*Var); ok && v.Name == "this" {
+			a.checkBackingMember(x.Name)
+		}
 		a.visitExpr(x.Obj, state)
 	case *Index:
 		a.visitExpr(x.Obj, state)
@@ -1291,6 +1333,41 @@ func (a *auditAnalyzer) analyzeArrow(arrow *Arrow, state map[string]bool) {
 		a.visitExpr(arrow.Result, arrowState)
 	}
 	_ = a.walkStmts(arrow.Body, arrowState)
+}
+
+// knownObjectDunderMembers are JavaScript object intrinsics that use a double
+// underscore prefix but are not ArkTS backing fields.
+var knownObjectDunderMembers = map[string]bool{
+	"__proto__":        true,
+	"__defineGetter__": true,
+	"__defineSetter__": true,
+	"__lookupGetter__": true,
+	"__lookupSetter__": true,
+	"__esModule":       true,
+}
+
+// checkBackingMember reports an undeclared this.__* backing-member read or
+// write when the method belongs to a class and the file-level class context is
+// available. The check is intentionally narrow: ordinary member checking is
+// noisy because field inference varies across classes, while double-underscore
+// names are compiler backing fields that the class field renderer never
+// declares.
+func (a *auditAnalyzer) checkBackingMember(name string) {
+	if a == nil || !a.inClass || a.scope == nil || !a.scope.classContext {
+		return
+	}
+	if len(name) <= 2 || !strings.HasPrefix(name, "__") || knownObjectDunderMembers[name] {
+		return
+	}
+	if a.scope.hasClassField(name) {
+		return
+	}
+	key := "backing:" + name
+	if a.warned[key] {
+		return
+	}
+	a.warned[key] = true
+	a.add(AuditUndeclaredBackingMember, "undeclared backing member this."+name)
 }
 
 func (a *auditAnalyzer) readIdentifier(name string, state map[string]bool) {
@@ -1476,6 +1553,7 @@ func (s *auditSession) auditRenderedTextAt(method, text string, baseLine int) {
 	if s == nil || text == "" {
 		return
 	}
+	s.scanRenderedResiduals(method, text)
 	if baseLine <= 0 {
 		baseLine = 1
 	}

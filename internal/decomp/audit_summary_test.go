@@ -139,6 +139,7 @@ func TestAuditSummaryNameExtraction(t *testing.T) {
 		{AuditUnboundCapture, "$capture_missing is read without a declaration or assignment", "$capture_missing"},
 		{AuditUninitializedCapture, "$lex0_0 is read without an initializer (rendered text)", "$lex0_0"},
 		{AuditUndefinedPropertyAccess, "property access on undefined: undefined.release", "undefined.release"},
+		{AuditUndeclaredBackingMember, "undeclared backing member this.__state", "this.__state"},
 		{AuditSuspiciousCondition, "constant comparison: undefined != undefined", "undefined != undefined"},
 		{AuditEmptyIfBranch, "if has empty then branch: v8.isNegative()", "v8.isNegative()"},
 		{AuditIdenticalTernaryArms, "ternary has identical arms: this.record", "this.record"},

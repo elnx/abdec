@@ -19,6 +19,9 @@ type FileMetrics struct {
 	Strings        int     `json:"strings"`
 	StringRecall   float64 `json:"string_recall"`
 	Score          float64 `json:"score"`
+	// Audit holds informational residual/scaffolding metrics. It is excluded
+	// from compositeScore and does not alter any existing similarity field.
+	Audit AuditMetrics `json:"audit"`
 }
 
 const (
@@ -33,6 +36,8 @@ func CompareText(source, output string) FileMetrics {
 	var m FileMetrics
 	srcTokens := lexArkTS([]byte(source))
 	outTokens := lexArkTS([]byte(stripDecompilerArtifacts(output)))
+
+	m.Audit = measureAuditMetrics(output, outTokens)
 
 	src := significantTokens(srcTokens)
 	out := significantTokens(outTokens)

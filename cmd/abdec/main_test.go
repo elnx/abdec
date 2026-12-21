@@ -78,6 +78,20 @@ func TestAuditSummaryAndReportFields(t *testing.T) {
 			GlobalProbe: 2,
 			TopNames:    []decomp.AuditNameCount{{Name: "Ambient", Count: 2}},
 		},
+		Residuals: &decomp.AuditResidualSummary{
+			Total: 4,
+			Kinds: []decomp.AuditResidualKindSummary{
+				{Kind: decomp.AuditResidualElidedCatch, Count: 3},
+				{Kind: decomp.AuditResidualTempName, Count: 1},
+			},
+		},
+	}
+	if line := auditResidualSummaryLine("x.abc", summary); !strings.Contains(line, "audit residuals: 4") ||
+		!strings.Contains(line, "elided_catch=3") {
+		t.Fatalf("residual summary line = %q", line)
+	}
+	if line := auditResidualSummaryLine("x.abc", nil); line != "" {
+		t.Fatalf("nil residual summary line = %q", line)
 	}
 	rep := report{
 		Tool: "abdec",
@@ -128,6 +142,13 @@ func TestAuditSummaryAndReportFields(t *testing.T) {
 	if got := doc.ABC[0].Summary.IgnoredAmbient; got == nil || got.Total != 2 || got.GlobalProbe != 2 ||
 		len(got.TopNames) != 1 || got.TopNames[0].Name != "Ambient" {
 		t.Fatalf("report ignored ambient = %+v", got)
+	}
+	if got := doc.ABC[0].Summary.Residuals; got == nil || got.Total != 4 || len(got.Kinds) != 2 ||
+		got.Kinds[0].Kind != decomp.AuditResidualElidedCatch || got.Kinds[0].Count != 3 {
+		t.Fatalf("report residuals = %+v", got)
+	}
+	if got := doc.ABC[0].Summary.Total; got != 3 {
+		t.Fatalf("residuals inflated warning total: %d", got)
 	}
 
 	empty := report{Tool: "abdec", ABC: []abcReport{{Source: "y.abc"}}}

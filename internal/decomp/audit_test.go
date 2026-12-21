@@ -576,6 +576,8 @@ func auditCountForKind(c AuditWarningCounts, kind string) int {
 		return c.IdenticalTernaryArms
 	case AuditUndefinedPropertyAccess:
 		return c.UndefinedPropertyAccess
+	case AuditUndeclaredBackingMember:
+		return c.UndeclaredBackingMember
 	case AuditUnsupportedOpcode:
 		return c.UnsupportedOpcode
 	case AuditUnknownOpcode:

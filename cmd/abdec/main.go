@@ -117,6 +117,9 @@ func run() error {
 		if line := auditSummaryLine(a.Source, a.AuditWarningCounts); line != "" {
 			fmt.Println(line)
 		}
+		if line := auditResidualSummaryLine(a.Source, a.AuditSummary); line != "" {
+			fmt.Println(line)
+		}
 	}
 	return nil
 }
@@ -224,6 +227,16 @@ func auditSummaryLine(source string, counts *decomp.AuditWarningCounts) string {
 		return ""
 	}
 	return fmt.Sprintf("  %-40s audit warnings: %d (%s)", source, total, counts.Summary())
+}
+
+// auditResidualSummaryLine renders the concise CLI residual summary for one
+// ABC. Residuals are informational and never included in audit warning totals.
+func auditResidualSummaryLine(source string, summary *decomp.AuditSummary) string {
+	if summary == nil || summary.Residuals == nil || summary.Residuals.Total == 0 {
+		return ""
+	}
+	return fmt.Sprintf("  %-40s audit residuals: %d (%s)", source,
+		summary.Residuals.Total, summary.Residuals.Summary())
 }
 
 func writeReport(w *project.Writer, rep *report) error {

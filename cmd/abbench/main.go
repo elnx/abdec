@@ -173,6 +173,10 @@ func run() error {
 		sum.Cases, sum.CasesOK, sum.Score, sum.FileScore)
 	fmt.Printf("  token_f1=%.3f ngram=%.3f decl=%.3f strings=%.3f\n",
 		sum.Metrics.TokenF1, sum.Metrics.NgramDice, sum.Metrics.DeclRecall, sum.Metrics.StringRecall)
+	a := sum.Metrics.Audit
+	fmt.Printf("  audit: residuals=%d (elided_catch=%d goto=%d capture=%d module_lex=%d temp=%d) any=%d synthetic=%.3f\n",
+		a.Residuals, a.ElidedCatch, a.GotoLabels, a.CaptureCells, a.ModuleLexCells,
+		a.TempNames, a.AnyAnnotations, a.SyntheticTokenRatio)
 	fmt.Printf("  json=%s md=%s\n", *jsonOut, *mdOut)
 	return nil
 }
@@ -212,6 +216,7 @@ func summarize(results []bench.CaseResult) summary {
 			m.OutputTokens += f.Metrics.OutputTokens
 			m.Declarations += f.Metrics.Declarations
 			m.Strings += f.Metrics.Strings
+			m.Audit.Merge(f.Metrics.Audit)
 		}
 	}
 	if len(results) > 0 {
@@ -275,7 +280,16 @@ func writeMarkdown(p string, rep report) error {
 	fmt.Fprintf(&b, "| Token F1 | %.3f |\n", rep.Summary.Metrics.TokenF1)
 	fmt.Fprintf(&b, "| 4-gram Dice | %.3f |\n", rep.Summary.Metrics.NgramDice)
 	fmt.Fprintf(&b, "| 声明召回 | %.3f |\n", rep.Summary.Metrics.DeclRecall)
-	fmt.Fprintf(&b, "| 字符串召回 | %.3f |\n\n", rep.Summary.Metrics.StringRecall)
+	fmt.Fprintf(&b, "| 字符串召回 | %.3f |\n", rep.Summary.Metrics.StringRecall)
+	audit := rep.Summary.Metrics.Audit
+	fmt.Fprintf(&b, "| 输出字节数 | %d |\n", audit.OutputBytes)
+	fmt.Fprintf(&b, "| 审计残留总数 | %d |\n", audit.Residuals)
+	fmt.Fprintf(&b, "| 残留脚手架明细 | elided_catch=%d, initialRender=%d, observeComponentCreation2=%d, goto=%d, capture=%d, moduleLex=%d, temp=%d |\n",
+		audit.ElidedCatch, audit.RawInitialRender, audit.ObserveComponentCreation,
+		audit.GotoLabels, audit.CaptureCells, audit.ModuleLexCells, audit.TempNames)
+	fmt.Fprintf(&b, "| `: any` 标注 | %d |\n", audit.AnyAnnotations)
+	fmt.Fprintf(&b, "| 合成标识符比例 | %.3f（%d/%d） |\n\n",
+		audit.SyntheticTokenRatio, audit.SyntheticTokens, audit.SyntheticTokens+audit.RealTokens)
 
 	sorted := append([]bench.CaseResult(nil), rep.Cases...)
 	sort.Slice(sorted, func(i, j int) bool {
@@ -305,6 +319,72 @@ func writeMarkdown(p string, rep report) error {
 		fmt.Fprintf(&b, "| %s | %.1f | %d/%d | %.3f | %.3f | %.3f |\n",
 			c.Name, c.Metrics.Score, c.MatchedFiles, c.Files,
 			c.Metrics.TokenF1, c.Metrics.DeclRecall, c.Metrics.StringRecall)
+	}
+
+	auditSorted := append([]bench.CaseResult(nil), rep.Cases...)
+	sort.Slice(auditSorted, func(i, j int) bool {
+		ai, aj := auditSorted[i].Metrics.Audit.Residuals, auditSorted[j].Metrics.Audit.Residuals
+		if ai != aj {
+			return ai > aj
+		}
+		return auditSorted[i].Name < auditSorted[j].Name
+	})
+	fmt.Fprintf(&b, "\n## 审计残留最多的 15 个用例\n\n")
+	fmt.Fprintf(&b, "| 用例 | 残留 | elided_catch | goto | capture | temp | `: any` | 输出字节 |\n")
+	fmt.Fprintf(&b, "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
+	for i, c := range auditSorted {
+		if i == 15 {
+			break
+		}
+		a := c.Metrics.Audit
+		fmt.Fprintf(&b, "| %s | %d | %d | %d | %d | %d | %d | %d |\n",
+			c.Name, a.Residuals, a.ElidedCatch, a.GotoLabels, a.CaptureCells,
+			a.TempNames, a.AnyAnnotations, a.OutputBytes)
+	}
+
+	type auditFileRow struct {
+		caseName string
+		file     string
+		audit    bench.AuditMetrics
+	}
+	var auditFiles []auditFileRow
+	for _, c := range rep.Cases {
+		for _, f := range c.FileResults {
+			if f.Empty {
+				continue
+			}
+			file := f.Output
+			if file == "" {
+				file = f.Source
+			}
+			auditFiles = append(auditFiles, auditFileRow{
+				caseName: c.Name,
+				file:     file,
+				audit:    f.Metrics.Audit,
+			})
+		}
+	}
+	sort.Slice(auditFiles, func(i, j int) bool {
+		ai, aj := auditFiles[i].audit.Residuals, auditFiles[j].audit.Residuals
+		if ai != aj {
+			return ai > aj
+		}
+		if auditFiles[i].caseName != auditFiles[j].caseName {
+			return auditFiles[i].caseName < auditFiles[j].caseName
+		}
+		return auditFiles[i].file < auditFiles[j].file
+	})
+	fmt.Fprintf(&b, "\n## 审计残留最多的 15 个文件\n\n")
+	fmt.Fprintf(&b, "| 用例 | 文件 | 残留 | goto | capture | temp | `: any` | 输出字节 |\n")
+	fmt.Fprintf(&b, "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |\n")
+	for i, row := range auditFiles {
+		if i == 15 {
+			break
+		}
+		a := row.audit
+		fmt.Fprintf(&b, "| %s | %s | %d | %d | %d | %d | %d | %d |\n",
+			row.caseName, row.file, a.Residuals, a.GotoLabels, a.CaptureCells,
+			a.TempNames, a.AnyAnnotations, a.OutputBytes)
 	}
 
 	var failed []bench.CaseResult

@@ -118,6 +118,7 @@ func aggregateMetrics(files []FileResult) FileMetrics {
 		sum.Declarations += f.Metrics.Declarations
 		sum.Strings += f.Metrics.Strings
 		sum.Score += f.Metrics.Score
+		sum.Audit.Merge(f.Metrics.Audit)
 	}
 	if n == 0 {
 		return FileMetrics{}

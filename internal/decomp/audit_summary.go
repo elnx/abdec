@@ -67,19 +67,42 @@ type AuditAmbientSummary struct {
 	TopMethods  []AuditMethodCount `json:"top_methods,omitempty"`
 }
 
+// AuditResidualKindSummary summarizes one class of compiler/synthetic residual
+// found in generated source with bounded top offenders.
+type AuditResidualKindSummary struct {
+	Kind       string             `json:"kind"`
+	Count      int                `json:"count"`
+	TopNames   []AuditNameCount   `json:"top_names,omitempty"`
+	TopFiles   []AuditNameCount   `json:"top_files,omitempty"`
+	TopMethods []AuditMethodCount `json:"top_methods,omitempty"`
+}
+
+// AuditResidualSummary accounts for compiler scaffold and synthetic bytes in
+// generated source (`catch (any) elided`, raw ArkUI compiler names, capture and
+// module-lex cells, explicit gotos, and temporary registers). It is
+// informational: its counts are never included in AuditWarningCounts.Total or
+// AuditSummary.Total.
+type AuditResidualSummary struct {
+	Total      int                        `json:"total"`
+	Kinds      []AuditResidualKindSummary `json:"kinds,omitempty"`
+	TopFiles   []AuditNameCount           `json:"top_files,omitempty"`
+	TopMethods []AuditMethodCount         `json:"top_methods,omitempty"`
+}
+
 // AuditSummary is the complete, bounded top-offender summary for one ABC or
 // HAP report entry.
 type AuditSummary struct {
-	Total            int                  `json:"total"`
-	Methods          int                  `json:"methods,omitempty"`
-	IRMethods        int                  `json:"ir_methods,omitempty"`
-	FallbackMethods  int                  `json:"fallback_methods,omitempty"`
-	RawWarnings      int                  `json:"raw_warnings,omitempty"`
-	RenderedWarnings int                  `json:"rendered_warnings,omitempty"`
-	Kinds            []AuditKindSummary   `json:"kinds,omitempty"`
-	TopFiles         []AuditFileSummary   `json:"top_files,omitempty"`
-	TopMethods       []AuditMethodCount   `json:"top_methods,omitempty"`
-	IgnoredAmbient   *AuditAmbientSummary `json:"ignored_ambient,omitempty"`
+	Total            int                   `json:"total"`
+	Methods          int                   `json:"methods,omitempty"`
+	IRMethods        int                   `json:"ir_methods,omitempty"`
+	FallbackMethods  int                   `json:"fallback_methods,omitempty"`
+	RawWarnings      int                   `json:"raw_warnings,omitempty"`
+	RenderedWarnings int                   `json:"rendered_warnings,omitempty"`
+	Kinds            []AuditKindSummary    `json:"kinds,omitempty"`
+	TopFiles         []AuditFileSummary    `json:"top_files,omitempty"`
+	TopMethods       []AuditMethodCount    `json:"top_methods,omitempty"`
+	IgnoredAmbient   *AuditAmbientSummary  `json:"ignored_ambient,omitempty"`
+	Residuals        *AuditResidualSummary `json:"residuals,omitempty"`
 }
 
 type auditMethodKey struct {
@@ -100,6 +123,10 @@ type auditSummaryState struct {
 	ambientGlobalProbe int
 	ambientNames       map[string]int
 	ambientMethods     map[string]int
+
+	residualCounts  map[string]int
+	residualNames   map[string]map[string]int
+	residualMethods map[string]map[string]int
 }
 
 func (s *auditSummaryState) record(method, kind, detail string, origin auditWarningOrigin) {
@@ -149,6 +176,36 @@ func (s *auditSummaryState) recordAmbientProbe(method, name string) {
 	s.ambientMethods[method]++
 }
 
+func (s *auditSummaryState) recordResidual(method, kind, name string) {
+	if s == nil || kind == "" {
+		return
+	}
+	if s.residualCounts == nil {
+		s.residualCounts = map[string]int{}
+	}
+	s.residualCounts[kind]++
+	if name != "" {
+		if s.residualNames == nil {
+			s.residualNames = map[string]map[string]int{}
+		}
+		names := s.residualNames[kind]
+		if names == nil {
+			names = map[string]int{}
+			s.residualNames[kind] = names
+		}
+		names[truncateAuditSummaryName(name)]++
+	}
+	if s.residualMethods == nil {
+		s.residualMethods = map[string]map[string]int{}
+	}
+	methods := s.residualMethods[kind]
+	if methods == nil {
+		methods = map[string]int{}
+		s.residualMethods[kind] = methods
+	}
+	methods[method]++
+}
+
 func auditSummaryName(kind, detail string) string {
 	detail = strings.TrimSpace(detail)
 	var name string
@@ -195,6 +252,10 @@ func auditSummaryName(kind, detail string) string {
 		if rest, ok := strings.CutPrefix(detail, "property access on undefined: "); ok {
 			name = rest
 		}
+	case AuditUndeclaredBackingMember:
+		if rest, ok := strings.CutPrefix(detail, "undeclared backing member "); ok {
+			name = rest
+		}
 	case AuditUnsupportedOpcode, AuditUnknownOpcode:
 		name = strings.TrimPrefix(detail, "// ")
 	default:
@@ -237,6 +298,8 @@ func auditWarningKindCount(c AuditWarningCounts, kind string) int {
 		return c.IdenticalTernaryArms
 	case AuditUndefinedPropertyAccess:
 		return c.UndefinedPropertyAccess
+	case AuditUndeclaredBackingMember:
+		return c.UndeclaredBackingMember
 	case AuditUnsupportedOpcode:
 		return c.UnsupportedOpcode
 	case AuditUnknownOpcode:
@@ -264,15 +327,29 @@ type auditSummaryBuilder struct {
 	ambientNames       map[string]int
 	ambientFiles       map[string]int
 	ambientMethods     map[auditMethodKey]int
+
+	residualTotal      int
+	residualCounts     map[string]int
+	residualNames      map[string]map[string]int
+	residualFiles      map[string]map[string]int
+	residualMethods    map[string]map[auditMethodKey]int
+	residualTopFiles   map[string]int
+	residualTopMethods map[auditMethodKey]int
 }
 
 func newAuditSummaryBuilder() *auditSummaryBuilder {
 	return &auditSummaryBuilder{
-		kindCounts:   map[string]int{},
-		kindNames:    map[string]map[string]int{},
-		kindFiles:    map[string]map[string]int{},
-		kindMethods:  map[string]map[auditMethodKey]int{},
-		methodTotals: map[auditMethodKey]int{},
+		kindCounts:         map[string]int{},
+		kindNames:          map[string]map[string]int{},
+		kindFiles:          map[string]map[string]int{},
+		kindMethods:        map[string]map[auditMethodKey]int{},
+		methodTotals:       map[auditMethodKey]int{},
+		residualCounts:     map[string]int{},
+		residualNames:      map[string]map[string]int{},
+		residualFiles:      map[string]map[string]int{},
+		residualMethods:    map[string]map[auditMethodKey]int{},
+		residualTopFiles:   map[string]int{},
+		residualTopMethods: map[auditMethodKey]int{},
 	}
 }
 
@@ -360,11 +437,45 @@ func (b *auditSummaryBuilder) addFile(file string, methods, irMethods int, count
 				b.ambientMethods[auditMethodKey{file: file, method: method}] += n
 			}
 		}
+		for kind, n := range state.residualCounts {
+			if n <= 0 {
+				continue
+			}
+			b.residualTotal += n
+			b.residualCounts[kind] += n
+			b.residualTopFiles[file] += n
+			files := b.residualFiles[kind]
+			if files == nil {
+				files = map[string]int{}
+				b.residualFiles[kind] = files
+			}
+			files[file] += n
+			if names := state.residualNames[kind]; len(names) > 0 {
+				dst := b.residualNames[kind]
+				if dst == nil {
+					dst = map[string]int{}
+					b.residualNames[kind] = dst
+				}
+				for name, count := range names {
+					dst[name] += count
+				}
+			}
+			methods := b.residualMethods[kind]
+			if methods == nil {
+				methods = map[auditMethodKey]int{}
+				b.residualMethods[kind] = methods
+			}
+			for method, count := range state.residualMethods[kind] {
+				key := auditMethodKey{file: file, method: method}
+				methods[key] += count
+				b.residualTopMethods[key] += count
+			}
+		}
 	}
 }
 
 func (b *auditSummaryBuilder) build() *AuditSummary {
-	if b == nil || (b.total == 0 && b.ambientTotal == 0) {
+	if b == nil || (b.total == 0 && b.ambientTotal == 0 && b.residualTotal == 0) {
 		return nil
 	}
 	out := &AuditSummary{
@@ -399,6 +510,27 @@ func (b *auditSummaryBuilder) build() *AuditSummary {
 			TopFiles:    topAuditNames(b.ambientFiles, maxAuditSummaryKindFiles),
 			TopMethods:  topAuditMethods(b.ambientMethods, maxAuditSummaryKindMethods),
 		}
+	}
+	if b.residualTotal > 0 {
+		rs := &AuditResidualSummary{
+			Total:      b.residualTotal,
+			TopFiles:   topAuditNames(b.residualTopFiles, maxAuditSummaryKindFiles),
+			TopMethods: topAuditMethods(b.residualTopMethods, maxAuditSummaryKindMethods),
+		}
+		for _, kind := range auditResidualKinds {
+			count := b.residualCounts[kind]
+			if count == 0 {
+				continue
+			}
+			rs.Kinds = append(rs.Kinds, AuditResidualKindSummary{
+				Kind:       kind,
+				Count:      count,
+				TopNames:   topAuditNames(b.residualNames[kind], maxAuditSummaryNames),
+				TopFiles:   topAuditNames(b.residualFiles[kind], maxAuditSummaryKindFiles),
+				TopMethods: topAuditMethods(b.residualMethods[kind], maxAuditSummaryKindMethods),
+			})
+		}
+		out.Residuals = rs
 	}
 	return out
 }
