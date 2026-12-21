@@ -129,3 +129,55 @@ func TestLambdaRawExpressionCaptureInlines(t *testing.T) {
 		}
 	}
 }
+
+// TestEnumInstallerAcrossConditionalJoinKeepsName covers the z253 module-enum
+// shape: a module enum object is stored in a module lexical slot, passed to
+// its `#%#Name` installer after a conditional branch join, and read by nested
+// methods. Registers live across a conditional join must not be reset, and the
+// slot must keep the enum binding name instead of falling back to a generated
+// module cell.
+func TestEnumInstallerAcrossConditionalJoinKeepsName(t *testing.T) {
+	// Layout:
+	//  0 newlexenv 2          2 bytes
+	//  2 ldundefined          1
+	//  3 stlexvar 0,0         2
+	//  5 definefunc 3         5  (method 1: #%#Color)
+	// 10 sta 0                2
+	// 12 ldlexvar 0,0         2
+	// 14 sta 1                2
+	// 16 jnez +7 -> 23        2
+	// 18 createemptyobject    1
+	// 19 sta 1                2
+	// 21 stlexvar 0,0         2
+	// 23 lda 0                2  (conditional join target)
+	// 25 callarg1 0, v1       3
+	// 28 definefunc 4         5  (method 2: reader)
+	// 33 ret                  1
+	main := lexConcat(
+		lexNewEnv(2),
+		[]byte{0x00},
+		lexStLexVar(0, 0),
+		lexDefineFunc(3),
+		lexSta(0),
+		lexLdLexVar(0, 0),
+		lexSta(1),
+		[]byte{0x51, 0x07},
+		[]byte{0x04},
+		lexSta(1),
+		lexStLexVar(0, 0),
+		lexLda(0),
+		[]byte{0x2a, 0x00, 0x01},
+		lexDefineFunc(4),
+		lexRet(),
+	)
+	reader := lexConcat(lexLdLexVar(0, 0), lexRet())
+	f, c := lexSlotFixtureFile(t,
+		lexSlotFixtureMethod{name: "func_main_0", code: main, numVRegs: 3, numArgs: 3},
+		lexSlotFixtureMethod{name: "#%#Color", code: lexRet(), numVRegs: 2, numArgs: 4},
+		lexSlotFixtureMethod{name: "#~@0>#reader", code: reader, numVRegs: 2, numArgs: 3},
+	)
+	graph := buildClosureGraph(f, c)
+	if got := lexCaptureSlot(t, graph, c.Methods[2], 0, 0); got != "Color" {
+		t.Fatalf("enum capture across conditional join = %q, want Color", got)
+	}
+}

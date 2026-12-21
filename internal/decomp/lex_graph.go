@@ -630,32 +630,25 @@ func (s *lexScan) scanMethod(dm *lexMethodCode) bool {
 		}
 		return out, len(out) > 0
 	}
-	// Register value names are only valid within the straight-line block
-	// that defined them. Linear instruction layout interleaves branch arms
-	// and early-return paths, so carrying a register name across a jump
-	// target or a transfer terminator would let an unrelated branch's value
-	// rename a lexical slot. Reset tracked register names at those block
-	// boundaries; argument and debug fallbacks remain available.
+	// Register value names are only valid along straight-line fallthrough.
+	// Linear instruction layout interleaves early-return arms and unconditional
+	// jumps, so carrying a register name past a transfer terminator would let an
+	// unrelated branch's value rename a lexical slot. Reset tracked register
+	// names after those transfers (but not at ordinary conditional join targets,
+	// where caller values and anonymous cells remain live). Argument and debug
+	// fallbacks remain available.
 	blockStarts := map[int]bool{0: true}
 	for i := range insts {
 		in := &insts[i]
 		if in.Insn == nil {
 			continue
 		}
-		if in.Insn.Jump {
-			blockStarts[in.Target] = true
-			if !in.Insn.Cond && i+1 < len(insts) {
-				blockStarts[insts[i+1].Offset] = true
-			}
-		}
-		mn := baseMnemonic(in.Insn.Mnemonic)
-		if (isReturn(mn) || mn == "throw" || mn == "rethrow") && i+1 < len(insts) {
+		transfer := (in.Insn.Jump && !in.Insn.Cond) ||
+			isReturn(baseMnemonic(in.Insn.Mnemonic)) ||
+			baseMnemonic(in.Insn.Mnemonic) == "throw" ||
+			baseMnemonic(in.Insn.Mnemonic) == "rethrow"
+		if transfer && i+1 < len(insts) {
 			blockStarts[insts[i+1].Offset] = true
-		}
-	}
-	for _, tb := range m.Code.TryBlocks {
-		for _, cb := range tb.Catches {
-			blockStarts[int(cb.HandlerPC)] = true
 		}
 	}
 	regs := map[uint32]lexRegSym{}
