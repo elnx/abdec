@@ -1,8 +1,6 @@
 package decomp
 
 import (
-	"sync"
-
 	"github.com/elnx/abdec/internal/abc"
 	"github.com/elnx/abdec/internal/isa"
 )
@@ -287,56 +285,65 @@ func buildLexEnvStates(insts []isa.Inst, tryBlocks []abc.TryBlock) *lexEnvStates
 	return flow
 }
 
-// lexDepthCache caches unique own-environment depths for a method. It is only
-// populated when the resolver needs to correct the decompiler's linear
-// lexical stack after a failed slot lookup.
-type lexDepthCacheEntry struct {
-	once     sync.Once
-	complete bool
-	depths   map[int]int
+// lexUniqueOwnDepths computes the single own-environment depth at every
+// instruction of m, when all control-flow paths agree on it.
+func lexUniqueOwnDepths(m *abc.Method) map[int]int {
+	if m == nil || m.Code == nil || len(m.Code.Bytes) == 0 {
+		return nil
+	}
+	insts := decodedInsts(m)
+	flow := buildLexEnvStates(insts, m.Code.TryBlocks)
+	if !flow.complete {
+		return nil
+	}
+	depths := make(map[int]int, len(insts))
+	for i := range insts {
+		n := flow.stateCount(i)
+		if n == 0 {
+			continue
+		}
+		depth := len(flow.stateAt(i, 0))
+		agree := true
+		for k := 1; k < n; k++ {
+			if len(flow.stateAt(i, k)) != depth {
+				agree = false
+				break
+			}
+		}
+		if agree {
+			depths[insts[i].Offset] = depth
+		}
+	}
+	return depths
 }
 
-var lexDepthCache sync.Map // map[*abc.Method]*lexDepthCacheEntry
-
-// lexUniqueOwnDepth returns the single own-environment depth at off, if all
-// control-flow paths agree on it.
-func lexUniqueOwnDepth(m *abc.Method, off int) (int, bool) {
-	if m == nil || m.Code == nil || len(m.Code.Bytes) == 0 {
+func (d *dctx) lexUniqueOwnDepth(off int) (int, bool) {
+	if d == nil || d.m == nil || d.m.Code == nil || len(d.insts) == 0 {
 		return 0, false
 	}
-	v, _ := lexDepthCache.LoadOrStore(m, &lexDepthCacheEntry{})
-	e := v.(*lexDepthCacheEntry)
-	e.once.Do(func() {
-		insts := decodedInsts(m)
-		flow := buildLexEnvStates(insts, m.Code.TryBlocks)
-		e.complete = flow.complete
-		if !e.complete {
-			return
-		}
-		e.depths = make(map[int]int, len(insts))
-		for i := range insts {
-			n := flow.stateCount(i)
-			if n == 0 {
-				continue
-			}
-			depth := len(flow.stateAt(i, 0))
-			agree := true
-			for k := 1; k < n; k++ {
-				if len(flow.stateAt(i, k)) != depth {
-					agree = false
-					break
-				}
-			}
-			if agree {
-				e.depths[insts[i].Offset] = depth
-			}
-		}
-	})
-	if !e.complete || e.depths == nil {
+	if !d.lexFlowLoaded {
+		d.lexFlow = buildLexEnvStates(d.insts, d.m.Code.TryBlocks)
+		d.lexFlowLoaded = true
+	}
+	flow := d.lexFlow
+	if flow == nil || !flow.complete {
 		return 0, false
 	}
-	d, ok := e.depths[off]
-	return d, ok
+	idx := findInstIndex(d.insts, off)
+	if idx < 0 {
+		return 0, false
+	}
+	n := flow.stateCount(idx)
+	if n == 0 {
+		return 0, false
+	}
+	depth := len(flow.stateAt(idx, 0))
+	for k := 1; k < n; k++ {
+		if len(flow.stateAt(idx, k)) != depth {
+			return 0, false
+		}
+	}
+	return depth, true
 }
 
 // lexEnvFlowCapturedLevel computes the captured-chain level for a ldlexvar
@@ -354,7 +361,7 @@ func (r *lexResolver) lexEnvFlowCapturedLevel(idx int, in *isa.Inst) (int, bool)
 	if len(imm) < 2 {
 		return 0, false
 	}
-	depth, ok := lexUniqueOwnDepth(r.d.m, in.Offset)
+	depth, ok := r.d.lexUniqueOwnDepth(in.Offset)
 	if !ok {
 		return 0, false
 	}

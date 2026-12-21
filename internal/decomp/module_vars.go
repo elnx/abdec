@@ -2191,6 +2191,7 @@ func moduleLexSlotNames(f *abc.File, c *abc.Class, main *abc.Method) map[int]str
 			continue
 		}
 		insts := decodedInsts(m)
+		var depths map[int]int
 		for i := range insts {
 			in := &insts[i]
 			if in.Insn == nil || in.Unknown {
@@ -2204,7 +2205,10 @@ func moduleLexSlotNames(f *abc.File, c *abc.Class, main *abc.Method) map[int]str
 				continue
 			}
 			level, slot := int(imm[0].U), int(imm[1].U)
-			depth, ok := lexUniqueOwnDepth(m, in.Offset)
+			if depths == nil {
+				depths = lexUniqueOwnDepths(m)
+			}
+			depth, ok := depths[in.Offset]
 			if !ok || level < depth {
 				continue
 			}

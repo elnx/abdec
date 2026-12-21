@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -87,18 +88,22 @@ func run() error {
 			return err
 		}
 	} else {
-		data, err := os.ReadFile(*in)
+		head, err := readHeader(*in, 8)
 		if err != nil {
 			return err
 		}
 		switch {
-		case len(data) >= 8 && string(data[:5]) == "PANDA":
+		case len(head) >= 8 && string(head[:5]) == "PANDA":
+			data, err := os.ReadFile(*in)
+			if err != nil {
+				return err
+			}
 			rep.Kind = "abc"
 			if err := decompileABC(data, filepath.Base(*in), w, &rep, *module, *jobs); err != nil {
 				return err
 			}
 			_ = w.WriteRaw(filepath.Join("_abc", filepath.Base(*in)), data)
-		case hap.IsHAP(data):
+		case hap.IsHAP(head):
 			rep.Kind = "hap"
 			if err := decompileHAP(*in, w, &rep, *module, *jobs); err != nil {
 				return err
@@ -126,6 +131,20 @@ func run() error {
 		}
 	}
 	return nil
+}
+
+func readHeader(p string, n int) ([]byte, error) {
+	f, err := os.Open(p)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	buf := make([]byte, n)
+	got, err := io.ReadFull(f, buf)
+	if err != nil && err != io.ErrUnexpectedEOF && err != io.EOF {
+		return nil, err
+	}
+	return buf[:got], nil
 }
 
 func decompileABC(data []byte, name string, w *project.Writer, rep *report, module string, jobs int) error {

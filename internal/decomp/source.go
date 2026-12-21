@@ -326,13 +326,7 @@ func (c *methodCache) lineNumber(b *strings.Builder) int {
 	return strings.Count(b.String(), "\n") + 1
 }
 
-func (c *methodCache) get(f *abc.File, m *abc.Method) *methodEntry {
-	c.mu.Lock()
-	if e, ok := c.m[m]; ok {
-		c.mu.Unlock()
-		return e
-	}
-	c.mu.Unlock()
+func methodEntryFor(f *abc.File, m *abc.Method) *methodEntry {
 	r, err := methodForCache(f, m)
 	e := &methodEntry{res: r, err: err, closure: methodClosureGraph(f, m)}
 	if r != nil {
@@ -341,6 +335,17 @@ func (c *methodCache) get(f *abc.File, m *abc.Method) *methodEntry {
 		w := planBodyRewriteEntry(m, r, e.closure, e)
 		e.rewrite = &w
 	}
+	return e
+}
+
+func (c *methodCache) get(f *abc.File, m *abc.Method) *methodEntry {
+	c.mu.Lock()
+	if e, ok := c.m[m]; ok {
+		c.mu.Unlock()
+		return e
+	}
+	c.mu.Unlock()
+	e := methodEntryFor(f, m)
 	c.mu.Lock()
 	if old, ok := c.m[m]; ok {
 		c.mu.Unlock()
@@ -400,20 +405,31 @@ func prewarmMethods(f *abc.File, classes []*abc.Class, cache *methodCache, worke
 	if workers > len(methods) {
 		workers = len(methods)
 	}
-	jobs := make(chan *abc.Method)
+	// No other goroutine touches this group's cache during prewarming, so
+	// workers build entries independently and the caller publishes them in one
+	// batch instead of serializing every method on cache.mu.
+	entries := make([]*methodEntry, len(methods))
+	jobs := make(chan int)
 	var wg sync.WaitGroup
 	for range workers {
 		wg.Go(func() {
-			for m := range jobs {
-				cache.get(f, m)
+			for i := range jobs {
+				entries[i] = methodEntryFor(f, methods[i])
 			}
 		})
 	}
-	for _, m := range methods {
-		jobs <- m
+	for i := range methods {
+		jobs <- i
 	}
 	close(jobs)
 	wg.Wait()
+	cache.mu.Lock()
+	for i, m := range methods {
+		if _, ok := cache.m[m]; !ok {
+			cache.m[m] = entries[i]
+		}
+	}
+	cache.mu.Unlock()
 }
 
 type groupBuild struct {
@@ -594,6 +610,11 @@ func buildGroup(f *abc.File, g *sourceGroup, abcName string, workers int) groupB
 	sort.Slice(g.classes, func(i, j int) bool { return g.classes[i].ID < g.classes[j].ID })
 	cache := newMethodCache()
 	defer cleanupGroupCaches(g.classes)
+	// Build each class closure graph once before prewarming so workers do not
+	// serialize behind a shared single-flight scan.
+	for _, c := range g.classes {
+		groupClosureGraph(f, c)
+	}
 	prewarmMethods(f, g.classes, cache, workers)
 	// Closure-convert nested class captures while the defining method still
 	// carries its own lexical bindings. Lambda inlining may drop an otherwise
@@ -1664,8 +1685,6 @@ func cleanupDecompCaches(f *abc.File) {
 			}
 			decodedMethodCache.Delete(m)
 			moduleVarsCache.Delete(m)
-			lexOwnSlotCache.Delete(m)
-			lexDepthCache.Delete(m)
 		}
 	}
 	declClassIndex.Delete(f)
@@ -1689,8 +1708,6 @@ func cleanupGroupCaches(classes []*abc.Class) {
 			}
 			decodedMethodCache.Delete(m)
 			moduleVarsCache.Delete(m)
-			lexOwnSlotCache.Delete(m)
-			lexDepthCache.Delete(m)
 		}
 	}
 }

@@ -1,8 +1,6 @@
 package decomp
 
 import (
-	"sync"
-
 	"github.com/elnx/abdec/internal/abc"
 	"github.com/elnx/abdec/internal/isa"
 )
@@ -17,28 +15,20 @@ type lexOwnSlotResult struct {
 	seen  bool
 }
 
-type lexOwnSlotEntry struct {
-	once   sync.Once
-	result map[int]lexOwnSlotResult
-}
-
-var lexOwnSlotCache sync.Map // map[*abc.Method]*lexOwnSlotEntry
-
 // lexOwnSlotResults simulates the target method's own lexical environments and
 // records the provenance visible at every ldlexvar that addresses one of them.
 // It is only consulted when the decompiler's linear environment stack lost the
 // slot, and it follows the same control-flow-aware environment stacks as the
 // class closure scan.
-func lexOwnSlotResults(f *abc.File, m *abc.Method) map[int]lexOwnSlotResult {
-	if f == nil || m == nil || m.Code == nil || len(m.Code.Bytes) == 0 {
+func (d *dctx) lexOwnSlotResults() map[int]lexOwnSlotResult {
+	if d == nil || d.f == nil || d.m == nil || d.m.Code == nil || len(d.m.Code.Bytes) == 0 {
 		return nil
 	}
-	v, _ := lexOwnSlotCache.LoadOrStore(m, &lexOwnSlotEntry{})
-	e := v.(*lexOwnSlotEntry)
-	e.once.Do(func() {
-		e.result = simulateLexOwnSlots(f, m)
-	})
-	return e.result
+	if !d.lexOwnLoaded {
+		d.lexOwnSlots = simulateLexOwnSlots(d.f, d.m)
+		d.lexOwnLoaded = true
+	}
+	return d.lexOwnSlots
 }
 
 func lexOwnResultSlot(fr *lexFrame, slot int) (lexOwnSlotResult, bool) {

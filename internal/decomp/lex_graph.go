@@ -2,6 +2,7 @@ package decomp
 
 import (
 	"maps"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -227,6 +228,10 @@ type lexScan struct {
 	// stored that argument so capture chains resolve to the binding name.
 	nsNames map[uint32]string
 	nsSlots map[lexOwnSlotKey]bool
+	// baseCaptures/baseSlotNames expose state committed by earlier definition
+	// levels when scanMethod runs in a worker-local fork.
+	baseCaptures  map[uint32]*lexCaptureChain
+	baseSlotNames map[lexOwnSlotKey]lexSlotNameInfo
 }
 
 // buildClosureGraph recovers the class-wide lexical names without trusting
@@ -304,8 +309,9 @@ func buildClosureGraph(f *abc.File, c *abc.Class) *closureGraph {
 		}
 	}
 	cyclic := false
-	var visit func(*lexMethodCode)
-	visit = func(dm *lexMethodCode) {
+	var levels [][]*lexMethodCode
+	var visit func(*lexMethodCode, int)
+	visit = func(dm *lexMethodCode, depth int) {
 		if state[dm.m.ID] == 2 {
 			return
 		}
@@ -315,25 +321,30 @@ func buildClosureGraph(f *abc.File, c *abc.Class) *closureGraph {
 		}
 		state[dm.m.ID] = 1
 		order = append(order, dm)
+		if depth >= len(levels) {
+			levels = append(levels, make([][]*lexMethodCode, depth-len(levels)+1)...)
+		}
+		levels[depth] = append(levels[depth], dm)
 		for _, id := range dm.targets {
 			if t := byID[id]; t != nil {
-				visit(t)
+				visit(t, depth+1)
 			}
 		}
 		state[dm.m.ID] = 2
 	}
 	for _, dm := range methods {
 		if definers[dm.m.ID] == 0 {
-			visit(dm)
+			visit(dm, 0)
 		}
 	}
 	for _, dm := range methods {
-		visit(dm)
+		visit(dm, 0)
 	}
 	passes := 1
 	if cyclic || multiDefiner {
 		passes = maxLexCapturePasses
 	}
+	parallelLevels := passes == 1 && !cyclic && !multiDefiner
 	byMethod := make(map[uint32]*abc.Method, len(c.Methods))
 	for _, m := range c.Methods {
 		byMethod[m.ID] = m
@@ -354,15 +365,21 @@ func buildClosureGraph(f *abc.File, c *abc.Class) *closureGraph {
 		nsNames:    lexNamespaceInstallerNames(c),
 		nsSlots:    map[lexOwnSlotKey]bool{},
 	}
-	for pass := 0; pass < passes; pass++ {
-		changed := false
-		for _, dm := range order {
-			if scan.scanMethod(dm) {
-				changed = true
-			}
+	if parallelLevels {
+		for _, batch := range levels {
+			scan.scanLevel(batch)
 		}
-		if !changed {
-			break
+	} else {
+		for pass := 0; pass < passes; pass++ {
+			changed := false
+			for _, dm := range order {
+				if scan.scanMethod(dm) {
+					changed = true
+				}
+			}
+			if !changed {
+				break
+			}
 		}
 	}
 	for id, bad := range scan.conflicts {
@@ -578,7 +595,11 @@ func (s *lexScan) scanMethod(dm *lexMethodCode) bool {
 	baseReady := false
 	getBase := func() []*lexFrame {
 		if !baseReady {
-			base = captureStack(s.graph.captures[m.ID])
+			captures := s.graph.captures
+			if s.baseCaptures != nil {
+				captures = s.baseCaptures
+			}
+			base = captureStack(captures[m.ID])
 			baseReady = true
 		}
 		return base
@@ -888,7 +909,11 @@ func (s *lexScan) scanMethod(dm *lexMethodCode) bool {
 						// hole guard or declared scope name), keep that name instead
 						// of treating the stored value's name as a conflicting slot
 						// name, while preserving argument provenance on the value.
-						if info, ok := s.slotNames[key]; ok && !info.bad && info.name != "" &&
+						info, ok := s.slotNames[key]
+						if !ok && s.baseSlotNames != nil {
+							info, ok = s.baseSlotNames[key]
+						}
+						if ok && !info.bad && info.name != "" &&
 							lexNameRank(info.flags) > lexNameRank(value.flags) {
 							value.name = info.name
 							value.flags = info.flags
@@ -1014,6 +1039,134 @@ func (s *lexScan) scanMethod(dm *lexMethodCode) bool {
 		changed = true
 	}
 	return changed
+}
+
+// fork returns a worker-local scan state for one definition level. Committed
+// state from earlier levels is read through baseCaptures/baseSlotNames; every
+// own-slot, capture-read and capture-chain result is buffered locally and
+// merged after the batch completes.
+func (s *lexScan) fork() *lexScan {
+	baseCaptures := s.graph.captures
+	if s.baseCaptures != nil {
+		baseCaptures = s.baseCaptures
+	}
+	baseSlotNames := s.slotNames
+	if s.baseSlotNames != nil {
+		baseSlotNames = s.baseSlotNames
+	}
+	return &lexScan{
+		f:             s.f,
+		members:       s.members,
+		graph:         &closureGraph{captures: map[uint32]*lexCaptureChain{}},
+		module:        s.module,
+		conflicts:     map[uint32]map[lexSlotKey]bool{},
+		reads:         map[uint32]map[lexOwnSlotKey]bool{},
+		slotNames:     map[lexOwnSlotKey]lexSlotNameInfo{},
+		slotArgs:      map[lexOwnSlotKey]int{},
+		slotArgBad:    map[lexOwnSlotKey]bool{},
+		captured:      map[lexOwnSlotKey]bool{},
+		byMethod:      s.byMethod,
+		written:       map[lexOwnSlotKey]bool{},
+		nsNames:       s.nsNames,
+		nsSlots:       map[lexOwnSlotKey]bool{},
+		baseCaptures:  baseCaptures,
+		baseSlotNames: baseSlotNames,
+	}
+}
+
+func (s *lexScan) merge(local *lexScan) {
+	if s == nil || local == nil {
+		return
+	}
+	for id, chain := range local.graph.captures {
+		if cur := s.graph.captures[id]; cur == nil {
+			s.graph.captures[id] = chain
+		} else {
+			recordCaptureChain(s.graph, s.conflicts, id, chain)
+		}
+	}
+	for id, bad := range local.conflicts {
+		dst := s.conflicts[id]
+		if dst == nil {
+			dst = map[lexSlotKey]bool{}
+			s.conflicts[id] = dst
+		}
+		for k := range bad {
+			dst[k] = true
+		}
+	}
+	maps.Copy(s.slotNames, local.slotNames)
+	for key := range local.slotArgBad {
+		s.slotArgBad[key] = true
+		delete(s.slotArgs, key)
+	}
+	for key, arg := range local.slotArgs {
+		if s.slotArgBad[key] {
+			continue
+		}
+		if prev, ok := s.slotArgs[key]; ok && prev != arg {
+			s.slotArgBad[key] = true
+			delete(s.slotArgs, key)
+			continue
+		}
+		s.slotArgs[key] = arg
+	}
+	for key := range local.captured {
+		s.captured[key] = true
+	}
+	for key := range local.written {
+		s.written[key] = true
+	}
+	for key := range local.nsSlots {
+		s.nsSlots[key] = true
+	}
+	for id, reads := range local.reads {
+		dst := s.reads[id]
+		if dst == nil {
+			dst = map[lexOwnSlotKey]bool{}
+			s.reads[id] = dst
+		}
+		for key := range reads {
+			dst[key] = true
+		}
+	}
+}
+
+// scanLevel scans one definition level. Unique-definer trees (the common
+// case for large module records) have no ordering dependencies between
+// siblings, so leaf-heavy levels are distributed across workers instead of
+// serializing the whole class scan on one goroutine.
+func (s *lexScan) scanLevel(batch []*lexMethodCode) {
+	if len(batch) == 0 {
+		return
+	}
+	workers := min(runtime.GOMAXPROCS(0), len(batch))
+	if workers <= 1 || len(batch) < 8 {
+		for _, dm := range batch {
+			s.scanMethod(dm)
+		}
+		return
+	}
+	locals := make([]*lexScan, workers)
+	jobs := make(chan int)
+	var wg sync.WaitGroup
+	for w := range workers {
+		wg.Go(func() {
+			local := s.fork()
+			for i := range jobs {
+				local.scanMethod(batch[i])
+			}
+			locals[w] = local
+		})
+	}
+	for i := range batch {
+		jobs <- i
+	}
+	close(jobs)
+	wg.Wait()
+	for _, local := range locals {
+		s.merge(local)
+	}
 }
 
 // lexRegValue resolves a register operand to the value name it carries. A

@@ -95,7 +95,13 @@ func Open(p string) (*Archive, error) {
 				rc, err := it.file.Open()
 				var data []byte
 				if err == nil {
-					data, err = io.ReadAll(rc)
+					if size := it.file.UncompressedSize64; size > 0 && size <= uint64(^uint(0)>>1) {
+						buf := bytes.NewBuffer(make([]byte, 0, int(size)))
+						_, err = buf.ReadFrom(rc)
+						data = buf.Bytes()
+					} else {
+						data, err = io.ReadAll(rc)
+					}
 					rc.Close()
 				}
 				if err != nil {

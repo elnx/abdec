@@ -232,6 +232,21 @@ func prepareLocalArrowsBeforeInlining(f *abc.File, classes []*abc.Class, cache *
 	// component-builder lambdas are consumed by page reconstruction and must
 	// keep their standalone shape, so skip them while still reconstructing
 	// callbacks of other lambdas in the same struct.
+	type inlineCheckKey struct {
+		caller *abc.Method
+		target *abc.Method
+		name   string
+	}
+	inlineChecks := map[inlineCheckKey]bool{}
+	canInlineAtCallSite := func(caller, target *abc.Method, name string) bool {
+		key := inlineCheckKey{caller: caller, target: target, name: name}
+		if v, ok := inlineChecks[key]; ok {
+			return v
+		}
+		v := lambdaInlinesAtCallSite(f, caller, target, name, cache)
+		inlineChecks[key] = v
+		return v
+	}
 	var targets []*abc.Method
 	for _, m := range allMethods {
 		if m == nil || m.Code == nil || cache.inlined[m] || arkuiBuilder[m] {
@@ -264,14 +279,14 @@ func prepareLocalArrowsBeforeInlining(f *abc.File, classes []*abc.Class, cache *
 		if len(pdefs) != 1 || pdefs[0] == nil || pdefs[0] == parent || pdefs[0] == m {
 			continue
 		}
-		if !lambdaInlinesAtCallSite(f, pdefs[0], parent, pinfo.name, cache) {
+		if !canInlineAtCallSite(pdefs[0], parent, pinfo.name) {
 			continue
 		}
 		if ginfo, ok := methodInfo[pdefs[0]]; ok && arkuiRec[ginfo.rec] &&
 			(ginfo.name == "initialRender" || ginfo.name == "build") {
 			continue
 		}
-		if lambdaInlinesAtCallSite(f, parent, m, info.name, cache) {
+		if canInlineAtCallSite(parent, m, info.name) {
 			continue
 		}
 		if !localArrowCapturesOuter(f, m, cache) {
@@ -310,7 +325,7 @@ func prepareLocalArrowsBeforeInlining(f *abc.File, classes []*abc.Class, cache *
 				continue
 			}
 			parent := defs[0]
-			if lambdaInlinesAtCallSite(f, parent, m, info.name, cache) {
+			if canInlineAtCallSite(parent, m, info.name) {
 				continue
 			}
 			if !localArrowCapturesOuter(f, m, cache) {

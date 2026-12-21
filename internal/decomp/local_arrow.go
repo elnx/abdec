@@ -643,13 +643,14 @@ func processLocalArrowGroup(f *abc.File, parent *abc.Method, list []*localArrowC
 	env := localArrowParentEnv(parent, pe, pw, analysis)
 	capturedOwn := parentCapturedOwnNames(f, parent)
 
+	rawRefs := rawIdentRefs(pe.res.Stmts)
 	siblings := map[string]bool{}
 	var usable []*localArrowCand
 	for _, c := range list {
 		if c == nil || c.m == nil || cache.inlined[c.m] {
 			continue
 		}
-		if localArrowNameCollides(c.name, analysis, env, pe) {
+		if localArrowNameCollides(c.name, analysis, env, rawRefs) {
 			continue
 		}
 		if strings.HasPrefix(c.name, "$") {
@@ -786,7 +787,7 @@ func effectiveInlineParent(cache *methodCache, m *abc.Method) *abc.Method {
 	return m
 }
 
-func localArrowNameCollides(name string, analysis *parentScopeAnalysis, env *localNameEnv, pe *methodEntry) bool {
+func localArrowNameCollides(name string, analysis *parentScopeAnalysis, env *localNameEnv, rawRefs map[string]bool) bool {
 	if name == "" {
 		return true
 	}
@@ -800,7 +801,7 @@ func localArrowNameCollides(name string, analysis *parentScopeAnalysis, env *loc
 			return true
 		}
 	}
-	if pe != nil && pe.res != nil && rawMentionsTarget(pe.res.Stmts, name) {
+	if rawRefs[name] {
 		return true
 	}
 	return false

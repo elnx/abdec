@@ -105,6 +105,14 @@ type dctx struct {
 	moduleName   map[uint8]string
 	localNames   map[uint8]string
 	exportNames  map[uint8]string
+	// insts is the method's decoded instruction slice, shared with the lexical
+	// analysis caches and CFG construction.
+	insts []isa.Inst
+	// Per-method lexical analysis caches shared by the resolver and IR lift.
+	lexFlowLoaded bool
+	lexFlow       *lexEnvStates
+	lexOwnLoaded  bool
+	lexOwnSlots   map[int]lexOwnSlotResult
 	// Shared method-level analysis derived from the decoded CFG.
 	features methodFeatures
 	// regions is the CFG-derived structured view. It drives the structured
@@ -274,13 +282,15 @@ func (d *dctx) resultDecls() (decls []string, declTypes map[string]string) {
 // newDctx prepares a decompilation context for one emission pass. Each pass
 // gets its own maps, so a second pass with pre-seeded labels starts clean.
 func newDctx(f *abc.File, m *abc.Method) *dctx {
-	c := buildCFGWithInsts(f, m.Code.Bytes, m.Code.TryBlocks, decodedInsts(m))
+	insts := decodedInsts(m)
+	c := buildCFGWithInsts(f, m.Code.Bytes, m.Code.TryBlocks, insts)
 	regions := buildRegionTree(c)
 	moduleName := collectModuleNames(f, m)
 	localNames := collectLocalModuleNames(f, m)
 	return &dctx{
 		f:             f,
 		m:             m,
+		insts:         insts,
 		cfg:           c,
 		features:      classifyCFG(c),
 		regions:       regions,

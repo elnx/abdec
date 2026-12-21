@@ -3025,32 +3025,33 @@ func callerEnvReserved(name string, caller *abc.Method, w bodyRewrite, ce *metho
 // the lambda body.
 func freshLambdaBoundName(old string, params []string, free, boundFlat, globals map[string]bool,
 	callerEnv map[string]string, w bodyRewrite, stmts []Stmt) string {
-	used := map[string]bool{}
-	for name := range free {
-		used[name] = true
-	}
-	for name := range boundFlat {
-		used[name] = true
-	}
-	for name := range globals {
-		used[name] = true
-	}
-	for _, name := range params {
-		used[name] = true
-	}
-	for rendered, raw := range callerEnv {
-		used[rendered] = true
-		used[raw] = true
-	}
-	for raw, rendered := range w.renames {
-		used[raw] = true
-		used[rendered] = true
-	}
-	for _, p := range w.params {
-		used[p.name] = true
-	}
-	for name := range bodyIdentNames(stmts) {
-		used[name] = true
+	var bodyNames map[string]bool
+	used := func(name string) bool {
+		if free[name] || boundFlat[name] || globals[name] {
+			return true
+		}
+		if slices.Contains(params, name) {
+			return true
+		}
+		for rendered, raw := range callerEnv {
+			if rendered == name || raw == name {
+				return true
+			}
+		}
+		for raw, rendered := range w.renames {
+			if raw == name || rendered == name {
+				return true
+			}
+		}
+		for _, p := range w.params {
+			if p.name == name {
+				return true
+			}
+		}
+		if bodyNames == nil {
+			bodyNames = bodyIdentNames(stmts)
+		}
+		return bodyNames[name]
 	}
 	base := strings.TrimLeft(old, "$")
 	if base == "" {
@@ -3058,7 +3059,7 @@ func freshLambdaBoundName(old string, params []string, free, boundFlat, globals 
 	}
 	for i := 2; i < 1000; i++ {
 		candidate := base + "_" + strconv.Itoa(i)
-		if used[candidate] || isReservedWord(candidate) || candidate == "this" ||
+		if used(candidate) || isReservedWord(candidate) || candidate == "this" ||
 			candidate == "arguments" || candidate == "args" || isArgVarName(candidate) ||
 			!validIdent(candidate) {
 			continue

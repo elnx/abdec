@@ -251,7 +251,7 @@ func prepareIRLex(d *dctx, c *cfg) (*irLexInfo, bool) {
 			}
 		}
 	}
-	ownResults := lexOwnSlotResults(d.f, d.m)
+	ownResults := d.lexOwnSlotResults()
 	r := d.lexResolver()
 	graph := d.closureGraph()
 	prefs := map[irLexCellKey]irLexPref{}

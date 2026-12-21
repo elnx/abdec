@@ -84,11 +84,11 @@ func (r *lexResolver) ownEnvBinding(slot int, in *isa.Inst) (lexBinding, bool) {
 		return lexBinding{}, false
 	}
 	level := int(imm[0].U)
-	depth, ok := lexUniqueOwnDepth(r.d.m, in.Offset)
+	depth, ok := r.d.lexUniqueOwnDepth(in.Offset)
 	if !ok || level >= depth {
 		return lexBinding{}, false
 	}
-	result, ok := lexOwnSlotResults(r.d.f, r.d.m)[in.Offset]
+	result, ok := r.d.lexOwnSlotResults()[in.Offset]
 	if !ok {
 		return lexBinding{}, false
 	}
