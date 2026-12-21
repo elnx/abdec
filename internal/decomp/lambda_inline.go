@@ -1605,13 +1605,109 @@ func lambdaHasUnsupported(stmts []Stmt) bool {
 	walkBody(stmts, func(e Expr) {
 		switch x := e.(type) {
 		case *Raw:
-			text := strings.TrimSpace(x.Text)
-			if text != x.Text || !validIdent(text) {
+			if _, ok := rawExprIdentifiers(x.Text); !ok {
 				bad = true
 			}
 		}
 	}, nil)
 	return bad
+}
+
+// rawExprFreeIdentifiers scans an opaque raw expression for identifier
+// references that must participate in lambda capture analysis. It skips
+// strings, comments, property names and object keys. Opaque forms that cannot
+// be renamed or analyzed safely (statement separators, arrows, interpolated
+// templates, unterminated literals) fail closed.
+func rawExprIdentifiers(text string) ([]string, bool) {
+	if text == "" {
+		return nil, true
+	}
+	var out []string
+	prevNonSpace := func(i int) byte {
+		for j := i - 1; j >= 0; j-- {
+			if text[j] != ' ' && text[j] != '\t' && text[j] != '\r' && text[j] != '\n' {
+				return text[j]
+			}
+		}
+		return 0
+	}
+	nextNonSpace := func(i int) byte {
+		for j := i; j < len(text); j++ {
+			if text[j] != ' ' && text[j] != '\t' && text[j] != '\r' && text[j] != '\n' {
+				return text[j]
+			}
+		}
+		return 0
+	}
+	for i := 0; i < len(text); {
+		c := text[i]
+		switch {
+		case c == ' ' || c == '\t' || c == '\r' || c == '\n':
+			i++
+		case c == '/' && i+1 < len(text) && text[i+1] == '/':
+			i += 2
+			for i < len(text) && text[i] != '\n' {
+				i++
+			}
+		case c == '/' && i+1 < len(text) && text[i+1] == '*':
+			j := i + 2
+			for j+1 < len(text) && !(text[j] == '*' && text[j+1] == '/') {
+				j++
+			}
+			if j+1 >= len(text) {
+				return nil, false
+			}
+			i = j + 2
+		case c == '\'' || c == '"':
+			j, ok := skipRawQuoted(text, i, c)
+			if !ok {
+				return nil, false
+			}
+			i = j
+		case c == '`':
+			j, ok := skipRawTemplate(text, i)
+			if !ok {
+				return nil, false
+			}
+			if strings.Contains(text[i:j], "${") {
+				return nil, false
+			}
+			i = j
+		case c == ';':
+			return nil, false
+		case c == '=' && i+1 < len(text) && text[i+1] == '>':
+			return nil, false
+		case rawIdentStart(c):
+			j := i + 1
+			for j < len(text) && rawIdentByte(text[j]) {
+				j++
+			}
+			tok := text[i:j]
+			prev := prevNonSpace(i)
+			next := nextNonSpace(j)
+			if prev == '.' || (next == ':' && (prev == '{' || prev == ',')) || rawExprKeyword(tok) {
+				i = j
+				continue
+			}
+			out = append(out, tok)
+			i = j
+		default:
+			i++
+		}
+	}
+	return out, true
+}
+
+func rawExprKeyword(tok string) bool {
+	switch tok {
+	case "true", "false", "null", "undefined", "NaN", "Infinity",
+		"typeof", "instanceof", "in", "new", "delete", "void",
+		"await", "yield", "function", "class", "return", "if", "else",
+		"for", "while", "do", "switch", "case", "default", "break",
+		"continue", "var", "let", "const", "async", "of", "as":
+		return true
+	}
+	return false
 }
 
 // resolveLocalCaptureAliases rewrites capture-cell placeholders that name a
@@ -2344,6 +2440,7 @@ func analyzeLambdaFreeNames(stmts []Stmt, params, declNames []string) (map[strin
 		}
 		declare(d)
 	}
+	valid := true
 	var visitExpr func(e Expr)
 	var visitStmts func(list []Stmt)
 	visitExpr = func(e Expr) {
@@ -2395,6 +2492,15 @@ func analyzeLambdaFreeNames(stmts []Stmt, params, declNames []string) (map[strin
 			text := strings.TrimSpace(x.Text)
 			if text == x.Text && validIdent(text) {
 				record(text)
+				break
+			}
+			ids, ok := rawExprIdentifiers(x.Text)
+			if !ok {
+				valid = false
+				return
+			}
+			for _, id := range ids {
+				record(id)
 			}
 		case *Arrow:
 			push()
@@ -2503,6 +2609,9 @@ func analyzeLambdaFreeNames(stmts []Stmt, params, declNames []string) (map[strin
 		}
 	}
 	visitStmts(stmts)
+	if !valid {
+		return nil, nil, false
+	}
 	return free, boundFlat, true
 }
 
@@ -4321,7 +4430,7 @@ func resolveCaptureCellTarget(name string, f *abc.File, c *abc.Class, m *abc.Met
 			}
 			return ""
 		}
-		if chain.isGeneric(level, slot) || chain.isWeak(level, slot) {
+		if chain.isGeneric(level, slot) || chain.isWeak(level, slot) || lexGenericTempName(raw) {
 			return ""
 		}
 		if usableCaptureBindingName(raw) && !bound[raw] {

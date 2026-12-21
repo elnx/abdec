@@ -77,12 +77,19 @@ const (
 	// an object literal or call result. It only records that a slot was
 	// assigned; the resolver may allocate an explicit slot-identified alias.
 	lexNameUnnamed
+	// lexNameGuard marks a lexical slot name asserted by a compiler hole
+	// guard (`throw.undefinedifholewithname` after loading the slot). Guards
+	// name the slot variable itself, so they outrank names carried by values
+	// stored into the slot later.
+	lexNameGuard
 )
 
 // lexNameRank orders provenance strength: a declared/named source origin beats
 // a property-derived guess, which beats a fallback register name.
 func lexNameRank(flags lexNameFlag) int {
 	switch {
+	case flags&lexNameGuard != 0:
+		return 4
 	case flags&lexNameGeneric != 0:
 		return 1
 	case flags&lexNameWeak != 0:
@@ -623,6 +630,34 @@ func (s *lexScan) scanMethod(dm *lexMethodCode) bool {
 		}
 		return out, len(out) > 0
 	}
+	// Register value names are only valid within the straight-line block
+	// that defined them. Linear instruction layout interleaves branch arms
+	// and early-return paths, so carrying a register name across a jump
+	// target or a transfer terminator would let an unrelated branch's value
+	// rename a lexical slot. Reset tracked register names at those block
+	// boundaries; argument and debug fallbacks remain available.
+	blockStarts := map[int]bool{0: true}
+	for i := range insts {
+		in := &insts[i]
+		if in.Insn == nil {
+			continue
+		}
+		if in.Insn.Jump {
+			blockStarts[in.Target] = true
+			if !in.Insn.Cond && i+1 < len(insts) {
+				blockStarts[insts[i+1].Offset] = true
+			}
+		}
+		mn := baseMnemonic(in.Insn.Mnemonic)
+		if (isReturn(mn) || mn == "throw" || mn == "rethrow") && i+1 < len(insts) {
+			blockStarts[insts[i+1].Offset] = true
+		}
+	}
+	for _, tb := range m.Code.TryBlocks {
+		for _, cb := range tb.Catches {
+			blockStarts[int(cb.HandlerPC)] = true
+		}
+	}
 	regs := map[uint32]lexRegSym{}
 	var acc lexRegSym
 	var aliases []uint32
@@ -722,6 +757,11 @@ func (s *lexScan) scanMethod(dm *lexMethodCode) bool {
 		// Catch handlers start with the thrown value in the accumulator and
 		// fresh temporary registers; resetting here avoids naming handler
 		// bindings after values left over from the protected block.
+		if blockStarts[in.Offset] {
+			regs = map[uint32]lexRegSym{}
+			acc = lexRegSym{flags: lexNameUnnamed}
+			aliases = nil
+		}
 		if dm.flow != nil && handlerRoots[in.Offset] && (dm.reachable == nil || !dm.reachable[i]) {
 			regs = map[uint32]lexRegSym{}
 			acc = lexRegSym{flags: lexNameUnnamed}
@@ -775,6 +815,7 @@ func (s *lexScan) scanMethod(dm *lexMethodCode) bool {
 			if imm := immsOf(in); len(imm) >= 2 {
 				level, slot := int(imm[0].U), int(imm[1].U)
 				name := ""
+				var nameFlags lexNameFlag
 				agree := true
 				var ref *lexSlotRef
 				refAgree := true
@@ -791,6 +832,7 @@ func (s *lexScan) scanMethod(dm *lexMethodCode) bool {
 						agree = false
 					} else {
 						name = n
+						nameFlags |= fr.syms[slot].flags
 					}
 					if !fr.originValid {
 						refAgree = false
@@ -806,6 +848,7 @@ func (s *lexScan) scanMethod(dm *lexMethodCode) bool {
 				}
 				if !agree {
 					name = ""
+					nameFlags = 0
 				}
 				if !refAgree {
 					ref = nil
@@ -819,7 +862,7 @@ func (s *lexScan) scanMethod(dm *lexMethodCode) bool {
 					s.reads[m.ID][key] = true
 				}
 				if name != "" || ref != nil {
-					acc = lexRegSym{name: name, origin: ref}
+					acc = lexRegSym{name: name, flags: nameFlags, origin: ref}
 				}
 			}
 		case "stlexvar":
@@ -846,6 +889,17 @@ func (s *lexScan) scanMethod(dm *lexMethodCode) bool {
 						if s.isNamespaceInstallerArg(m, value) {
 							s.nsSlots[key] = true
 						}
+						// A store writes a value into an existing variable slot; it
+						// does not rename the variable. When the slot's variable name
+						// is already known with stronger provenance (for example a
+						// hole guard or declared scope name), keep that name instead
+						// of treating the stored value's name as a conflicting slot
+						// name, while preserving argument provenance on the value.
+						if info, ok := s.slotNames[key]; ok && !info.bad && info.name != "" &&
+							lexNameRank(info.flags) > lexNameRank(value.flags) {
+							value.name = info.name
+							value.flags = info.flags
+						}
 					}
 					fr.store(slot, value)
 				}
@@ -857,7 +911,7 @@ func (s *lexScan) scanMethod(dm *lexMethodCode) bool {
 			}
 			if origin := acc.origin; origin != nil {
 				key := lexOwnSlotKey{method: origin.method, off: origin.off, slot: origin.slot}
-				s.observeSlotName(key, name, 0, true)
+				s.observeSlotName(key, name, lexNameGuard, true)
 				if origin.method != m.ID {
 					s.captured[key] = true
 				}

@@ -262,7 +262,7 @@ func (r *lexResolver) resolveCaptureBinding(idx, slot int, in *isa.Inst) (lexBin
 	if raw != "" && !rawGeneric && rawWeak && !r.d.lexNameCollides(raw) {
 		return lexBinding{name: raw}, true
 	}
-	if raw != "" && !r.d.lexNameCollides(raw) {
+	if raw != "" && !(rawGeneric && lexGenericTempName(raw)) && !r.d.lexNameCollides(raw) {
 		return lexBinding{name: raw}, true
 	}
 	origin := ""
@@ -501,6 +501,21 @@ func lexAliasToken(origin string) string {
 // are converted to aliases by lexNameCollides for the target method.
 func lexSourceName(s string) bool {
 	return validIdent(s) && !isReservedWord(s)
+}
+
+// lexGenericTempName reports whether name is a decompiler register fallback
+// such as v19. These names are not source bindings (unlike debug/source names
+// with the same shape) and must never leak as free capture identifiers.
+func lexGenericTempName(name string) bool {
+	if len(name) < 2 || name[0] != 'v' {
+		return false
+	}
+	for i := 1; i < len(name); i++ {
+		if name[i] < '0' || name[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // lexUsableName reports whether name can be emitted as a free capture binding
