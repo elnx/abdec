@@ -945,6 +945,7 @@ func renderClass(b *strings.Builder, f *abc.File, c *abc.Class, seen map[string]
 	}
 	fmt.Fprintf(b, "// record: %s (0x%x)\n", c.Descriptor, c.ID)
 	arkui := arkuiClassInfoFor(f, c)
+	arkui = arkuiAugmentClassInfo(f, c, arkui, cache)
 	writeModuleClassDecorators(b, f, c)
 	writeArkUIDecorators(b, arkui)
 	names := classMethodNamesCached(f, c)

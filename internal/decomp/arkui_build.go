@@ -30,10 +30,11 @@ import (
 //	Text.pop();
 //	Column.pop();
 //
-// The reconstruction is all-or-nothing: every statement in initialRender and
-// every builder lambda must match the recognized shape. Unsupported control
-// flow or unknown statements leave the original output untouched so a partial
-// build() is never emitted.
+// Reconstruction is partial and preserves source order: recognized component
+// trees are emitted as builder chains while unrecognized statements or
+// lambdas remain as raw statements at their original position/scope. When a
+// component class has an initialRender, a build() method is always emitted
+// instead of leaving the compiler-lowered initialRender body in the output.
 
 type arkuiBuildAttr struct {
 	Name string
@@ -45,6 +46,13 @@ type arkuiBuildNode struct {
 	Args     []Expr
 	Attrs    []arkuiBuildAttr
 	Children []*arkuiBuildNode
+
+	// Raw holds an unrecognized statement (or statement list) preserved in
+	// place. RawBefore/RawAfter preserve side-effect statements found in a
+	// component builder lambda before/after the recognized create/attributes.
+	Raw       []Stmt
+	RawBefore []Stmt
+	RawAfter  []Stmt
 
 	// If nodes render as an ArkUI conditional block: IfCond is the source
 	// condition and IfThen/IfElse hold the lowered branch children.
@@ -58,6 +66,30 @@ type arkuiBuildNode struct {
 	ForEachParams []string
 	ForEachKey    Expr
 	ForEachKeyPar []string
+
+	// skip marks a compiler helper local declaration that was consumed by
+	// the reconstructed component tree and must not be emitted.
+	skip bool
+}
+
+// arkuiLambdaRef identifies a builder/branch callback either as an ABC method
+// or as an already-reconstructed inline arrow expression.
+type arkuiLambdaRef struct {
+	method *abc.Method
+	arrow  *Arrow
+	local  *arkuiLocalBinding
+}
+
+func (r arkuiLambdaRef) valid() bool {
+	return r.method != nil || r.arrow != nil
+}
+
+// arkuiLocalBinding tracks a local-arrow binding declared in a parsed
+// statement sequence. Declaration statements are preserved unless the
+// reconstructed tree consumes the binding.
+type arkuiLocalBinding struct {
+	ref       arkuiLambdaRef
+	declNodes []*arkuiBuildNode
 }
 
 type arkuiBuildResult struct {
@@ -81,10 +113,175 @@ type arkuiBuildCtx struct {
 	itemArgNames map[int]string
 }
 
+// arkuiAugmentClassInfo extends arkuiClassInfoFor with an initialRender-based
+// check for module class-group views whose superclass is recovered from
+// defineclasswithbuffer rather than Class.SuperID. A ViewPU/ViewV2 subclass with
+// initialRender is a component even when its only build body is a call to a
+// @Builder method.
+func arkuiAugmentClassInfo(f *abc.File, c *abc.Class, info arkuiClassInfo, cache *methodCache) arkuiClassInfo {
+	if f == nil || c == nil || info.Struct || c.AccessFlags&accessAbstract != 0 {
+		return info
+	}
+	if isModuleRecordClass(f, c) {
+		return info
+	}
+	names := classMethodNamesCached(f, c)
+	hasInitial := false
+	hasEntry := false
+	for m, n := range names.byPtr {
+		if m == nil {
+			continue
+		}
+		switch n {
+		case "initialRender":
+			hasInitial = true
+		case arkuiEntryMarkerMethod:
+			hasEntry = true
+		}
+	}
+	if !hasInitial {
+		return info
+	}
+	base := info.Base
+	if base == "" {
+		base = classSuperclassName(f, c, cache)
+	}
+	switch base {
+	case "ViewPU", "View", "ViewV2":
+	default:
+		return info
+	}
+	info.Base = base
+	info.Component = true
+	info.Struct = true
+	if base == "ViewV2" {
+		info.ComponentV2 = true
+	}
+	if hasEntry {
+		info.Entry = true
+	}
+	return info
+}
+
 func (ctx *arkuiBuildCtx) mark(m *abc.Method) {
 	if ctx != nil && m != nil && ctx.result != nil {
 		ctx.result.BuilderLambdas[m] = true
 	}
+}
+
+func (ctx *arkuiBuildCtx) markRef(ref arkuiLambdaRef) {
+	if ctx == nil {
+		return
+	}
+	if ref.method != nil {
+		ctx.mark(ref.method)
+	}
+	if ref.local != nil {
+		for _, n := range ref.local.declNodes {
+			if n != nil {
+				n.skip = true
+			}
+		}
+		if ref.arrow != nil {
+			ref.local.ref = arkuiLambdaRef{arrow: ref.arrow}
+		}
+	}
+}
+
+func (ctx *arkuiBuildCtx) lambdaStmts(ref arkuiLambdaRef) ([]Stmt, bodyRewrite, bool) {
+	if ctx == nil || !ref.valid() {
+		return nil, bodyRewrite{}, false
+	}
+	if ref.method != nil {
+		return ctx.builderStmts(ref.method)
+	}
+	if ref.arrow.Result != nil {
+		return []Stmt{&Return{Value: ref.arrow.Result}}, bodyRewrite{}, true
+	}
+	stmts := append([]Stmt(nil), ref.arrow.Body...)
+	if renames := captureReceiverRenames(stmts, ctx.recv); len(renames) > 0 {
+		stmts = renameStmts(stmts, renames)
+	}
+	return stmts, bodyRewrite{}, true
+}
+
+// callableFromExpr resolves a callback expression to an ABC method or inline
+// arrow, honoring local-arrow bindings first.
+func (ctx *arkuiBuildCtx) callableFromExpr(e Expr, locals map[string]*arkuiLocalBinding) (arkuiLambdaRef, bool) {
+	if ctx == nil {
+		return arkuiLambdaRef{}, false
+	}
+	switch x := e.(type) {
+	case *Var:
+		if b := locals[x.Name]; b != nil {
+			ref := b.ref
+			ref.local = b
+			return ref, true
+		}
+		if m := ctx.byName[x.Name]; m != nil && m != ctx.result.InitialRender {
+			return arkuiLambdaRef{method: m}, true
+		}
+	case *Arrow:
+		return arkuiLambdaRef{arrow: x}, true
+	}
+	return arkuiLambdaRef{}, false
+}
+
+// localCallableForStmt recognizes compiler-reconstructed local arrow bindings
+// and alias assignments inside a statement sequence.
+func (ctx *arkuiBuildCtx) localCallableForStmt(st Stmt, locals map[string]*arkuiLocalBinding) (declName string, aliasName string, ref arkuiLambdaRef, ok bool) {
+	switch s := st.(type) {
+	case *Let:
+		if !s.Decl || s.Value == nil {
+			return "", "", arkuiLambdaRef{}, false
+		}
+		switch v := s.Value.(type) {
+		case *Arrow:
+			return s.Name, "", arkuiLambdaRef{arrow: v}, true
+		case *Var:
+			if b := locals[v.Name]; b != nil {
+				return s.Name, "", b.ref, true
+			}
+			if m := ctx.byName[v.Name]; m != nil && m != ctx.result.InitialRender {
+				return s.Name, "", arkuiLambdaRef{method: m}, true
+			}
+		}
+	case *Assign:
+		t, ok := s.Target.(*Var)
+		if !ok {
+			return "", "", arkuiLambdaRef{}, false
+		}
+		switch v := s.Value.(type) {
+		case *Var:
+			if b := locals[v.Name]; b != nil {
+				return "", t.Name, b.ref, true
+			}
+			if m := ctx.byName[v.Name]; m != nil && m != ctx.result.InitialRender {
+				return "", t.Name, arkuiLambdaRef{method: m}, true
+			}
+		case *Arrow:
+			return "", t.Name, arkuiLambdaRef{arrow: v}, true
+		}
+	}
+	return "", "", arkuiLambdaRef{}, false
+}
+
+func addArkUIBuildNode(roots *[]*arkuiBuildNode, stack []*arkuiBuildNode, node *arkuiBuildNode) {
+	if node == nil {
+		return
+	}
+	if len(stack) > 0 {
+		parent := stack[len(stack)-1]
+		parent.Children = append(parent.Children, node)
+		return
+	}
+	*roots = append(*roots, node)
+}
+
+func addArkUIRawStmt(roots *[]*arkuiBuildNode, stack []*arkuiBuildNode, st Stmt) *arkuiBuildNode {
+	n := &arkuiBuildNode{Raw: []Stmt{st}}
+	addArkUIBuildNode(roots, stack, n)
+	return n
 }
 
 type arkuiPagePlan struct {
@@ -353,7 +550,8 @@ func markArkUIComponentBuilders(f *abc.File, c *abc.Class, cache *methodCache, o
 	}
 	layout := classLayoutBase(f, c)
 	if layout.failSafe || layout.record == nil {
-		if !arkuiClassInfoFor(f, c).Struct {
+		info := arkuiAugmentClassInfo(f, c, arkuiClassInfoFor(f, c), cache)
+		if !info.Struct {
 			return
 		}
 		mark(reconstructArkUIBuild(f, c, classMethodNamesCached(f, c), cache))
@@ -367,7 +565,8 @@ func markArkUIComponentBuilders(f *abc.File, c *abc.Class, cache *methodCache, o
 		view := *c
 		view.Name = g.name
 		view.Methods = g.methods
-		if !arkuiClassInfoFor(f, &view).Struct {
+		info := arkuiAugmentClassInfo(f, &view, arkuiClassInfoFor(f, &view), cache)
+		if !info.Struct {
 			continue
 		}
 		mark(reconstructArkUIBuild(f, &view, classMethodNamesCached(f, &view), cache))
@@ -407,19 +606,20 @@ func reconstructArkUIBuild(f *abc.File, c *abc.Class, names methodNames, cache *
 		recv:   recv,
 		result: res,
 	}
-	roots, ok := parseArkUISequence(ctx, stmts, "")
-	if !ok || len(roots) == 0 {
-		return nil
-	}
+	roots, _ := parseArkUISequence(ctx, stmts, "", nil)
 	res.Roots = roots
 	return res
 }
 
 // parseArkUISequence parses the observeComponentCreation2/pop statement
 // stream shared by initialRender, If branch lambdas, and ForEach item
-// builders. It never emits partial output: any unrecognized statement fails
-// the whole reconstruction.
-func parseArkUISequence(ctx *arkuiBuildCtx, stmts []Stmt, allowEmptyPopComp string) ([]*arkuiBuildNode, bool) {
+// builders. Recognized component trees are returned in order; unrecognized
+// statements are preserved as raw nodes at the current scope.
+func parseArkUISequence(ctx *arkuiBuildCtx, stmts []Stmt, allowEmptyPopComp string, locals map[string]*arkuiLocalBinding) ([]*arkuiBuildNode, bool) {
+	scope := maps.Clone(locals)
+	if scope == nil {
+		scope = map[string]*arkuiLocalBinding{}
+	}
 	var roots []*arkuiBuildNode
 	var stack []*arkuiBuildNode
 	for _, st := range stmts {
@@ -428,66 +628,88 @@ func parseArkUISequence(ctx *arkuiBuildCtx, stmts []Stmt, allowEmptyPopComp stri
 			continue
 		case *Return:
 			if s.Value != nil {
-				return nil, false
+				addArkUIRawStmt(&roots, stack, s)
 			}
 			continue
 		case *Let:
 			if s.Decl && s.Value == nil && strings.HasPrefix(s.Name, "$capture_") {
 				continue
 			}
-			// Reconstructed local-arrow bindings are compiler helper closures
-			// consumed by the component lambdas; the page parser resolves their
-			// calls through the original method index.
-			if s.Decl {
-				switch s.Value.(type) {
-				case *Arrow, *Var:
-					continue
-				}
+			if declName, _, ref, ok := ctx.localCallableForStmt(s, scope); ok && declName != "" {
+				n := addArkUIRawStmt(&roots, stack, s)
+				b := &arkuiLocalBinding{ref: ref, declNodes: []*arkuiBuildNode{n}}
+				scope[declName] = b
+				continue
 			}
-			return nil, false
+			// An unrecognized declaration is preserved in place; later
+			// statements may still reference its binding.
+			addArkUIRawStmt(&roots, stack, s)
+			continue
+		case *Assign:
+			if _, aliasName, ref, ok := ctx.localCallableForStmt(s, scope); ok && aliasName != "" {
+				rhs, _ := s.Value.(*Var)
+				if rhs != nil {
+					if b := scope[rhs.Name]; b != nil {
+						n := addArkUIRawStmt(&roots, stack, s)
+						b.declNodes = append(b.declNodes, n)
+						scope[aliasName] = b
+						continue
+					}
+				}
+				n := addArkUIRawStmt(&roots, stack, s)
+				b := &arkuiLocalBinding{ref: ref, declNodes: []*arkuiBuildNode{n}}
+				scope[aliasName] = b
+				continue
+			}
+			addArkUIRawStmt(&roots, stack, s)
+			continue
 		case *ExprStmt:
 			call, ok := s.Value.(*Call)
 			if !ok {
-				return nil, false
+				addArkUIRawStmt(&roots, stack, s)
+				continue
 			}
 			prop, ok := call.Callee.(*Prop)
 			if !ok {
-				return nil, false
+				addArkUIRawStmt(&roots, stack, s)
+				continue
 			}
 			if prop.Name == "observeComponentCreation2" {
-				if len(call.Args) != 2 {
-					return nil, false
+				compName, custom, compOK := "", false, false
+				if len(call.Args) == 2 {
+					compName, custom, compOK = arkuiObserveComponentName(call.Args[1])
+					ref, refOK := ctx.callableFromExpr(call.Args[0], scope)
+					if compOK && refOK {
+						var saved map[*abc.Method]bool
+						if ctx.result != nil {
+							saved = maps.Clone(ctx.result.BuilderLambdas)
+						}
+						if node, ok := parseArkUIComponentNode(ctx, ref, compName, custom, scope); ok {
+							addArkUIBuildNode(&roots, stack, node)
+							ctx.markRef(ref)
+							stack = append(stack, node)
+							continue
+						}
+						if ctx.result != nil && saved != nil {
+							ctx.result.BuilderLambdas = saved
+						}
+					}
 				}
-				lamVar, ok := call.Args[0].(*Var)
-				if !ok {
-					return nil, false
+				placeholder := &arkuiBuildNode{Raw: []Stmt{s}}
+				if compOK && compName != "" {
+					placeholder.Name = compName
 				}
-				compVar, ok := call.Args[1].(*Var)
-				if !ok || !arkuiComponentNameOK(compVar.Name) {
-					return nil, false
+				addArkUIBuildNode(&roots, stack, placeholder)
+				if placeholder.Name != "" {
+					stack = append(stack, placeholder)
 				}
-				lm := ctx.byName[lamVar.Name]
-				if lm == nil || lm == ctx.result.InitialRender {
-					return nil, false
-				}
-				node, ok := parseArkUIComponentNode(ctx, lm, compVar.Name)
-				if !ok {
-					return nil, false
-				}
-				if len(stack) > 0 {
-					parent := stack[len(stack)-1]
-					parent.Children = append(parent.Children, node)
-				} else {
-					roots = append(roots, node)
-				}
-				ctx.mark(lm)
-				stack = append(stack, node)
 				continue
 			}
 			if prop.Name == "pop" && len(call.Args) == 0 {
 				compVar, ok := prop.Obj.(*Var)
 				if !ok {
-					return nil, false
+					addArkUIRawStmt(&roots, stack, s)
+					continue
 				}
 				idx := -1
 				for i, s := range slices.Backward(stack) {
@@ -500,7 +722,8 @@ func parseArkUISequence(ctx *arkuiBuildCtx, stmts []Stmt, allowEmptyPopComp stri
 					if allowEmptyPopComp != "" && compVar.Name == allowEmptyPopComp {
 						continue
 					}
-					return nil, false
+					addArkUIRawStmt(&roots, stack, s)
+					continue
 				}
 				// Some leaf components (for example TextArea) do not emit an
 				// explicit pop. Closing them here is safe: their children, if
@@ -508,32 +731,66 @@ func parseArkUISequence(ctx *arkuiBuildCtx, stmts []Stmt, allowEmptyPopComp stri
 				stack = stack[:idx]
 				continue
 			}
-			return nil, false
+			addArkUIRawStmt(&roots, stack, s)
+			continue
 		default:
-			return nil, false
+			addArkUIRawStmt(&roots, stack, s)
+			continue
 		}
-	}
-	if len(stack) != 0 {
-		return nil, false
 	}
 	return roots, true
 }
 
+// arkuiObserveComponentName extracts the observed component name from the
+// second observeComponentCreation2 argument. Built-in components use a bare
+// component identifier; custom components use a metadata object carrying
+// `name`.
+func arkuiObserveComponentName(e Expr) (string, bool, bool) {
+	switch x := e.(type) {
+	case *Var:
+		if arkuiComponentNameOK(x.Name) {
+			return x.Name, false, true
+		}
+	case *ObjectLit:
+		for _, f := range x.Fields {
+			if f.Key != "name" {
+				continue
+			}
+			c, ok := f.Value.(*Const)
+			if !ok {
+				continue
+			}
+			name, err := strconv.Unquote(c.Text)
+			if err != nil || !arkuiComponentNameOK(name) {
+				continue
+			}
+			return name, true, true
+		}
+	}
+	return "", false, false
+}
+
 // parseArkUIComponentNode dispatches one observed component to its builder
-// lambda shape. Special builder components (If/ForEach) and deep-render
-// optimizations are handled explicitly; everything else uses the ordinary
-// create/attribute lambda parser.
-func parseArkUIComponentNode(ctx *arkuiBuildCtx, lm *abc.Method, comp string) (*arkuiBuildNode, bool) {
+// lambda shape. Special builder components (If/ForEach), custom components,
+// and deep-render optimizations are handled explicitly; everything else uses
+// the ordinary create/attribute lambda parser.
+func parseArkUIComponentNode(ctx *arkuiBuildCtx, ref arkuiLambdaRef, comp string, custom bool, locals map[string]*arkuiLocalBinding) (*arkuiBuildNode, bool) {
+	if custom {
+		if node, ok := parseArkUICustomComponentNode(ctx, ref, comp, locals); ok {
+			return node, true
+		}
+		return parseArkUIBuilderLambda(ctx, ref, comp, locals)
+	}
 	switch comp {
 	case "If":
-		return parseArkUIIfNode(ctx, lm, comp)
+		return parseArkUIIfNode(ctx, ref, comp, locals)
 	case "ForEach":
-		return parseArkUIForEachNode(ctx, lm, comp)
+		return parseArkUIForEachNode(ctx, ref, comp, locals)
 	}
-	if deep, ok := arkuiDeepRenderFunction(ctx, lm, comp); ok {
-		return parseArkUIDeepRenderNode(ctx, lm, deep, comp)
+	if deep, ok := arkuiDeepRenderFunction(ctx, ref, comp, locals); ok {
+		return parseArkUIDeepRenderNode(ctx, ref, deep, comp, locals)
 	}
-	return parseArkUIBuilderLambda(ctx, lm, comp)
+	return parseArkUIBuilderLambda(ctx, ref, comp, locals)
 }
 
 func arkuiComponentNameOK(name string) bool {
@@ -547,10 +804,17 @@ func arkuiComponentNameOK(name string) bool {
 		return false
 	}
 	r := rune(name[0])
-	if r < 'A' || r > 'Z' {
-		return false
+	if r >= 'A' && r <= 'Z' {
+		return true
 	}
-	return true
+	// Compiler-internal wrapper components such as __Common__ use a leading
+	// underscore prefix followed by an uppercase component name.
+	rest := strings.TrimLeft(name, "_")
+	if len(rest) < len(name) && rest != "" {
+		rr := rune(rest[0])
+		return rr >= 'A' && rr <= 'Z'
+	}
+	return false
 }
 
 type builderLambdaState struct {
@@ -563,6 +827,7 @@ type builderLambdaState struct {
 	localNames  map[string]bool
 	declaredNil map[string]bool
 	declaredUse map[string]int
+	animParams  Expr
 	bad         bool
 }
 
@@ -587,61 +852,104 @@ func newBuilderLambdaState(comp string, ctx *arkuiBuildCtx, lm *abc.Method) *bui
 	return st
 }
 
-func parseArkUIBuilderLambda(ctx *arkuiBuildCtx, lm *abc.Method, comp string) (*arkuiBuildNode, bool) {
-	stmts, _, ok := ctx.builderStmts(lm)
+func newBuilderLambdaStateRef(comp string, ctx *arkuiBuildCtx, ref arkuiLambdaRef) *builderLambdaState {
+	return newBuilderLambdaState(comp, ctx, ref.method)
+}
+
+// letStmt records a compiler local temporary. The special create-function
+// temporary is tracked separately for the later `t.call(Comp, ...)` form.
+func (st *builderLambdaState) letStmt(s *Let) bool {
+	if s.Decl && s.Value == nil && strings.HasPrefix(s.Name, "$capture_") {
+		return true
+	}
+	st.localNames[s.Name] = true
+	if s.Value == nil {
+		st.declaredNil[s.Name] = true
+		return true
+	}
+	val := st.inlineExpr(s.Value)
+	if st.bad {
+		return false
+	}
+	if prop, ok := val.(*Prop); ok {
+		if recv, ok := prop.Obj.(*Var); ok && recv.Name == st.comp && (prop.Name == "create" || prop.Name == "createWithLabel") {
+			st.createTemps[s.Name] = st.comp
+			return true
+		}
+	}
+	if _, exists := st.temps[s.Name]; exists {
+		return false
+	}
+	st.temps[s.Name] = val
+	return true
+}
+
+func parseArkUIBuilderLambda(ctx *arkuiBuildCtx, ref arkuiLambdaRef, comp string, locals map[string]*arkuiLocalBinding) (*arkuiBuildNode, bool) {
+	stmts, _, ok := ctx.lambdaStmts(ref)
 	if !ok {
 		return nil, false
 	}
-	st := newBuilderLambdaState(comp, ctx, lm)
+	st := newBuilderLambdaStateRef(comp, ctx, ref)
+	var rawBefore, rawAfter []Stmt
+	attrsAtRawAfter := 0
+	sawRawAfter := false
+	addUnknown := func(raw Stmt) {
+		if st.hasCreate {
+			if !sawRawAfter {
+				sawRawAfter = true
+				attrsAtRawAfter = len(st.attrs)
+			}
+			rawAfter = append(rawAfter, raw)
+			return
+		}
+		rawBefore = append(rawBefore, raw)
+	}
 	for _, raw := range stmts {
 		switch s := raw.(type) {
 		case *Comment:
 			continue
 		case *Return:
 			if s.Value != nil {
-				return nil, false
+				addUnknown(raw)
 			}
 			continue
 		case *Let:
 			if s.Decl && s.Value == nil && strings.HasPrefix(s.Name, "$capture_") {
 				continue
 			}
-			st.localNames[s.Name] = true
-			if s.Value == nil {
-				st.declaredNil[s.Name] = true
-				continue
-			}
-			val := st.inlineExpr(s.Value)
-			if st.bad {
-				return nil, false
-			}
-			if prop, ok := val.(*Prop); ok {
-				if recv, ok := prop.Obj.(*Var); ok && recv.Name == comp && (prop.Name == "create" || prop.Name == "createWithLabel") {
-					st.createTemps[s.Name] = comp
+			if s.Decl {
+				if _, isArrow := s.Value.(*Arrow); isArrow {
+					addUnknown(raw)
 					continue
 				}
 			}
-			if _, exists := st.temps[s.Name]; exists {
+			if !st.letStmt(s) {
 				return nil, false
 			}
-			st.temps[s.Name] = val
 		case *Assign:
 			if !st.assignStmt(s) {
-				return nil, false
+				addUnknown(raw)
 			}
 		case *If:
 			if !st.ifStmt(s) {
-				return nil, false
+				addUnknown(raw)
 			}
 		case *ExprStmt:
+			beforeAttrs := len(st.attrs)
 			if !st.exprStmt(s.Value) {
+				addUnknown(raw)
+				continue
+			}
+			if sawRawAfter && len(st.attrs) != attrsAtRawAfter && len(st.attrs) != beforeAttrs {
+				// An attribute after a preserved side-effect statement would
+				// reorder the builder chain; leave the whole lambda raw.
 				return nil, false
 			}
 		default:
-			return nil, false
+			addUnknown(raw)
 		}
 	}
-	if st.bad || !st.hasCreate {
+	if st.bad || !st.hasCreate || st.animParams != nil {
 		return nil, false
 	}
 	for name := range st.declaredNil {
@@ -649,7 +957,7 @@ func parseArkUIBuilderLambda(ctx *arkuiBuildCtx, lm *abc.Method, comp string) (*
 			return nil, false
 		}
 	}
-	node := &arkuiBuildNode{Name: comp, Args: st.createArgs, Attrs: st.attrs}
+	node := &arkuiBuildNode{Name: comp, Args: st.createArgs, Attrs: st.attrs, RawBefore: rawBefore, RawAfter: rawAfter}
 	for _, e := range node.Args {
 		if exprHasLocalVar(e, st.localNames) {
 			return nil, false
@@ -865,6 +1173,7 @@ func (st *builderLambdaState) cloneForBranch() *builderLambdaState {
 		localNames:  make(map[string]bool, len(st.localNames)),
 		declaredNil: make(map[string]bool, len(st.declaredNil)),
 		declaredUse: make(map[string]int, len(st.declaredUse)),
+		animParams:  st.animParams,
 		bad:         st.bad,
 	}
 	maps.Copy(child.temps, st.temps)
@@ -913,23 +1222,19 @@ func (st *builderLambdaState) evalBranchValue(stmts []Stmt, target string, old E
 				result = val
 			}
 		case *Assign:
-			t, ok := s.Target.(*Var)
-			if !ok {
+			var name string
+			if t, ok := s.Target.(*Var); ok {
+				name = t.Name
+				if !child.isKnownLocal(t.Name) && !child.declaredNil[t.Name] {
+					return nil, false, false
+				}
+			}
+			if !child.assignStmt(s) {
 				return nil, false, false
 			}
-			if !child.isKnownLocal(t.Name) && !child.declaredNil[t.Name] {
-				return nil, false, false
-			}
-			val := child.inlineExpr(s.Value)
-			if child.bad {
-				return nil, false, false
-			}
-			child.localNames[t.Name] = true
-			child.temps[t.Name] = val
-			delete(child.declaredNil, t.Name)
-			if t.Name == target {
+			if name == target {
 				assigned = true
-				result = val
+				result = child.temps[name]
 			}
 		case *If:
 			if arkuiEmptyIf(s) {
@@ -998,6 +1303,37 @@ func (st *builderLambdaState) assignStmt(s *Assign) bool {
 		}
 		st.temps[obj.Name] = next
 		return true
+	case *Index:
+		obj, ok := t.Obj.(*Var)
+		if !ok {
+			return false
+		}
+		cur, ok := st.temps[obj.Name]
+		if !ok {
+			return false
+		}
+		idxExpr := st.inlineExpr(t.Idx)
+		if st.bad {
+			return false
+		}
+		idxConst, ok := idxExpr.(*Const)
+		if !ok {
+			return false
+		}
+		idx, err := strconv.Atoi(strings.TrimSpace(idxConst.Text))
+		if err != nil || idx < 0 {
+			return false
+		}
+		val := st.inlineExpr(s.Value)
+		if st.bad {
+			return false
+		}
+		next, ok := setArrayLitIndex(cur, idx, val)
+		if !ok {
+			return false
+		}
+		st.temps[obj.Name] = next
+		return true
 	}
 	return false
 }
@@ -1019,14 +1355,79 @@ func setObjectLitField(e Expr, key string, value Expr) (Expr, bool) {
 	return &ObjectLit{Fields: fields}, true
 }
 
+func setArrayLitIndex(e Expr, idx int, value Expr) (Expr, bool) {
+	arr, ok := e.(*ArrayLit)
+	if !ok || idx < 0 {
+		return nil, false
+	}
+	elems := make([]Expr, len(arr.Elems))
+	copy(elems, arr.Elems)
+	for len(elems) <= idx {
+		elems = append(elems, undefinedExpr())
+	}
+	elems[idx] = value
+	return &ArrayLit{Elems: elems, Spread: arr.Spread}, true
+}
+
 func (st *builderLambdaState) exprStmt(e Expr) bool {
 	call, ok := e.(*Call)
 	if !ok {
 		return false
 	}
+	// Bound attribute form: Comp.attr.bind(this)(args).
+	if bindCall, ok := call.Callee.(*Call); ok {
+		bindProp, ok := bindCall.Callee.(*Prop)
+		if !ok || bindProp.Name != "bind" || len(bindCall.Args) != 1 {
+			return false
+		}
+		attrProp, ok := bindProp.Obj.(*Prop)
+		if !ok {
+			return false
+		}
+		recv, ok := attrProp.Obj.(*Var)
+		if !ok || recv.Name != st.comp || !st.hasCreate || attrProp.Name == "pop" {
+			return false
+		}
+		args := make([]Expr, len(call.Args))
+		for i, a := range call.Args {
+			args[i] = st.inlineExpr(a)
+		}
+		if st.bad {
+			return false
+		}
+		st.attrs = append(st.attrs, arkuiBuildAttr{Name: attrProp.Name, Args: args})
+		return true
+	}
 	prop, ok := call.Callee.(*Prop)
 	if !ok {
 		return false
+	}
+	// Implicit-animation wrapper: globalThis.Context.animation(params) ...
+	// globalThis.Context.animation(null). The compiler uses it to bracket the
+	// attributes corresponding to a source `.animation(params)` chain link.
+	if prop.Name == "animation" && len(call.Args) == 1 {
+		obj := st.inlineExpr(prop.Obj)
+		if st.bad || !arkuiIsGlobalThisContext(obj) {
+			return false
+		}
+		arg := st.inlineExpr(call.Args[0])
+		if st.bad || arg == nil {
+			return false
+		}
+		if isArkUINullExpr(arg) {
+			params := st.animParams
+			st.animParams = nil
+			if params == nil {
+				params = arg
+			}
+			st.attrs = append(st.attrs, arkuiBuildAttr{Name: "animation", Args: []Expr{params}})
+			return true
+		}
+		if st.animParams != nil {
+			return false
+		}
+		st.animParams = arg
+		return true
 	}
 	if recv, ok := prop.Obj.(*Var); ok {
 		if recv.Name == st.comp && (prop.Name == "create" || prop.Name == "createWithLabel") {
@@ -1109,23 +1510,63 @@ func (st *builderLambdaState) exprStmt(e Expr) bool {
 	return false
 }
 
+func arkuiIsGlobalThisContext(e Expr) bool {
+	p, ok := e.(*Prop)
+	if !ok || p.Name != "Context" {
+		return false
+	}
+	v, ok := p.Obj.(*Var)
+	return ok && v.Name == "globalThis"
+}
+
+func isArkUINullExpr(e Expr) bool {
+	c, ok := e.(*Const)
+	return ok && strings.TrimSpace(c.Text) == "null"
+}
+
 func (st *builderLambdaState) inlineExpr(e Expr) Expr {
 	return inlineTempsExpr(e, st)
 }
 
+type arkuiIfArmKind int
+
+const (
+	arkuiIfArmEmpty arkuiIfArmKind = iota
+	arkuiIfArmUpdate
+	arkuiIfArmNested
+)
+
+type arkuiIfUpdate struct {
+	idx    int // -1 when the branch index is not a constant
+	stmt   Stmt
+	ref    arkuiLambdaRef
+	hasRef bool
+}
+
+type arkuiIfArm struct {
+	kind   arkuiIfArmKind
+	update arkuiIfUpdate
+	nested *If
+}
+
 // parseArkUIIfNode reconstructs an ArkUI if block. The compiler lowers
 //
-//	if (cond) { A } else { B }
+//	if (cond) { A } else if (cond2) { B } else { C }
 //
-// into If.create(), a negated condition test, and two
-// ifElseBranchUpdateFunction calls selecting branch lambdas 0 (then) and 1
-// (else). Both branch lambdas are parsed as ordinary builder sequences.
-func parseArkUIIfNode(ctx *arkuiBuildCtx, lm *abc.Method, comp string) (*arkuiBuildNode, bool) {
-	stmts, _, ok := ctx.builderStmts(lm)
+// into If.create() plus nested condition branches that call
+// ifElseBranchUpdateFunction with branch lambdas or inline arrows. Both
+// branches are parsed as partial builder sequences so unrecognized statements
+// survive in place.
+func parseArkUIIfNode(ctx *arkuiBuildCtx, ref arkuiLambdaRef, comp string, locals map[string]*arkuiLocalBinding) (*arkuiBuildNode, bool) {
+	stmts, _, ok := ctx.lambdaStmts(ref)
 	if !ok {
 		return nil, false
 	}
-	st := newBuilderLambdaState(comp, ctx, lm)
+	st := newBuilderLambdaStateRef(comp, ctx, ref)
+	scope := maps.Clone(locals)
+	if scope == nil {
+		scope = map[string]*arkuiLocalBinding{}
+	}
 	hasCreate := false
 	var lowered *If
 	for _, raw := range stmts {
@@ -1141,7 +1582,21 @@ func parseArkUIIfNode(ctx *arkuiBuildCtx, lm *abc.Method, comp string) (*arkuiBu
 			if s.Decl && s.Value == nil && strings.HasPrefix(s.Name, "$capture_") {
 				continue
 			}
-			return nil, false
+			if declName, _, lref, ok := ctx.localCallableForStmt(s, scope); ok && declName != "" {
+				scope[declName] = &arkuiLocalBinding{ref: lref}
+				continue
+			}
+			if !st.letStmt(s) {
+				return nil, false
+			}
+		case *Assign:
+			if _, aliasName, lref, ok := ctx.localCallableForStmt(s, scope); ok && aliasName != "" {
+				scope[aliasName] = &arkuiLocalBinding{ref: lref}
+				continue
+			}
+			if !st.assignStmt(s) {
+				return nil, false
+			}
 		case *ExprStmt:
 			call, ok := s.Value.(*Call)
 			if !ok {
@@ -1168,98 +1623,227 @@ func parseArkUIIfNode(ctx *arkuiBuildCtx, lm *abc.Method, comp string) (*arkuiBu
 	if !hasCreate || lowered == nil {
 		return nil, false
 	}
-	updates := map[int]string{}
-	collectUpdate := func(list []Stmt) bool {
-		sub := substantiveStmts(list)
-		if len(sub) != 1 {
-			return false
+	node, ok := ctx.parseArkUILoweredIf(st, lowered, comp, scope)
+	if !ok {
+		return nil, false
+	}
+	return node, true
+}
+
+func (ctx *arkuiBuildCtx) arkuiIfUpdateFromStmt(st *builderLambdaState, s Stmt, locals map[string]*arkuiLocalBinding) (arkuiIfUpdate, bool) {
+	es, ok := s.(*ExprStmt)
+	if !ok {
+		return arkuiIfUpdate{}, false
+	}
+	call, ok := es.Value.(*Call)
+	if !ok {
+		return arkuiIfUpdate{}, false
+	}
+	prop, ok := call.Callee.(*Prop)
+	if !ok || prop.Name != "ifElseBranchUpdateFunction" || len(call.Args) != 2 {
+		return arkuiIfUpdate{}, false
+	}
+	idx := -1
+	prevBad := st.bad
+	idxExpr := st.inlineExpr(call.Args[0])
+	if st.bad {
+		st.bad = prevBad
+	} else if c, ok := idxExpr.(*Const); ok {
+		if n, err := strconv.Atoi(strings.TrimSpace(c.Text)); err == nil && n >= 0 {
+			idx = n
 		}
-		es, ok := sub[0].(*ExprStmt)
-		if !ok {
-			return false
-		}
-		call, ok := es.Value.(*Call)
-		if !ok {
-			return false
-		}
-		prop, ok := call.Callee.(*Prop)
-		if !ok || prop.Name != "ifElseBranchUpdateFunction" || len(call.Args) != 2 {
-			return false
-		}
-		recv, ok := prop.Obj.(*Var)
-		if !ok || (recv.Name != "this" && recv.Name != comp) {
-			return false
-		}
-		idxConst, ok := call.Args[0].(*Const)
-		if !ok {
-			return false
-		}
-		var idx int
-		switch strings.TrimSpace(idxConst.Text) {
-		case "0":
-			idx = 0
-		case "1":
-			idx = 1
+	}
+	lref, ok := ctx.callableFromExpr(call.Args[1], locals)
+	return arkuiIfUpdate{idx: idx, stmt: s, ref: lref, hasRef: ok}, true
+}
+
+func (ctx *arkuiBuildCtx) arkuiClassifyIfArm(st *builderLambdaState, list []Stmt, locals map[string]*arkuiLocalBinding) (arkuiIfArm, bool) {
+	var sub []Stmt
+	for _, s := range list {
+		switch x := s.(type) {
+		case *Comment:
+			continue
+		case *Return:
+			if x.Value == nil {
+				continue
+			}
+			return arkuiIfArm{}, false
+		case *Assign:
+			// Compiler branch-index temporaries are sometimes reassigned in
+			// an arm (for example `v0 = this;`).
+			if t, ok := x.Target.(*Var); ok && st.isKnownLocal(t.Name) {
+				continue
+			}
+			sub = append(sub, s)
 		default:
-			return false
+			sub = append(sub, s)
 		}
-		lamVar, ok := call.Args[1].(*Var)
-		if !ok {
-			return false
-		}
-		if _, dup := updates[idx]; dup {
-			return false
-		}
-		updates[idx] = lamVar.Name
-		return true
 	}
-	if !collectUpdate(lowered.Then) || !collectUpdate(lowered.Else) {
+	if len(sub) == 0 {
+		return arkuiIfArm{kind: arkuiIfArmEmpty}, true
+	}
+	var update *arkuiIfUpdate
+	var nested *If
+	for _, s := range sub {
+		if x, ok := s.(*If); ok {
+			if nested != nil || update != nil {
+				return arkuiIfArm{}, false
+			}
+			nested = x
+			continue
+		}
+		if _, ok := s.(*ExprStmt); ok {
+			if upd, ok := ctx.arkuiIfUpdateFromStmt(st, s, locals); ok {
+				if update != nil || nested != nil {
+					return arkuiIfArm{}, false
+				}
+				u := upd
+				update = &u
+				continue
+			}
+		}
+		return arkuiIfArm{}, false
+	}
+	if update != nil {
+		return arkuiIfArm{kind: arkuiIfArmUpdate, update: *update}, true
+	}
+	if nested != nil {
+		return arkuiIfArm{kind: arkuiIfArmNested, nested: nested}, true
+	}
+	return arkuiIfArm{kind: arkuiIfArmEmpty}, true
+}
+
+func (ctx *arkuiBuildCtx) arkuiIfUpdateNodes(upd arkuiIfUpdate, locals map[string]*arkuiLocalBinding) []*arkuiBuildNode {
+	if !upd.hasRef {
+		return []*arkuiBuildNode{{Raw: []Stmt{upd.stmt}}}
+	}
+	stmts, _, ok := ctx.lambdaStmts(upd.ref)
+	if !ok {
+		return []*arkuiBuildNode{{Raw: []Stmt{upd.stmt}}}
+	}
+	childLocals := map[string]*arkuiLocalBinding(nil)
+	if upd.ref.arrow != nil {
+		childLocals = locals
+	}
+	nodes, _ := parseArkUISequence(ctx, stmts, "", childLocals)
+	ctx.markRef(upd.ref)
+	return nodes
+}
+
+func (ctx *arkuiBuildCtx) parseArkUILoweredIf(st *builderLambdaState, s *If, comp string, locals map[string]*arkuiLocalBinding) (*arkuiBuildNode, bool) {
+	if s == nil {
 		return nil, false
 	}
-	if _, ok := updates[0]; !ok {
-		return nil, false
-	}
-	if _, ok := updates[1]; !ok {
-		return nil, false
-	}
-	cond := st.inlineExpr(lowered.Cond)
+	cond := st.inlineExpr(s.Cond)
 	if st.bad || cond == nil {
 		return nil, false
 	}
-	parseBranch := func(name string) ([]*arkuiBuildNode, bool) {
-		if name == "" {
+	thenArm, ok := ctx.arkuiClassifyIfArm(st, s.Then, locals)
+	if !ok {
+		return nil, false
+	}
+	elseArm, ok := ctx.arkuiClassifyIfArm(st, s.Else, locals)
+	if !ok {
+		return nil, false
+	}
+	parseNested := func(n *If) ([]*arkuiBuildNode, bool) {
+		if n == nil {
 			return nil, true
 		}
-		bm := ctx.byName[name]
-		if bm == nil || bm == ctx.result.InitialRender {
-			return nil, false
-		}
-		ctx.mark(bm)
-		bs, _, ok := ctx.builderStmts(bm)
+		inner, ok := ctx.parseArkUILoweredIf(st, n, comp, locals)
 		if !ok {
 			return nil, false
 		}
-		return parseArkUISequence(ctx, bs, "")
+		return []*arkuiBuildNode{inner}, true
 	}
-	thenRoots, ok := parseBranch(updates[0])
-	if !ok {
-		return nil, false
+	tUpdate := thenArm.kind == arkuiIfArmUpdate
+	eUpdate := elseArm.kind == arkuiIfArmUpdate
+	tNested := thenArm.kind == arkuiIfArmNested
+	eNested := elseArm.kind == arkuiIfArmNested
+
+	build := func(condExpr Expr, thenNodes, elseNodes []*arkuiBuildNode) (*arkuiBuildNode, bool) {
+		return &arkuiBuildNode{
+			Name:   comp,
+			IfCond: condExpr,
+			IfThen: thenNodes,
+			IfElse: elseNodes,
+		}, true
 	}
-	elseRoots, ok := parseBranch(updates[1])
-	if !ok {
-		return nil, false
+	switch {
+	case tUpdate && eUpdate:
+		tIdx, eIdx := thenArm.update.idx, elseArm.update.idx
+		switch {
+		case tIdx < 0 && eIdx >= 0:
+			if eIdx > 0 {
+				tIdx = eIdx - 1
+			} else {
+				tIdx = eIdx + 1
+			}
+		case tIdx >= 0 && eIdx < 0:
+			eIdx = tIdx + 1
+		case tIdx < 0 && eIdx < 0:
+			tIdx, eIdx = 1, 0
+		}
+		if tIdx == eIdx {
+			return nil, false
+		}
+		if tIdx < eIdx {
+			thenNodes := ctx.arkuiIfUpdateNodes(thenArm.update, locals)
+			elseNodes := ctx.arkuiIfUpdateNodes(elseArm.update, locals)
+			return build(cond, thenNodes, elseNodes)
+		}
+		thenNodes := ctx.arkuiIfUpdateNodes(elseArm.update, locals)
+		elseNodes := ctx.arkuiIfUpdateNodes(thenArm.update, locals)
+		return build(arkuiNegateExpr(cond), thenNodes, elseNodes)
+	case tUpdate && eNested:
+		thenNodes := ctx.arkuiIfUpdateNodes(thenArm.update, locals)
+		elseNodes, ok := parseNested(elseArm.nested)
+		if !ok {
+			return nil, false
+		}
+		return build(cond, thenNodes, elseNodes)
+	case tNested && eUpdate:
+		thenNodes := ctx.arkuiIfUpdateNodes(elseArm.update, locals)
+		elseNodes, ok := parseNested(thenArm.nested)
+		if !ok {
+			return nil, false
+		}
+		return build(arkuiNegateExpr(cond), thenNodes, elseNodes)
+	case tUpdate && elseArm.kind == arkuiIfArmEmpty:
+		return build(cond, ctx.arkuiIfUpdateNodes(thenArm.update, locals), nil)
+	case thenArm.kind == arkuiIfArmEmpty && eUpdate:
+		return build(arkuiNegateExpr(cond), ctx.arkuiIfUpdateNodes(elseArm.update, locals), nil)
 	}
-	return &arkuiBuildNode{
-		Name:   comp,
-		IfCond: arkuiNegateExpr(cond),
-		IfThen: thenRoots,
-		IfElse: elseRoots,
-	}, true
+	return nil, false
 }
 
 func arkuiNegateExpr(e Expr) Expr {
 	if u, ok := e.(*Un); ok && strings.TrimSpace(u.Op) == "!" {
 		return u.X
+	}
+	if b, ok := e.(*Bin); ok {
+		op := ""
+		switch strings.TrimSpace(b.Op) {
+		case "==":
+			op = "!="
+		case "!=":
+			op = "=="
+		case "===":
+			op = "!=="
+		case "!==":
+			op = "==="
+		case "<":
+			op = ">="
+		case ">":
+			op = "<="
+		case "<=":
+			op = ">"
+		case ">=":
+			op = "<"
+		}
+		if op != "" {
+			return &Bin{Op: op, L: b.L, R: b.R}
+		}
 	}
 	return &Un{Op: "!", X: e}
 }
@@ -1301,20 +1885,184 @@ func stripArkUIParameterAliases(stmts []Stmt, w bodyRewrite) []Stmt {
 	return stmts
 }
 
-// parseArkUIForEachNode reconstructs a ForEach call. The component builder
-// lambda carries ForEach.create() plus forEachUpdateFunction(elmtId, array,
-// itemGenerator, keyGenerator, ...), and the item generator is either a
-// regular builder lambda sequence or the ListItem deep-render optimization.
-func parseArkUIForEachNode(ctx *arkuiBuildCtx, lm *abc.Method, comp string) (*arkuiBuildNode, bool) {
-	stmts, _, ok := ctx.builderStmts(lm)
+// parseArkUICustomComponentNode reconstructs a custom component call from the
+// compiler's metadata-named observe callback. The callback body either creates
+// a child instance with `new Child(parent, params, ...)` followed by
+// ViewPU/ViewV2.create(instance), or directly calls Child.create(params).
+func parseArkUICustomComponentNode(ctx *arkuiBuildCtx, ref arkuiLambdaRef, comp string, locals map[string]*arkuiLocalBinding) (*arkuiBuildNode, bool) {
+	stmts, _, ok := ctx.lambdaStmts(ref)
 	if !ok {
 		return nil, false
 	}
-	st := newBuilderLambdaState(comp, ctx, lm)
+	st := newBuilderLambdaStateRef(comp, ctx, ref)
+	newTemps := map[string]Expr{}
+	var created []Expr
+
+	newParams := func(st *builderLambdaState, nw *New) (Expr, bool) {
+		if len(nw.Args) < 2 {
+			return nil, true
+		}
+		val := st.inlineExpr(nw.Args[1])
+		if st.bad || val == nil {
+			return nil, false
+		}
+		return val, true
+	}
+	var scan func(stmts []Stmt, st *builderLambdaState, newTemps map[string]Expr, locals map[string]*arkuiLocalBinding) bool
+	scan = func(list []Stmt, st *builderLambdaState, newTemps map[string]Expr, locals map[string]*arkuiLocalBinding) bool {
+		for _, raw := range list {
+			switch s := raw.(type) {
+			case *Comment:
+				continue
+			case *Return:
+				if s.Value != nil {
+					return false
+				}
+				continue
+			case *Let:
+				if s.Decl && s.Value == nil && strings.HasPrefix(s.Name, "$capture_") {
+					continue
+				}
+				if _, isArrow := s.Value.(*Arrow); isArrow {
+					continue
+				}
+				if nw, isNew := s.Value.(*New); isNew {
+					val, ok := newParams(st, nw)
+					if !ok {
+						return false
+					}
+					newTemps[s.Name] = val
+					continue
+				}
+				if !s.Decl {
+					return false
+				}
+				if !st.letStmt(s) {
+					return false
+				}
+			case *Assign:
+				if p, ok := s.Target.(*Prop); ok && p.Name == "paramsGenerator_" {
+					continue
+				}
+				if v, ok := s.Target.(*Var); ok {
+					if nw, isNew := s.Value.(*New); isNew {
+						val, ok := newParams(st, nw)
+						if !ok {
+							return false
+						}
+						newTemps[v.Name] = val
+						continue
+					}
+				}
+				if !st.assignStmt(s) {
+					return false
+				}
+			case *If:
+				thenState := st.cloneForBranch()
+				thenTemps := maps.Clone(newTemps)
+				if !scan(s.Then, thenState, thenTemps, locals) {
+					return false
+				}
+				elseState := st.cloneForBranch()
+				elseTemps := maps.Clone(newTemps)
+				if !scan(s.Else, elseState, elseTemps, locals) {
+					return false
+				}
+				for name, val := range thenTemps {
+					if _, exists := newTemps[name]; !exists {
+						newTemps[name] = val
+					}
+				}
+				for name, val := range elseTemps {
+					if _, exists := newTemps[name]; !exists {
+						newTemps[name] = val
+					}
+				}
+			case *ExprStmt:
+				call, ok := s.Value.(*Call)
+				if !ok {
+					return false
+				}
+				prop, ok := call.Callee.(*Prop)
+				if !ok {
+					return false
+				}
+				if prop.Name == "updateStateVarsOfChildByElmtId" {
+					continue
+				}
+				if prop.Name == "create" || prop.Name == "createWithLabel" {
+					if len(call.Args) >= 1 {
+						if v, ok := call.Args[0].(*Var); ok {
+							if val, found := newTemps[v.Name]; found {
+								created = append(created, val)
+								continue
+							}
+						}
+						if nw, isNew := call.Args[0].(*New); isNew {
+							val, ok := newParams(st, nw)
+							if !ok {
+								return false
+							}
+							created = append(created, val)
+							continue
+						}
+					}
+					if recv, ok := prop.Obj.(*Var); ok && recv.Name == comp {
+						if len(call.Args) == 0 {
+							created = append(created, nil)
+							continue
+						}
+						val := st.inlineExpr(call.Args[0])
+						if st.bad || val == nil {
+							return false
+						}
+						created = append(created, val)
+						continue
+					}
+					return false
+				}
+				return false
+			default:
+				return false
+			}
+		}
+		return true
+	}
+	if !scan(stmts, st, newTemps, locals) || len(created) != 1 {
+		return nil, false
+	}
+	if st.bad {
+		return nil, false
+	}
+	params := created[0]
+	if params != nil && exprHasLocalVar(params, st.localNames) {
+		return nil, false
+	}
+	node := &arkuiBuildNode{Name: comp}
+	if params != nil {
+		node.Args = []Expr{params}
+	}
+	return node, true
+}
+
+// parseArkUIForEachNode reconstructs a ForEach call. The component builder
+// lambda carries ForEach.create() plus forEachUpdateFunction(elmtId, array,
+// itemGenerator, [keyGenerator, ...]). The item generator is either a regular
+// builder lambda sequence or the ListItem deep-render optimization.
+func parseArkUIForEachNode(ctx *arkuiBuildCtx, ref arkuiLambdaRef, comp string, locals map[string]*arkuiLocalBinding) (*arkuiBuildNode, bool) {
+	stmts, _, ok := ctx.lambdaStmts(ref)
+	if !ok {
+		return nil, false
+	}
+	st := newBuilderLambdaStateRef(comp, ctx, ref)
+	scope := maps.Clone(locals)
+	if scope == nil {
+		scope = map[string]*arkuiLocalBinding{}
+	}
 	hasCreate := false
 	sawUpdate := false
 	var arr Expr
-	var itemFn, keyFn string
+	var itemExpr, keyExpr Expr
 	for _, raw := range stmts {
 		switch s := raw.(type) {
 		case *Comment:
@@ -1328,7 +2076,25 @@ func parseArkUIForEachNode(ctx *arkuiBuildCtx, lm *abc.Method, comp string) (*ar
 			if s.Decl && s.Value == nil && strings.HasPrefix(s.Name, "$capture_") {
 				continue
 			}
-			return nil, false
+			if declName, _, lref, ok := ctx.localCallableForStmt(s, scope); ok && declName != "" {
+				scope[declName] = &arkuiLocalBinding{ref: lref}
+				continue
+			}
+			if !st.letStmt(s) {
+				return nil, false
+			}
+		case *Assign:
+			if _, aliasName, lref, ok := ctx.localCallableForStmt(s, scope); ok && aliasName != "" {
+				scope[aliasName] = &arkuiLocalBinding{ref: lref}
+				continue
+			}
+			if !st.assignStmt(s) {
+				return nil, false
+			}
+		case *If:
+			if !st.ifStmt(s) {
+				return nil, false
+			}
 		case *ExprStmt:
 			call, ok := s.Value.(*Call)
 			if !ok {
@@ -1338,26 +2104,20 @@ func parseArkUIForEachNode(ctx *arkuiBuildCtx, lm *abc.Method, comp string) (*ar
 			if !ok {
 				return nil, false
 			}
-			if prop.Obj != nil {
-				recv, ok := prop.Obj.(*Var)
-				if !ok {
+			if recv, ok := prop.Obj.(*Var); ok && recv.Name == comp && prop.Name == "create" {
+				if len(call.Args) != 0 || hasCreate {
 					return nil, false
 				}
-				if recv.Name == comp && prop.Name == "create" {
-					if len(call.Args) != 0 || hasCreate {
-						return nil, false
-					}
-					hasCreate = true
-					continue
-				}
-				if recv.Name != "this" && recv.Name != comp {
-					return nil, false
-				}
+				hasCreate = true
+				continue
 			}
-			if prop.Name != "forEachUpdateFunction" || sawUpdate || len(call.Args) != 6 {
+			if prop.Name != "forEachUpdateFunction" || sawUpdate || len(call.Args) < 3 {
 				return nil, false
 			}
 			for _, flagIdx := range []int{4, 5} {
+				if flagIdx >= len(call.Args) {
+					continue
+				}
 				flag, ok := call.Args[flagIdx].(*Const)
 				if !ok || (flag.Text != "true" && flag.Text != "false") {
 					return nil, false
@@ -1367,50 +2127,54 @@ func parseArkUIForEachNode(ctx *arkuiBuildCtx, lm *abc.Method, comp string) (*ar
 			if st.bad || arr == nil {
 				return nil, false
 			}
-			itemVar, ok := call.Args[2].(*Var)
-			if !ok {
-				return nil, false
+			itemExpr = call.Args[2]
+			if len(call.Args) > 3 {
+				if c, isConst := call.Args[3].(*Const); isConst {
+					t := strings.TrimSpace(c.Text)
+					if t == "undefined" || t == "null" {
+						keyExpr = nil
+					} else {
+						return nil, false
+					}
+				} else {
+					keyExpr = call.Args[3]
+				}
 			}
-			keyVar, ok := call.Args[3].(*Var)
-			if !ok {
-				return nil, false
-			}
-			itemFn, keyFn = itemVar.Name, keyVar.Name
 			sawUpdate = true
 		default:
 			return nil, false
 		}
 	}
-	if !hasCreate || !sawUpdate || itemFn == "" || keyFn == "" {
+	if st.bad || !hasCreate || !sawUpdate || itemExpr == nil {
 		return nil, false
 	}
 	if exprHasLocalVar(arr, st.localNames) {
 		return nil, false
 	}
-	itemM := ctx.byName[itemFn]
-	keyM := ctx.byName[keyFn]
-	if itemM == nil || keyM == nil || itemM == ctx.result.InitialRender || keyM == ctx.result.InitialRender || itemM == keyM {
+	itemRef, ok := ctx.callableFromExpr(itemExpr, scope)
+	if !ok || itemRef.method == ctx.result.InitialRender {
 		return nil, false
 	}
-	ctx.mark(itemM)
-	is, rewrite, ok := ctx.builderStmts(itemM)
+	children, itemHints, ok := ctx.arkuiParseForEachItem(itemRef, scope)
 	if !ok {
 		return nil, false
 	}
-	is = stripArkUIParameterAliases(is, rewrite)
-	is = stripArkUIItemAliases(is, rewrite)
-	itemArgNames, itemHints := arkuiBuilderArgNames(itemM)
-	prevItem, prevNames := ctx.itemBuilder, ctx.itemArgNames
-	ctx.itemBuilder, ctx.itemArgNames = itemM, itemArgNames
-	children, ok := parseArkUISequence(ctx, is, "")
-	ctx.itemBuilder, ctx.itemArgNames = prevItem, prevNames
-	if !ok {
-		return nil, false
+	var keyRef arkuiLambdaRef
+	var keyParams []string
+	var keyNode Expr
+	if keyExpr != nil {
+		keyRef, ok = ctx.callableFromExpr(keyExpr, scope)
+		if !ok || keyRef.method == ctx.result.InitialRender {
+			return nil, false
+		}
+		keyParams, keyNode, ok = ctx.parseArkUIKeyRef(keyRef)
+		if !ok || keyNode == nil {
+			return nil, false
+		}
 	}
-	ctx.mark(keyM)
-	keyParams, keyExpr, ok := parseArkUIKeyGenerator(ctx, keyM)
-	if !ok || keyExpr == nil {
-		return nil, false
+	ctx.markRef(itemRef)
+	if keyRef.valid() {
+		ctx.markRef(keyRef)
 	}
 	itemParams := arkuiItemBuilderParams(children, keyParams, itemHints)
 	return &arkuiBuildNode{
@@ -1418,9 +2182,33 @@ func parseArkUIForEachNode(ctx *arkuiBuildCtx, lm *abc.Method, comp string) (*ar
 		Children:      children,
 		ForEachArr:    arr,
 		ForEachParams: itemParams,
-		ForEachKey:    keyExpr,
+		ForEachKey:    keyNode,
 		ForEachKeyPar: keyParams,
 	}, true
+}
+
+func (ctx *arkuiBuildCtx) arkuiParseForEachItem(ref arkuiLambdaRef, locals map[string]*arkuiLocalBinding) ([]*arkuiBuildNode, []string, bool) {
+	stmts, rewrite, ok := ctx.lambdaStmts(ref)
+	if !ok {
+		return nil, nil, false
+	}
+	if ref.method != nil {
+		is := stripArkUIParameterAliases(stmts, rewrite)
+		is = stripArkUIItemAliases(is, rewrite)
+		itemArgNames, itemHints := arkuiBuilderArgNames(ref.method)
+		prevItem, prevNames := ctx.itemBuilder, ctx.itemArgNames
+		ctx.itemBuilder, ctx.itemArgNames = ref.method, itemArgNames
+		children, _ := parseArkUISequence(ctx, is, "", nil)
+		ctx.itemBuilder, ctx.itemArgNames = prevItem, prevNames
+		return children, itemHints, true
+	}
+	hints := append([]string(nil), ref.arrow.Params...)
+	childLocals := map[string]*arkuiLocalBinding(nil)
+	if ref.arrow != nil {
+		childLocals = locals
+	}
+	children, _ := parseArkUISequence(ctx, stmts, "", childLocals)
+	return children, hints, true
 }
 
 // stripArkUIItemAliases drops top-level compiler aliases of the item
@@ -1455,6 +2243,86 @@ func stripArkUIItemAliases(stmts []Stmt, w bodyRewrite) []Stmt {
 		return stmts
 	}
 	return out
+}
+
+func sanitizeArkUIParamNames(raw []string) []string {
+	params := make([]string, len(raw))
+	used := map[string]bool{}
+	for i, p := range raw {
+		name := p
+		if name == "" || !validIdent(name) || isReservedWord(name) || used[name] {
+			switch i {
+			case 0:
+				name = "item"
+			case 1:
+				name = "index"
+			default:
+				name = "arg" + strconv.Itoa(i)
+			}
+			for used[name] {
+				name += "_"
+			}
+		}
+		used[name] = true
+		params[i] = name
+	}
+	return params
+}
+
+func (ctx *arkuiBuildCtx) parseArkUIKeyRef(ref arkuiLambdaRef) ([]string, Expr, bool) {
+	if ref.arrow != nil {
+		stmts, _, ok := ctx.lambdaStmts(ref)
+		if !ok {
+			return nil, nil, false
+		}
+		params := sanitizeArkUIParamNames(ref.arrow.Params)
+		return arkuiParseKeyBody(ctx, stmts, params, nil)
+	}
+	if ref.method != nil {
+		return parseArkUIKeyGenerator(ctx, ref.method)
+	}
+	return nil, nil, false
+}
+
+func arkuiParseKeyBody(ctx *arkuiBuildCtx, stmts []Stmt, params []string, m *abc.Method) ([]string, Expr, bool) {
+	st := newBuilderLambdaState("", ctx, m)
+	var ret Expr
+	for _, raw := range stmts {
+		switch s := raw.(type) {
+		case *Comment:
+			continue
+		case *Let:
+			if s.Decl && s.Value == nil && strings.HasPrefix(s.Name, "$capture_") {
+				continue
+			}
+			if !st.letStmt(s) {
+				return nil, nil, false
+			}
+		case *Assign:
+			if !st.assignStmt(s) {
+				return nil, nil, false
+			}
+		case *If:
+			if !st.ifStmt(s) {
+				return nil, nil, false
+			}
+		case *Return:
+			if s.Value == nil || ret != nil {
+				return nil, nil, false
+			}
+			val := st.inlineExpr(s.Value)
+			if st.bad || val == nil {
+				return nil, nil, false
+			}
+			ret = val
+		default:
+			return nil, nil, false
+		}
+	}
+	if st.bad || ret == nil {
+		return nil, nil, false
+	}
+	return params, ret, true
 }
 
 // parseArkUIKeyGenerator reconstructs the key-generator arrow from its
@@ -1500,29 +2368,7 @@ func parseArkUIKeyGenerator(ctx *arkuiBuildCtx, m *abc.Method) ([]string, Expr, 
 	if len(renames) > 0 {
 		stmts = renameStmts(stmts, renames)
 	}
-	var ret Expr
-	for _, raw := range stmts {
-		switch s := raw.(type) {
-		case *Comment:
-			continue
-		case *Let:
-			if s.Decl && s.Value == nil && strings.HasPrefix(s.Name, "$capture_") {
-				continue
-			}
-			return nil, nil, false
-		case *Return:
-			if s.Value == nil || ret != nil {
-				return nil, nil, false
-			}
-			ret = s.Value
-		default:
-			return nil, nil, false
-		}
-	}
-	if ret == nil {
-		return nil, nil, false
-	}
-	return params, ret, true
+	return arkuiParseKeyBody(ctx, stmts, params, m)
 }
 
 func arkuiDebugRegisterNames(m *abc.Method) map[int]string {
@@ -1680,47 +2526,137 @@ func arkuiItemBuilderParams(children []*arkuiBuildNode, keyParams, itemHints []s
 	return params
 }
 
-func arkuiDeepRenderFunction(ctx *arkuiBuildCtx, lm *abc.Method, comp string) (*abc.Method, bool) {
+func arkuiDeepRenderFunction(ctx *arkuiBuildCtx, ref arkuiLambdaRef, comp string, locals map[string]*arkuiLocalBinding) (arkuiLambdaRef, bool) {
 	if comp != "ListItem" {
-		return nil, false
+		return arkuiLambdaRef{}, false
 	}
-	stmts, _, ok := ctx.builderStmts(lm)
+	stmts, _, ok := ctx.lambdaStmts(ref)
 	if !ok {
-		return nil, false
+		return arkuiLambdaRef{}, false
 	}
-	sub := substantiveStmts(stmts)
-	if len(sub) != 1 {
-		return nil, false
+	var fnExpr Expr
+	found := 0
+	for _, raw := range stmts {
+		switch x := raw.(type) {
+		case *Comment:
+			continue
+		case *Return:
+			if x.Value == nil {
+				continue
+			}
+			return arkuiLambdaRef{}, false
+		case *ExprStmt:
+			call, ok := x.Value.(*Call)
+			if !ok {
+				continue
+			}
+			prop, ok := call.Callee.(*Prop)
+			if !ok {
+				continue
+			}
+			if prop.Name == "create" && len(call.Args) == 2 {
+				recv, ok := prop.Obj.(*Var)
+				if !ok || recv.Name != comp {
+					return arkuiLambdaRef{}, false
+				}
+				flag, ok := call.Args[1].(*Const)
+				if !ok || flag.Text != "true" {
+					return arkuiLambdaRef{}, false
+				}
+				fnExpr = call.Args[0]
+				found++
+				continue
+			}
+			// ViewStackProcessor access-recording scaffolding is ignored.
+			if obj, ok := prop.Obj.(*Var); ok && obj.Name == "ViewStackProcessor" {
+				continue
+			}
+			return arkuiLambdaRef{}, false
+		case *If:
+			// The wrapper sometimes guards a matching ListItem.pop().
+			if arkuiIsEmptyDeepPopIf(x, comp) {
+				continue
+			}
+			return arkuiLambdaRef{}, false
+		default:
+			return arkuiLambdaRef{}, false
+		}
 	}
-	es, ok := sub[0].(*ExprStmt)
+	if found != 1 || fnExpr == nil {
+		return arkuiLambdaRef{}, false
+	}
+	deep, ok := ctx.callableFromExpr(fnExpr, locals)
+	if !ok || deep.method == ctx.result.InitialRender {
+		return arkuiLambdaRef{}, false
+	}
+	if deep.method != nil && ref.method != nil && deep.method == ref.method {
+		return arkuiLambdaRef{}, false
+	}
+	if deep.arrow != nil && ref.arrow != nil && deep.arrow == ref.arrow {
+		return arkuiLambdaRef{}, false
+	}
+	return deep, true
+}
+
+func arkuiIsEmptyDeepPopIf(s *If, comp string) bool {
+	if s == nil {
+		return false
+	}
+	subThen := substantiveStmts(s.Then)
+	subElse := substantiveStmts(s.Else)
+	if len(subElse) != 0 || len(subThen) != 1 {
+		return false
+	}
+	es, ok := subThen[0].(*ExprStmt)
 	if !ok {
-		return nil, false
+		return false
 	}
 	call, ok := es.Value.(*Call)
 	if !ok {
-		return nil, false
+		return false
 	}
 	prop, ok := call.Callee.(*Prop)
-	if !ok || prop.Name != "create" || len(call.Args) != 2 {
-		return nil, false
+	if !ok || prop.Name != "pop" || len(call.Args) != 0 {
+		return false
 	}
 	recv, ok := prop.Obj.(*Var)
-	if !ok || recv.Name != comp {
-		return nil, false
+	return ok && recv.Name == comp
+}
+
+func arkuiStmtsHaveDeepCreate(stmts []Stmt, comp string) bool {
+	var contains func([]Stmt) bool
+	contains = func(list []Stmt) bool {
+		for _, s := range list {
+			switch x := s.(type) {
+			case *ExprStmt:
+				call, ok := x.Value.(*Call)
+				if !ok {
+					continue
+				}
+				prop, ok := call.Callee.(*Prop)
+				if !ok {
+					continue
+				}
+				if prop.Name == "create" && len(call.Args) >= 2 {
+					recv, ok := prop.Obj.(*Var)
+					if ok && recv.Name == comp {
+						if flag, ok := call.Args[1].(*Const); ok && flag.Text == "true" {
+							return true
+						}
+					}
+				}
+				if prop.Name == "observeComponentCreation2" {
+					return false
+				}
+			case *If:
+				if contains(x.Then) || contains(x.Else) {
+					return true
+				}
+			}
+		}
+		return false
 	}
-	fnVar, ok := call.Args[0].(*Var)
-	if !ok {
-		return nil, false
-	}
-	flag, ok := call.Args[1].(*Const)
-	if !ok || flag.Text != "true" {
-		return nil, false
-	}
-	deep := ctx.byName[fnVar.Name]
-	if deep == nil || deep == lm || deep == ctx.result.InitialRender {
-		return nil, false
-	}
-	return deep, true
+	return contains(stmts)
 }
 
 func arkuiIsDeepWrapper(ctx *arkuiBuildCtx, m *abc.Method, comp string, deep *abc.Method) bool {
@@ -1768,8 +2704,30 @@ func arkuiIsDeepWrapper(ctx *arkuiBuildCtx, m *abc.Method, comp string, deep *ab
 	return contains(stmts)
 }
 
-func parseArkUIDeepRenderNode(ctx *arkuiBuildCtx, lm, deep *abc.Method, comp string) (*arkuiBuildNode, bool) {
-	stmts, _, ok := ctx.builderStmts(deep)
+func (ctx *arkuiBuildCtx) arkuiRefIsDeepWrapper(wref, deepRef arkuiLambdaRef, comp string, locals map[string]*arkuiLocalBinding) bool {
+	if !wref.valid() || !deepRef.valid() {
+		return false
+	}
+	if wref.method != nil && deepRef.method != nil && wref.method == deepRef.method {
+		return false
+	}
+	if wref.arrow != nil && deepRef.arrow != nil && wref.arrow == deepRef.arrow {
+		return false
+	}
+	if wref.method != nil && deepRef.method != nil {
+		if arkuiIsDeepWrapper(ctx, wref.method, comp, deepRef.method) {
+			return true
+		}
+	}
+	stmts, _, ok := ctx.lambdaStmts(wref)
+	if !ok {
+		return false
+	}
+	return arkuiStmtsHaveDeepCreate(stmts, comp)
+}
+
+func parseArkUIDeepRenderNode(ctx *arkuiBuildCtx, ref, deepRef arkuiLambdaRef, comp string, locals map[string]*arkuiLocalBinding) (*arkuiBuildNode, bool) {
+	stmts, _, ok := ctx.lambdaStmts(deepRef)
 	if !ok {
 		return nil, false
 	}
@@ -1777,33 +2735,45 @@ func parseArkUIDeepRenderNode(ctx *arkuiBuildCtx, lm, deep *abc.Method, comp str
 	for _, raw := range stmts {
 		if es, ok := raw.(*ExprStmt); ok {
 			if call, ok := es.Value.(*Call); ok {
-				var name string
-				switch callee := call.Callee.(type) {
-				case *Var:
-					name = callee.Name
-				case *Prop:
-					if recv, ok := callee.Obj.(*Var); ok && recv.Name == "this" {
-						name = callee.Name
+				skip := false
+				if prop, ok := call.Callee.(*Prop); ok {
+					if obj, ok := prop.Obj.(*Var); ok && obj.Name == "ViewStackProcessor" {
+						skip = true
 					}
 				}
-				if name != "" {
-					if wm := ctx.byName[name]; wm != nil && wm != deep && wm != lm && wm != ctx.result.InitialRender {
-						if arkuiIsDeepWrapper(ctx, wm, comp, deep) {
-							ctx.mark(wm)
-							continue
+				if !skip {
+					var calleeExpr Expr
+					switch callee := call.Callee.(type) {
+					case *Var:
+						calleeExpr = callee
+					case *Prop:
+						if recv, ok := callee.Obj.(*Var); ok && recv.Name == "this" {
+							calleeExpr = varExpr(callee.Name)
 						}
 					}
+					if calleeExpr != nil {
+						if wref, ok := ctx.callableFromExpr(calleeExpr, locals); ok {
+							if ctx.arkuiRefIsDeepWrapper(wref, deepRef, comp, locals) {
+								ctx.markRef(wref)
+								skip = true
+							}
+						}
+					}
+				}
+				if skip {
+					continue
 				}
 			}
 		}
 		filtered = append(filtered, raw)
 	}
-	children, ok := parseArkUISequence(ctx, filtered, comp)
-	if !ok {
-		return nil, false
+	childLocals := map[string]*arkuiLocalBinding(nil)
+	if deepRef.arrow != nil {
+		childLocals = locals
 	}
-	ctx.mark(deep)
-	ctx.mark(lm)
+	children, _ := parseArkUISequence(ctx, filtered, comp, childLocals)
+	ctx.markRef(deepRef)
+	ctx.markRef(ref)
 	return &arkuiBuildNode{Name: comp, Children: children}, true
 }
 
@@ -2019,9 +2989,18 @@ func exprHasLocalVar(e Expr, names map[string]bool) bool {
 	return found
 }
 
+func arkuiRenderStmtsTrimmed(stmts []Stmt, indent int) string {
+	var b strings.Builder
+	writeStmts(&b, stmts, indent)
+	return strings.TrimSuffix(b.String(), "\n")
+}
+
 func writeArkUIBuildMethod(b *strings.Builder, roots []*arkuiBuildNode) {
 	b.WriteString("  build() {\n")
 	for _, n := range roots {
+		if n == nil || n.skip {
+			continue
+		}
 		writeArkUIComponentNode(b, n, 2)
 		b.WriteByte('\n')
 	}
@@ -2038,26 +3017,58 @@ func writeArkUIFnParams(b *strings.Builder, params []string) {
 	}
 }
 
+func writeArkUIChildren(b *strings.Builder, children []*arkuiBuildNode, indent int) {
+	for _, ch := range children {
+		if ch == nil || ch.skip {
+			continue
+		}
+		writeArkUIComponentNode(b, ch, indent)
+		b.WriteByte('\n')
+	}
+}
+
 func writeArkUIComponentNode(b *strings.Builder, n *arkuiBuildNode, indent int) {
+	if n == nil || n.skip {
+		return
+	}
+	if len(n.Raw) > 0 {
+		var tmp strings.Builder
+		writeStmts(&tmp, n.Raw, indent)
+		for _, ch := range n.Children {
+			if ch == nil || ch.skip {
+				continue
+			}
+			writeArkUIComponentNode(&tmp, ch, indent)
+			tmp.WriteByte('\n')
+		}
+		b.WriteString(strings.TrimSuffix(tmp.String(), "\n"))
+		return
+	}
+	if len(n.RawBefore) > 0 {
+		var tmp strings.Builder
+		writeStmts(&tmp, n.RawBefore, indent)
+		b.WriteString(tmp.String())
+	}
+	writeTail := func() {
+		if len(n.RawAfter) > 0 {
+			b.WriteByte('\n')
+			b.WriteString(arkuiRenderStmtsTrimmed(n.RawAfter, indent))
+		}
+	}
 	if n.Name == "If" && n.IfCond != nil {
 		writeIndent(b, indent)
 		b.WriteString("if (")
 		writeChild(b, n.IfCond, 0)
 		b.WriteString(") {\n")
-		for _, ch := range n.IfThen {
-			writeArkUIComponentNode(b, ch, indent+1)
-			b.WriteByte('\n')
-		}
+		writeArkUIChildren(b, n.IfThen, indent+1)
 		writeIndent(b, indent)
 		if len(n.IfElse) > 0 {
 			b.WriteString("} else {\n")
-			for _, ch := range n.IfElse {
-				writeArkUIComponentNode(b, ch, indent+1)
-				b.WriteByte('\n')
-			}
+			writeArkUIChildren(b, n.IfElse, indent+1)
 			writeIndent(b, indent)
 		}
 		b.WriteByte('}')
+		writeTail()
 		return
 	}
 	if n.Name == "ForEach" && (n.ForEachArr != nil || n.ForEachKey != nil) {
@@ -2067,16 +3078,17 @@ func writeArkUIComponentNode(b *strings.Builder, n *arkuiBuildNode, indent int) 
 		b.WriteString(", (")
 		writeArkUIFnParams(b, n.ForEachParams)
 		b.WriteString(") => {\n")
-		for _, ch := range n.Children {
-			writeArkUIComponentNode(b, ch, indent+1)
-			b.WriteByte('\n')
-		}
+		writeArkUIChildren(b, n.Children, indent+1)
 		writeIndent(b, indent)
-		b.WriteString("}, (")
-		writeArkUIFnParams(b, n.ForEachKeyPar)
-		b.WriteString(") => ")
-		writeChild(b, n.ForEachKey, 0)
-		b.WriteString(")")
+		b.WriteByte('}')
+		if n.ForEachKey != nil {
+			b.WriteString(", (")
+			writeArkUIFnParams(b, n.ForEachKeyPar)
+			b.WriteString(") => ")
+			writeChild(b, n.ForEachKey, 0)
+		}
+		b.WriteByte(')')
+		writeTail()
 		return
 	}
 	writeIndent(b, indent)
@@ -2086,10 +3098,7 @@ func writeArkUIComponentNode(b *strings.Builder, n *arkuiBuildNode, indent int) 
 	b.WriteByte(')')
 	if len(n.Children) > 0 {
 		b.WriteString(" {\n")
-		for _, ch := range n.Children {
-			writeArkUIComponentNode(b, ch, indent+1)
-			b.WriteByte('\n')
-		}
+		writeArkUIChildren(b, n.Children, indent+1)
 		writeIndent(b, indent)
 		b.WriteByte('}')
 	}
@@ -2100,9 +3109,11 @@ func writeArkUIComponentNode(b *strings.Builder, n *arkuiBuildNode, indent int) 
 		writeArgs(b, a.Args)
 		b.WriteByte(')')
 	}
+	writeTail()
 }
 
 func buildArkUIPagePlan(f *abc.File, c *abc.Class, info arkuiClassInfo, names methodNames, cache *methodCache) *arkuiPagePlan {
+	info = arkuiAugmentClassInfo(f, c, info, cache)
 	if !info.Struct {
 		return nil
 	}
