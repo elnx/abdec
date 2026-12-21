@@ -55,18 +55,27 @@ func arkuiStatePlanForMethod(cache *methodCache, m *abc.Method) *arkuiStatePlan 
 	return plan
 }
 
+type arkuiStateDecorArg struct {
+	key  string
+	text string
+}
+
 type arkuiStateBinding struct {
-	backing     string
-	field       string
-	decor       string
-	runtimeType string
-	typ         string
-	initText    string
-	hasInit     bool
-	initExpr    Expr
-	static      bool
-	reconcile   bool
-	owner       map[*abc.Method]bool
+	backing        string
+	field          string
+	decor          string
+	decorKey       string
+	decorText      string
+	decorAlwaysArg bool
+	provideArgs    []arkuiStateDecorArg
+	runtimeType    string
+	typ            string
+	initText       string
+	hasInit        bool
+	initExpr       Expr
+	static         bool
+	reconcile      bool
+	owner          map[*abc.Method]bool
 }
 
 type arkuiStatePlan struct {
@@ -75,6 +84,7 @@ type arkuiStatePlan struct {
 	byBacking     map[string]*arkuiStateBinding
 	safeByBacking map[string]*arkuiStateBinding
 	skip          map[*abc.Method]bool
+	receivers     map[*abc.Method]map[string]bool
 }
 
 func arkuiStateConstructorLike(m *abc.Method) bool {
@@ -91,7 +101,68 @@ func newArkuiStatePlan(c *abc.Class) *arkuiStatePlan {
 		byBacking:     map[string]*arkuiStateBinding{},
 		safeByBacking: map[string]*arkuiStateBinding{},
 		skip:          map[*abc.Method]bool{},
+		receivers:     map[*abc.Method]map[string]bool{},
 	}
+}
+
+func (sp *arkuiStatePlan) receiverAllowedFor(m *abc.Method, name string) bool {
+	if sp == nil {
+		return name == "this"
+	}
+	if arkuiStateReceiverAllowed(name, m, sp.className) {
+		return true
+	}
+	if m != nil && sp.receivers != nil {
+		return sp.receivers[m][name]
+	}
+	return false
+}
+
+// arkuiStateMethodReceivers finds local receiver aliases (for example a
+// closure-converted "$capture_..." cell initialized from this) that are safe
+// to treat as the instance receiver for state-field reconciliation.
+func arkuiStateMethodReceivers(m *abc.Method, stmts []Stmt, className string) map[string]bool {
+	out := map[string]bool{"this": true}
+	if m == nil {
+		return out
+	}
+	if isStaticInitializerMethod(m) {
+		n := 0
+		if m.Code != nil {
+			n = int(m.Code.NumArgs)
+		}
+		for i := range n {
+			out[argVarName(i)] = true
+		}
+		if className != "" {
+			out[className] = true
+		}
+	}
+	for changed := true; changed; {
+		changed = false
+		for _, s := range stmts {
+			var name string
+			var value Expr
+			switch x := s.(type) {
+			case *Let:
+				name, value = x.Name, x.Value
+			case *Assign:
+				if v, ok := x.Target.(*Var); ok && v != nil {
+					name, value = v.Name, x.Value
+				}
+			}
+			if name == "" || name == "this" || out[name] {
+				continue
+			}
+			v, ok := value.(*Var)
+			if !ok || v == nil || !out[v.Name] {
+				continue
+			}
+			out[name] = true
+			changed = true
+		}
+	}
+	return out
 }
 
 func (sp *arkuiStatePlan) reconciledBacking(name string) bool {
@@ -114,6 +185,7 @@ func (sp *arkuiStatePlan) applyFields(plan *classFieldPlan) {
 		if b == nil || !b.reconcile || b.field == "" || b.decor == "" {
 			continue
 		}
+		decor := arkuiStateBindingDecor(b)
 		flags := uint32(0)
 		if b.static {
 			flags = accessStatic
@@ -125,8 +197,8 @@ func (sp *arkuiStatePlan) applyFields(plan *classFieldPlan) {
 		if b.hasInit && !fl.hasInit {
 			plan.setInit(fl, b.initText, b.typ)
 		}
-		if !arkuiFieldHasDecor(fl, b.decor) {
-			fl.decors = appendUniqueString(fl.decors, b.decor)
+		if !arkuiFieldHasDecor(fl, decor) {
+			fl.decors = appendUniqueString(fl.decors, decor)
 		}
 	}
 }
@@ -155,6 +227,8 @@ func arkuiStateDecorForRuntimeType(name string) string {
 	switch name {
 	case "ObservedPropertySimplePU", "ObservedPropertyObjectPU", "ObservedPropertyPU":
 		return "@State"
+	case "SynchedPropertyNesedObjectPU":
+		return "@ObjectLink"
 	}
 	if strings.HasPrefix(name, "SynchedProperty") {
 		switch {
@@ -167,48 +241,206 @@ func arkuiStateDecorForRuntimeType(name string) string {
 	return ""
 }
 
-type arkuiStateFactory struct {
-	runtimeType string
-	decor       string
-	sourceName  string
-	initExpr    Expr
+func arkuiStateDecorUsesInit(decor string) bool {
+	switch decor {
+	case "@State", "@Provide", "@StorageLink", "@StorageProp", "@LocalStorageLink", "@LocalStorageProp":
+		return true
+	}
+	return false
 }
 
-func parseArkuiStateFactoryValue(e Expr) (arkuiStateFactory, bool) {
-	nw, ok := e.(*New)
-	if !ok || nw == nil {
+func arkuiStateBindingDecor(b *arkuiStateBinding) string {
+	if b == nil || b.decor == "" {
+		return ""
+	}
+	key, text := b.decorKey, b.decorText
+	if b.decor == "@Provide" && len(b.provideArgs) > 0 {
+		key, text = "", ""
+		for _, arg := range b.provideArgs {
+			if arg.key != "" && arg.key != b.field && arg.text != "" {
+				key, text = arg.key, arg.text
+				break
+			}
+		}
+	}
+	if text != "" && (b.decorAlwaysArg || (key != "" && key != b.field)) {
+		return b.decor + "(" + text + ")"
+	}
+	return b.decor
+}
+
+type arkuiStateFactory struct {
+	runtimeType    string
+	decor          string
+	sourceName     string
+	decorKey       string
+	decorText      string
+	decorAlwaysArg bool
+	initExpr       Expr
+}
+
+func parseArkuiStateFactoryValue(e Expr, receiverAllowed func(string) bool) (arkuiStateFactory, bool) {
+	if nw, ok := e.(*New); ok && nw != nil {
+		callee, ok := nw.Callee.(*Var)
+		if !ok || callee == nil {
+			return arkuiStateFactory{}, false
+		}
+		decor := arkuiStateDecorForRuntimeType(callee.Name)
+		if decor == "" || len(nw.Args) == 0 {
+			return arkuiStateFactory{}, false
+		}
+		// Compiler state factories receive (initialValue, receiver, "fieldName").
+		// Requiring a receiver argument keeps ordinary user construction of the
+		// runtime class out of decorator recovery.
+		if len(nw.Args) < 2 {
+			return arkuiStateFactory{}, false
+		}
+		recv, ok := nw.Args[1].(*Var)
+		if !ok || recv == nil || !receiverAllowed(recv.Name) {
+			return arkuiStateFactory{}, false
+		}
+		sourceName := ""
+		if len(nw.Args) >= 3 {
+			if name, ok := stringConstText(nw.Args[2]); ok {
+				sourceName = name
+			}
+		}
+		return arkuiStateFactory{
+			runtimeType: callee.Name,
+			decor:       decor,
+			sourceName:  sourceName,
+			initExpr:    nw.Args[0],
+		}, true
+	}
+	call, ok := e.(*Call)
+	if !ok || call == nil {
 		return arkuiStateFactory{}, false
 	}
-	callee, ok := nw.Callee.(*Var)
+	callee, ok := call.Callee.(*Prop)
 	if !ok || callee == nil {
 		return arkuiStateFactory{}, false
 	}
-	decor := arkuiStateDecorForRuntimeType(callee.Name)
-	if decor == "" || len(nw.Args) == 0 {
+	recv, ok := callee.Obj.(*Var)
+	if !ok || recv == nil || !receiverAllowed(recv.Name) {
 		return arkuiStateFactory{}, false
 	}
-	// Compiler state factories receive (initialValue, this, "fieldName").
-	// Requiring the receiver argument keeps ordinary user construction of the
-	// runtime class out of decorator recovery.
-	if len(nw.Args) < 2 {
-		return arkuiStateFactory{}, false
-	}
-	recv, ok := nw.Args[1].(*Var)
-	if !ok || recv == nil || recv.Name != "this" {
-		return arkuiStateFactory{}, false
-	}
-	sourceName := ""
-	if len(nw.Args) >= 3 {
-		if name, ok := stringConstText(nw.Args[2]); ok {
+	switch callee.Name {
+	case "initializeConsume":
+		if len(call.Args) < 1 {
+			return arkuiStateFactory{}, false
+		}
+		key, ok := stringConstText(call.Args[0])
+		if !ok || key == "" {
+			return arkuiStateFactory{}, false
+		}
+		sourceName := ""
+		if len(call.Args) >= 2 {
+			if name, ok := stringConstText(call.Args[1]); ok {
+				sourceName = name
+			}
+		}
+		return arkuiStateFactory{
+			runtimeType: "initializeConsume",
+			decor:       "@Consume",
+			sourceName:  sourceName,
+			decorKey:    key,
+			decorText:   exprString(call.Args[0]),
+		}, true
+	case "createStorageLink", "createStorageProp", "createLocalStorageLink", "createLocalStorageProp":
+		if len(call.Args) < 3 {
+			return arkuiStateFactory{}, false
+		}
+		decor := ""
+		switch callee.Name {
+		case "createStorageLink":
+			decor = "@StorageLink"
+		case "createStorageProp":
+			decor = "@StorageProp"
+		case "createLocalStorageLink":
+			decor = "@LocalStorageLink"
+		case "createLocalStorageProp":
+			decor = "@LocalStorageProp"
+		}
+		key, keyText, ok := arkuiStateDecorKeyText(call.Args[0])
+		if !ok || keyText == "" {
+			return arkuiStateFactory{}, false
+		}
+		sourceName := ""
+		if name, ok := stringConstText(call.Args[2]); ok {
 			sourceName = name
 		}
+		return arkuiStateFactory{
+			runtimeType:    callee.Name,
+			decor:          decor,
+			sourceName:     sourceName,
+			decorKey:       key,
+			decorText:      keyText,
+			decorAlwaysArg: true,
+			initExpr:       call.Args[1],
+		}, true
 	}
-	return arkuiStateFactory{
-		runtimeType: callee.Name,
-		decor:       decor,
-		sourceName:  sourceName,
-		initExpr:    nw.Args[0],
-	}, true
+	return arkuiStateFactory{}, false
+}
+
+func arkuiStateDecorKeyText(e Expr) (key, text string, ok bool) {
+	switch x := e.(type) {
+	case *Const:
+		if x == nil {
+			return "", "", false
+		}
+		text = exprString(x)
+		if text == "" || strings.ContainsAny(text, "\n\r;") {
+			return "", "", false
+		}
+		key, _ = stringConstText(x)
+		return key, text, true
+	case *Var:
+		if x == nil || !validIdent(x.Name) {
+			return "", "", false
+		}
+		return x.Name, x.Name, true
+	case *Prop:
+		if x == nil || !validIdent(x.Name) {
+			return "", "", false
+		}
+		switch x.Obj.(type) {
+		case *Var, *Prop:
+			inner, innerText, ok := arkuiStateDecorKeyText(x.Obj)
+			if !ok {
+				return "", "", false
+			}
+			return inner + "." + x.Name, innerText + "." + x.Name, true
+		}
+	}
+	return "", "", false
+}
+
+func parseArkuiStateProvidedVarCall(e Expr, receiverAllowed func(string) bool) (key, keyText, backing string, ok bool) {
+	call, isCall := e.(*Call)
+	if !isCall || call == nil || len(call.Args) < 2 {
+		return "", "", "", false
+	}
+	callee, isProp := call.Callee.(*Prop)
+	if !isProp || callee == nil || callee.Name != "addProvidedVar" {
+		return "", "", "", false
+	}
+	recv, isVar := callee.Obj.(*Var)
+	if !isVar || recv == nil || !receiverAllowed(recv.Name) {
+		return "", "", "", false
+	}
+	key, ok = stringConstText(call.Args[0])
+	if !ok || key == "" {
+		return "", "", "", false
+	}
+	prop, isProp := call.Args[1].(*Prop)
+	if !isProp || prop == nil || !validIdent(prop.Name) {
+		return "", "", "", false
+	}
+	propRecv, isVar := prop.Obj.(*Var)
+	if !isVar || propRecv == nil || !receiverAllowed(propRecv.Name) {
+		return "", "", "", false
+	}
+	return key, exprString(call.Args[0]), prop.Name, true
 }
 
 type arkuiStateMethodView struct {
@@ -242,6 +474,7 @@ func buildArkuiStatePlan(f *abc.File, c *abc.Class, cache *methodCache, names me
 		w := cachedBodyRewrite(m, e)
 		stmts := normalizeMethodStmtsBase(f, m, cache, e, w)
 		views[m] = &arkuiStateMethodView{m: m, stmts: stmts, w: w, e: e}
+		plan.receivers[m] = arkuiStateMethodReceivers(m, stmts, plan.className)
 		order = append(order, m)
 	}
 
@@ -265,10 +498,11 @@ func buildArkuiStatePlan(f *abc.File, c *abc.Class, cache *methodCache, names me
 				continue
 			}
 			recvName, ok := arkuiReceiverVarName(target.Obj)
-			if !ok || !arkuiStateReceiverAllowed(recvName, m, plan.className) {
+			if !ok || !plan.receiverAllowedFor(m, recvName) {
 				continue
 			}
-			factory, ok := parseArkuiStateFactoryValue(a.Value)
+			recvAllowed := func(name string) bool { return plan.receiverAllowedFor(m, name) }
+			factory, ok := parseArkuiStateFactoryValue(a.Value, recvAllowed)
 			if !ok {
 				continue
 			}
@@ -298,30 +532,58 @@ func buildArkuiStatePlan(f *abc.File, c *abc.Class, cache *methodCache, names me
 				continue
 			}
 			b := &arkuiStateBinding{
-				backing:     backing,
-				field:       field,
-				decor:       factory.decor,
-				runtimeType: factory.runtimeType,
-				typ:         "any",
-				initExpr:    factory.initExpr,
-				static:      isStaticInitializerMethod(m),
-				owner:       map[*abc.Method]bool{m: true},
+				backing:        backing,
+				field:          field,
+				decor:          factory.decor,
+				decorKey:       factory.decorKey,
+				decorText:      factory.decorText,
+				decorAlwaysArg: factory.decorAlwaysArg,
+				runtimeType:    factory.runtimeType,
+				typ:            "any",
+				initExpr:       factory.initExpr,
+				static:         isStaticInitializerMethod(m),
+				owner:          map[*abc.Method]bool{m: true},
 			}
 			plan.byBacking[backing] = b
 			plan.bindings = append(plan.bindings, b)
 		}
 	}
+	// Provided variables are declared with @Provide; the compiler registers
+	// them through addProvidedVar after the state factory assignment. The
+	// registration itself is compiler scaffolding once the decorator is
+	// recovered.
+	for _, m := range order {
+		if !(arkuiStateConstructorLike(m) || isStaticInitializerMethod(m)) {
+			continue
+		}
+		v := views[m]
+		recvAllowed := func(name string) bool { return plan.receiverAllowedFor(m, name) }
+		for _, s := range v.stmts {
+			es, ok := s.(*ExprStmt)
+			if !ok || es == nil {
+				continue
+			}
+			key, keyText, backing, ok := parseArkuiStateProvidedVarCall(es.Value, recvAllowed)
+			if !ok {
+				continue
+			}
+			b := plan.byBacking[backing]
+			if b == nil {
+				continue
+			}
+			if b.decor == "@State" {
+				b.decor = "@Provide"
+			}
+			if b.decor == "@Provide" {
+				b.provideArgs = append(b.provideArgs, arkuiStateDecorArg{key: key, text: keyText})
+			}
+		}
+	}
 	// Phase 2: pure compiler accessor pair detection. Getter bodies return
 	// `this.__x.get()`; setter bodies assign `this.__x.set(arg)`.
-	type accessorPair struct {
-		getter     *abc.Method
-		setter     *abc.Method
-		getterName string
-		setterName string
-	}
-	accessors := map[string]*accessorPair{}
+	accessors := map[string]*arkuiStateAccessorPair{}
 	for _, m := range order {
-		if arkuiStateConstructorLike(m) || isStaticInitializerMethod(m) {
+		if isStaticInitializerMethod(m) {
 			continue
 		}
 		v := views[m]
@@ -338,7 +600,7 @@ func buildArkuiStatePlan(f *abc.File, c *abc.Class, cache *methodCache, names me
 		}
 		ap := accessors[backing]
 		if ap == nil {
-			ap = &accessorPair{}
+			ap = &arkuiStateAccessorPair{}
 			accessors[backing] = ap
 		}
 		switch kind {
@@ -362,14 +624,14 @@ func buildArkuiStatePlan(f *abc.File, c *abc.Class, cache *methodCache, names me
 			continue
 		}
 		ap := accessors[b.backing]
-		if ap != nil && ap.getterName != "" && validClassFieldName(ap.getterName) {
+		field, paired := arkuiStateAccessorFieldName(ap)
+		if field != "" {
 			// Prefer the accessor name: it matches source-level property reads
 			// emitted elsewhere in minified modules, while the third factory
 			// argument may retain a longer unminified runtime label.
-			b.field = ap.getterName
+			b.field = field
 		}
-		if ap != nil && ap.getter != nil && ap.setter != nil &&
-			ap.getterName == b.field && arkuiStateSetterNameMatches(ap.setterName, b.field) {
+		if paired && ap != nil && ap.getter != nil && ap.setter != nil {
 			plan.skip[ap.getter] = true
 			plan.skip[ap.setter] = true
 		}
@@ -380,7 +642,7 @@ func buildArkuiStatePlan(f *abc.File, c *abc.Class, cache *methodCache, names me
 	arkui := arkuiClassInfoFor(f, c)
 	isArkui := arkui.Component || arkui.Struct || len(plan.bindings) > 0
 	for _, m := range order {
-		if arkuiStateConstructorLike(m) || isStaticInitializerMethod(m) {
+		if isStaticInitializerMethod(m) {
 			continue
 		}
 		if plan.skip[m] {
@@ -404,7 +666,7 @@ func buildArkuiStatePlan(f *abc.File, c *abc.Class, cache *methodCache, names me
 		if b.runtimeType == "" {
 			continue
 		}
-		if b.decor == "@State" && b.initExpr != nil {
+		if arkuiStateDecorUsesInit(b.decor) && b.initExpr != nil {
 			if owner := viewsForBindingOwner(views, b); owner != nil {
 				locals := arkuiStateMethodLocals(owner)
 				if text, typ, ok := arkuiStateInitializer(f, c, owner.m, cache, names, locals, b.initExpr); ok {
@@ -515,6 +777,37 @@ func arkuiStateReceiverAllowed(name string, m *abc.Method, className string) boo
 		return isArgVarName(name) || name == className
 	}
 	return false
+}
+
+type arkuiStateAccessorPair struct {
+	getter     *abc.Method
+	setter     *abc.Method
+	getterName string
+	setterName string
+}
+
+// arkuiStateAccessorFieldName derives the source-level field name from a
+// compiler getter/setter pair. Either name may carry the numeric collision
+// suffix; prefer the unsuffixed base when the two agree apart from that suffix.
+func arkuiStateAccessorFieldName(ap *arkuiStateAccessorPair) (string, bool) {
+	if ap == nil {
+		return "", false
+	}
+	getterOK := validClassFieldName(ap.getterName)
+	setterOK := validClassFieldName(ap.setterName)
+	if getterOK && ap.setterName != "" && arkuiStateSetterNameMatches(ap.setterName, ap.getterName) {
+		return ap.getterName, ap.getter != nil && ap.setter != nil
+	}
+	if setterOK && ap.getterName != "" && arkuiStateSetterNameMatches(ap.getterName, ap.setterName) {
+		return ap.setterName, ap.getter != nil && ap.setter != nil
+	}
+	if getterOK {
+		return ap.getterName, false
+	}
+	if setterOK {
+		return ap.setterName, false
+	}
+	return "", false
 }
 
 func arkuiStateSetterNameMatches(setterName, field string) bool {
@@ -784,7 +1077,7 @@ func arkuiLifecycleKind(name string) string {
 		}
 	}
 	switch base {
-	case "updateStateVars", "aboutToBeDeleted", "purgeVariableDependenciesOnElmtId", "setInitiallyProvidedValue":
+	case "updateStateVars", "aboutToBeDeleted", "purgeVariableDependenciesOnElmtId", "setInitiallyProvidedValue", "updateRecycleElmtId":
 		return base
 	}
 	return ""
@@ -805,10 +1098,27 @@ func arkuiLifecycleIsPure(kind string, m *abc.Method, stmts []Stmt, w bodyRewrit
 		return arkuiAboutToBeDeletedPure(sub, plan)
 	case "setInitiallyProvidedValue":
 		return arkuiSetInitiallyProvidedValuePure(sub, params, plan)
+	case "updateRecycleElmtId":
+		return arkuiUpdateRecycleElmtIdPure(sub, params, plan)
 	case "__resetStateVarsOnReuse__Internal":
 		return arkuiResetStateVarsInternalPure(sub, params, plan)
 	}
 	return false
+}
+
+func arkuiUpdateRecycleElmtIdPure(sub []Stmt, params map[string]bool, plan *arkuiStatePlan) bool {
+	for _, s := range sub {
+		b, call, ok := arkuiCallOnStateBacking(s, "updateElmtId", plan)
+		if !ok || b == nil || len(call.Args) != 2 {
+			return false
+		}
+		for _, arg := range call.Args {
+			if !arkuiParamArgName(arg, params) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func arkuiStateBindingProp(e Expr, plan *arkuiStatePlan) (*arkuiStateBinding, bool) {
@@ -1138,6 +1448,9 @@ func (s *arkuiStateScan) scanStmts(stmts []Stmt, top bool) {
 			s.scanExpr(x.Target)
 			s.scanExpr(x.Value)
 		case *ExprStmt:
+			if _, _, backing, ok := parseArkuiStateProvidedVarCall(x.Value, s.receiverAllowed); ok && s.plan.byBacking[backing] != nil {
+				continue
+			}
 			if b, kind, arg, ok := s.matchStmtBackingCall(x.Value); ok && b != nil {
 				switch kind {
 				case "set", "reset":
@@ -1219,10 +1532,17 @@ func (s *arkuiStateScan) scanExpr(e Expr) {
 		}
 	case *Prop:
 		if b := s.propBinding(x); b != nil {
-			if b.backing != b.field {
-				s.markUnsafe(b)
-			}
+			// A direct this.__x read/write maps to the declared state field
+			// (including recovered build trees and custom-component params).
 			return
+		}
+		if inner, ok := x.Obj.(*Prop); ok {
+			if b := s.propBinding(inner); b != nil {
+				// Accessing a member of the runtime backing object is not
+				// expressible as a state-field access: fail closed.
+				s.markUnsafe(b)
+				return
+			}
 		}
 		s.scanExpr(x.Obj)
 	case *Raw:
@@ -1278,6 +1598,10 @@ func (s *arkuiStateScan) scanRaw(text string) {
 	}
 }
 
+func (s *arkuiStateScan) receiverAllowed(name string) bool {
+	return s.plan.receiverAllowedFor(s.method, name)
+}
+
 func (s *arkuiStateScan) propBinding(p *Prop) *arkuiStateBinding {
 	if p == nil || p.Obj == nil {
 		return nil
@@ -1286,7 +1610,7 @@ func (s *arkuiStateScan) propBinding(p *Prop) *arkuiStateBinding {
 	if !ok || recv == nil {
 		return nil
 	}
-	if !arkuiStateReceiverAllowed(recv.Name, s.method, s.plan.className) {
+	if !s.receiverAllowed(recv.Name) {
 		return nil
 	}
 	return s.plan.byBacking[p.Name]
@@ -1344,18 +1668,72 @@ func (s *arkuiStateScan) matchFactoryAssign(a *Assign) (*arkuiStateBinding, Expr
 		return nil, nil, false
 	}
 	recvName, ok := arkuiReceiverVarName(target.Obj)
-	if !ok || !arkuiStateReceiverAllowed(recvName, s.method, s.plan.className) {
+	if !ok || !s.receiverAllowed(recvName) {
 		return nil, nil, false
 	}
 	b := s.plan.byBacking[target.Name]
 	if b == nil || b.runtimeType == "" || (b.owner != nil && !b.owner[s.method]) {
 		return nil, nil, false
 	}
-	factory, ok := parseArkuiStateFactoryValue(a.Value)
+	factory, ok := parseArkuiStateFactoryValue(a.Value, s.receiverAllowed)
 	if !ok || factory.runtimeType != b.runtimeType {
 		return nil, nil, false
 	}
 	return b, factory.initExpr, true
+}
+
+// rewriteArkuiBuildResult rewrites recovered build trees, which are parsed
+// before the state plan exists, so backing reads and callbacks in recovered
+// component trees agree with the reconciled field declarations.
+func (sp *arkuiStatePlan) rewriteArkuiBuildResult(res *arkuiBuildResult) {
+	if sp == nil || res == nil || len(sp.safeByBacking) == 0 {
+		return
+	}
+	rw := &arkuiStateRewriter{plan: sp}
+	for _, n := range res.Roots {
+		rw.rewriteArkuiBuildNode(n)
+	}
+}
+
+func (r *arkuiStateRewriter) rewriteArkuiBuildNode(n *arkuiBuildNode) {
+	if n == nil {
+		return
+	}
+	if len(n.Args) > 0 {
+		n.Args = r.rewriteExprs(n.Args)
+	}
+	for i := range n.Attrs {
+		if len(n.Attrs[i].Args) > 0 {
+			n.Attrs[i].Args = r.rewriteExprs(n.Attrs[i].Args)
+		}
+	}
+	if len(n.Raw) > 0 {
+		n.Raw = r.rewriteStmts(n.Raw, false)
+	}
+	if len(n.RawBefore) > 0 {
+		n.RawBefore = r.rewriteStmts(n.RawBefore, false)
+	}
+	if len(n.RawAfter) > 0 {
+		n.RawAfter = r.rewriteStmts(n.RawAfter, false)
+	}
+	if n.IfCond != nil {
+		n.IfCond = r.rewriteExpr(n.IfCond)
+	}
+	if n.ForEachArr != nil {
+		n.ForEachArr = r.rewriteExpr(n.ForEachArr)
+	}
+	if n.ForEachKey != nil {
+		n.ForEachKey = r.rewriteExpr(n.ForEachKey)
+	}
+	for _, ch := range n.Children {
+		r.rewriteArkuiBuildNode(ch)
+	}
+	for _, ch := range n.IfThen {
+		r.rewriteArkuiBuildNode(ch)
+	}
+	for _, ch := range n.IfElse {
+		r.rewriteArkuiBuildNode(ch)
+	}
 }
 
 // rewriteMethodStmts applies the recovered state plan to a normalized method
@@ -1416,7 +1794,20 @@ func (r *arkuiStateRewriter) ctorLike() bool {
 }
 
 func (r *arkuiStateRewriter) receiverAllowed(name string) bool {
-	return arkuiStateReceiverAllowed(name, r.method, r.plan.className)
+	return r.plan.receiverAllowedFor(r.method, name)
+}
+
+func (r *arkuiStateRewriter) stateFieldTarget(b *arkuiStateBinding, recv Expr) Expr {
+	if b == nil {
+		return varExpr("this")
+	}
+	if v, ok := recv.(*Var); ok && v != nil {
+		if v.Name == "this" || strings.HasPrefix(v.Name, "$capture_") || strings.HasPrefix(v.Name, "$lex") {
+			return varExpr("this")
+		}
+		return varExpr(v.Name)
+	}
+	return varExpr("this")
 }
 
 func (r *arkuiStateRewriter) rewriteStmts(stmts []Stmt, top bool) []Stmt {
@@ -1448,7 +1839,7 @@ func (r *arkuiStateRewriter) rewriteStmt(st Stmt, top bool) Stmt {
 	case *Assign:
 		if top && r.ctorLike() {
 			if b, initExpr, ok := r.matchFactoryAssign(x); ok && b != nil {
-				if b.decor != "@State" || b.hasInit {
+				if !arkuiStateDecorUsesInit(b.decor) || b.hasInit {
 					return nil
 				}
 				target := &Prop{Obj: varExpr("this"), Name: b.field}
@@ -1462,6 +1853,11 @@ func (r *arkuiStateRewriter) rewriteStmt(st Stmt, top bool) Stmt {
 		}
 		return &Assign{Target: target, Value: value}
 	case *ExprStmt:
+		if _, _, backing, ok := parseArkuiStateProvidedVarCall(x.Value, r.receiverAllowed); ok {
+			if b := r.plan.safeByBacking[backing]; b != nil {
+				return nil
+			}
+		}
 		if b, kind, arg, ok := r.matchStmtBackingCall(x.Value); ok && b != nil {
 			switch kind {
 			case "set", "reset":
@@ -1600,8 +1996,11 @@ func (r *arkuiStateRewriter) rewriteExpr(e Expr) Expr {
 		}
 		return &Call{Callee: callee, Args: args}
 	case *Prop:
-		if b := r.propBinding(x); b != nil && b.backing != b.field {
-			return x
+		if b := r.propBinding(x); b != nil {
+			if b.backing == b.field {
+				return x
+			}
+			return &Prop{Obj: r.stateFieldTarget(b, x.Obj), Name: b.field}
 		}
 		obj := r.rewriteExpr(x.Obj)
 		if obj == x.Obj {
@@ -1788,7 +2187,7 @@ func (r *arkuiStateRewriter) matchFactoryAssign(a *Assign) (*arkuiStateBinding, 
 	if b == nil || b.runtimeType == "" || (b.owner != nil && !b.owner[r.method]) {
 		return nil, nil, false
 	}
-	factory, ok := parseArkuiStateFactoryValue(a.Value)
+	factory, ok := parseArkuiStateFactoryValue(a.Value, r.receiverAllowed)
 	if !ok || factory.runtimeType != b.runtimeType {
 		return nil, nil, false
 	}

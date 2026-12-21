@@ -1027,6 +1027,9 @@ func renderClass(b *strings.Builder, f *abc.File, c *abc.Class, seen map[string]
 
 	fieldPlan := buildClassFieldPlan(f, c, cache, names)
 	applyModuleFieldDecorators(f, c, fieldPlan)
+	if fieldPlan.statePlan != nil && plan != nil && plan.build != nil {
+		fieldPlan.statePlan.rewriteArkuiBuildResult(plan.build)
+	}
 	cache.setClassFieldPlan(c, fieldPlan)
 	renderClassFieldsWithPlan(b, fieldPlan)
 
@@ -1047,6 +1050,9 @@ func renderClass(b *strings.Builder, f *abc.File, c *abc.Class, seen map[string]
 					cache.audit.auditRenderedTextAt("build", buildBody.String(), baseLine)
 				}
 			}
+			continue
+		}
+		if fieldPlan != nil && fieldPlan.consumed[m] {
 			continue
 		}
 		if skipScaffoldMethodWithPlan(f, c, m, cache, fieldPlan) || skipInlinedMethod(m, cache) {

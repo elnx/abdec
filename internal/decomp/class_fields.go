@@ -31,6 +31,9 @@ type classFieldPlan struct {
 	hoisted map[*abc.Method]bool
 	// consumed lists field lambdas already emitted as field initializers.
 	consumed map[*abc.Method]bool
+	// statePlan is the recovered ArkUI V1 state plan, reused to rewrite
+	// build trees reconstructed before field planning.
+	statePlan *arkuiStatePlan
 }
 
 func newClassFieldPlan() *classFieldPlan {
@@ -239,6 +242,7 @@ func buildClassFieldPlan(f *abc.File, c *abc.Class, cache *methodCache, names me
 		names = classMethodNamesCached(f, c)
 	}
 	statePlan := buildArkuiStatePlan(f, c, cache, names)
+	plan.statePlan = statePlan
 	// Field metadata first: it carries source types and access modifiers.
 	for _, fl := range c.Fields {
 		if fl == nil {
