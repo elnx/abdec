@@ -263,7 +263,7 @@ func lexConcat(parts ...[]byte) []byte {
 // of requiring an es2abc toolchain at test time. Id entries 0 and 1 are the
 // strings "captured" and "other"; entry 2+i resolves to method i, which is what
 // definefunc operands reference.
-func lexSlotFixtureFile(t *testing.T, methods ...lexSlotFixtureMethod) (*abc.File, *abc.Class) {
+func lexSlotFixtureFile(t testing.TB, methods ...lexSlotFixtureMethod) (*abc.File, *abc.Class) {
 	t.Helper()
 	const (
 		indexOff = 0x20
