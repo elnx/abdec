@@ -50,6 +50,10 @@ type lambdaScanState struct {
 	target string
 	w      bodyRewrite
 	occ    []lambdaScanOcc
+	// dropAssigns records dead staging stores `v = $lambda` whose value is
+	// never read before v is overwritten or the block returns/throws. They
+	// are not real lambda uses and are removed together with the inline.
+	dropAssigns map[*Assign]bool
 }
 
 // inlineBatch shares one caller scan across sibling lambda candidates that all
@@ -843,7 +847,11 @@ func tryInlineLambda(f *abc.File, cand lambdaCandidate, records []*abc.Class,
 		}
 		arrows = append(arrows, arrow)
 	}
-	newStmts, replaced := replaceLambdaArg(ce.res.Stmts, cand.name, arrows)
+	var dropAssigns map[*Assign]bool
+	if state != nil {
+		dropAssigns = state.dropAssigns
+	}
+	newStmts, replaced := replaceLambdaArg(ce.res.Stmts, cand.name, arrows, dropAssigns)
 	if !replaced {
 		return
 	}
@@ -884,6 +892,61 @@ func tryInlineLambda(f *abc.File, cand lambdaCandidate, records []*abc.Class,
 	}
 	cache.inlined[lm] = true
 	cache.inlineParent[lm] = caller
+}
+
+// simpleDeadStagingAssign reports whether the simple store `v = <lambda>` at
+// list[idx] is dead within its block: no following statement reads v before v
+// is overwritten or control leaves the block through return/throw. Complex
+// control flow fails closed.
+func simpleDeadStagingAssign(list []Stmt, idx int, v string) bool {
+	for i := idx + 1; i < len(list); i++ {
+		s := list[i]
+		switch x := s.(type) {
+		case *Assign:
+			if tv, ok := x.Target.(*Var); ok && tv.Name == v {
+				if exprReadsVar(x.Value, v) {
+					return false
+				}
+				return true
+			}
+			if lexStmtReadsName(s, v) {
+				return false
+			}
+		case *Let:
+			if x.Name == v {
+				if x.Value != nil && exprReadsVar(x.Value, v) {
+					return false
+				}
+				return true
+			}
+			if x.Value != nil && exprReadsVar(x.Value, v) {
+				return false
+			}
+		case *ExprStmt:
+			if exprReadsVar(x.Value, v) {
+				return false
+			}
+		case *Return:
+			return x.Value == nil || !exprReadsVar(x.Value, v)
+		case *Throw:
+			return x.Value == nil || !exprReadsVar(x.Value, v)
+		default:
+			if lexStmtReadsName(s, v) {
+				return false
+			}
+			// Nested control flow can skip the remaining statements or
+			// continue after a partial read; stay conservative.
+			return false
+		}
+	}
+	return false
+}
+
+func exprReadsVar(e Expr, name string) bool {
+	if e == nil || name == "" {
+		return false
+	}
+	return referencedNames([]Stmt{&ExprStmt{Value: e}})[name]
 }
 
 func countNamedVarRefs(stmts []Stmt, name string) int {
@@ -1149,7 +1212,7 @@ func scanCallerStmtsTargets(stmts []Stmt, rootEnv map[string]string, w bodyRewri
 		}
 	}
 	scanStmts = func(list []Stmt, env map[string]string) {
-		for _, s := range list {
+		for i, s := range list {
 			switch x := s.(type) {
 			case *Let:
 				scanExpr(x.Value, true, env)
@@ -1164,11 +1227,22 @@ func scanCallerStmtsTargets(stmts []Stmt, rootEnv map[string]string, w bodyRewri
 					use(x.Name, false, false, env)
 				}
 			case *Assign:
+				targetName := ""
 				switch t := x.Target.(type) {
 				case *Var:
+					targetName = t.Name
 					use(t.Name, false, false, env)
 				default:
 					scanExpr(x.Target, false, env)
+				}
+				if v, ok := x.Value.(*Var); ok {
+					if st := states[v.Name]; st != nil && targetName != "" && simpleDeadStagingAssign(list, i, targetName) {
+						if st.dropAssigns == nil {
+							st.dropAssigns = map[*Assign]bool{}
+						}
+						st.dropAssigns[x] = true
+						break
+					}
 				}
 				scanExpr(x.Value, true, env)
 			case *ExprStmt:
@@ -1250,7 +1324,7 @@ func lambdaOccurrencesUsable(occ []lambdaScanOcc) bool {
 
 // replaceLambdaArg replaces every direct value reference Var named target with
 // the next arrow from arrows. It returns a copy-on-write statement list.
-func replaceLambdaArg(stmts []Stmt, target string, arrows []Expr) ([]Stmt, bool) {
+func replaceLambdaArg(stmts []Stmt, target string, arrows []Expr, dropAssigns map[*Assign]bool) ([]Stmt, bool) {
 	var replExprCtx func(e Expr, direct bool) (Expr, bool)
 	var replStmtsCtx func([]Stmt) ([]Stmt, bool)
 	nextArrow := 0
@@ -1387,9 +1461,13 @@ func replaceLambdaArg(stmts []Stmt, target string, arrows []Expr) ([]Stmt, bool)
 		return e, false
 	}
 	replStmtsCtx = func(list []Stmt) ([]Stmt, bool) {
-		var out []Stmt
+		out := make([]Stmt, 0, len(list))
 		changed := false
-		for i, s := range list {
+		for _, s := range list {
+			if a, ok := s.(*Assign); ok && dropAssigns != nil && dropAssigns[a] {
+				changed = true
+				continue
+			}
 			var ns Stmt
 			sc := false
 			switch x := s.(type) {
@@ -1495,14 +1573,10 @@ func replaceLambdaArg(stmts []Stmt, target string, arrows []Expr) ([]Stmt, bool)
 			case *Comment, *Label, *Goto, *Break, *Continue, *RawStmt:
 			}
 			if sc {
-				if out == nil {
-					out = make([]Stmt, len(list))
-					copy(out, list[:i])
-				}
-				out[i] = ns
+				out = append(out, ns)
 				changed = true
-			} else if out != nil {
-				out[i] = s
+			} else {
+				out = append(out, s)
 			}
 		}
 		if !changed {
@@ -3459,6 +3533,7 @@ func resolveGroupCaptures(f *abc.File, classes []*abc.Class, cache *methodCache)
 			}
 			instance := methodInstanceReceiverContext(m, layout)
 			rewriteMethodCaptureAliases(f, c, m, e, instance, globals, getGraph, getClosure)
+			resolveMutableCaptureCells(m, e, instance)
 		}
 	}
 }
@@ -3522,6 +3597,412 @@ func captureAliasReadOnly(stmts []Stmt, name string) bool {
 		}
 	})
 	return safe
+}
+
+// captureCellStore describes one assignment into a $capture_* compiler cell.
+// directTop marks a store executed by a top-level method statement;
+// defaultIf marks a store in the then-branch of `if (cell === undefined)`.
+type captureCellStore struct {
+	value     Expr
+	topIndex  int
+	directTop bool
+	defaultIf bool
+}
+
+type captureCellScan struct {
+	stores     []captureCellStore
+	decls      []int
+	bad        bool
+	nestedDecl bool
+}
+
+// scanCaptureCellStores classifies every write to a capture alias. It is
+// deliberately syntactic and fail-closed: loop declarations, catch parameters
+// and declarations with initializers mark the cell bad.
+func scanCaptureCellStores(stmts []Stmt, name string) captureCellScan {
+	var out captureCellScan
+	var walk func([]Stmt, int, bool, bool)
+	walk = func(list []Stmt, parentTop int, directTop, defaultIf bool) {
+		for i, st := range list {
+			topIdx := parentTop
+			direct := false
+			if directTop {
+				topIdx = i
+				direct = true
+			}
+			switch x := st.(type) {
+			case *Let:
+				if x.Name != name {
+					continue
+				}
+				if x.Value == nil && x.Decl {
+					if direct {
+						out.decls = append(out.decls, topIdx)
+					} else {
+						out.nestedDecl = true
+					}
+					continue
+				}
+				out.bad = true
+			case *Assign:
+				if v, ok := x.Target.(*Var); ok && v.Name == name {
+					out.stores = append(out.stores, captureCellStore{
+						value:     x.Value,
+						topIndex:  topIdx,
+						directTop: direct,
+						defaultIf: defaultIf,
+					})
+				}
+			case *If:
+				if isUndefinedCaptureCheck(x.Cond, name) {
+					walk(x.Then, topIdx, false, true)
+					walk(x.Else, topIdx, false, defaultIf)
+				} else {
+					walk(x.Then, topIdx, false, defaultIf)
+					walk(x.Else, topIdx, false, defaultIf)
+				}
+			case *While:
+				walk(x.Body, topIdx, false, defaultIf)
+			case *DoWhile:
+				walk(x.Body, topIdx, false, defaultIf)
+			case *For:
+				walk(x.Init, topIdx, false, defaultIf)
+				walk(x.Post, topIdx, false, defaultIf)
+				walk(x.Body, topIdx, false, defaultIf)
+			case *ForOf:
+				if x.Decl == name {
+					out.bad = true
+				}
+				walk(x.Body, topIdx, false, defaultIf)
+			case *Switch:
+				for _, c := range x.Cases {
+					walk(c.Body, topIdx, false, defaultIf)
+				}
+			case *Try:
+				walk(x.Body, topIdx, false, defaultIf)
+				for _, c := range x.Catches {
+					if c.Param == name {
+						out.bad = true
+					}
+					walk(c.Body, topIdx, false, defaultIf)
+				}
+				walk(x.Finally, topIdx, false, defaultIf)
+			}
+		}
+	}
+	walk(stmts, -1, true, false)
+	if cellWrittenInNestedArrows(stmts, name) {
+		out.bad = true
+	}
+	return out
+}
+
+// cellWrittenInNestedArrows reports whether an arrow expression inside stmts
+// assigns the capture cell. Top-level stores are handled by the caller's scan;
+// closure-side writes need explicit handling and keep this pass fail-closed.
+func cellWrittenInNestedArrows(stmts []Stmt, name string) bool {
+	written := false
+	var checkBody func([]Stmt)
+	checkBody = func(list []Stmt) {
+		forEachStmt(list, func(s Stmt) {
+			switch x := s.(type) {
+			case *Assign:
+				if v, ok := x.Target.(*Var); ok && v.Name == name {
+					written = true
+				}
+			case *Let:
+				if x.Name == name {
+					written = true
+				}
+			case *ForOf:
+				if x.Decl == name {
+					written = true
+				}
+			case *Try:
+				for _, c := range x.Catches {
+					if c.Param == name {
+						written = true
+					}
+				}
+			}
+		})
+		walkBody(list, func(e Expr) {
+			if a, ok := e.(*Arrow); ok {
+				checkBody(a.Body)
+			}
+		}, nil)
+	}
+	walkBody(stmts, func(e Expr) {
+		if a, ok := e.(*Arrow); ok {
+			checkBody(a.Body)
+		}
+	}, nil)
+	return written
+}
+
+// isUndefinedCaptureCheck reports whether cond tests `name === undefined` (or
+// the loose/commuted spellings) used by compiler default-parameter cells.
+func isUndefinedCaptureCheck(cond Expr, name string) bool {
+	b, ok := cond.(*Bin)
+	if !ok || (b.Op != "===" && b.Op != "==") {
+		return false
+	}
+	isName := func(e Expr) bool {
+		v, ok := e.(*Var)
+		return ok && v.Name == name
+	}
+	isUndef := func(e Expr) bool {
+		switch x := e.(type) {
+		case *Const:
+			return x.Text == "undefined"
+		case *Var:
+			return x.Name == "undefined"
+		}
+		return false
+	}
+	return isName(b.L) && isUndef(b.R) || isUndef(b.L) && isName(b.R)
+}
+
+// captureCellAssignedElsewhere reports whether target is assigned anywhere in
+// stmts. Unifying a mutable capture cell with a parameter is only done when
+// the parameter is not independently rewritten by the method body.
+func captureCellAssignedElsewhere(stmts []Stmt, target string) bool {
+	found := false
+	forEachStmt(stmts, func(s Stmt) {
+		switch x := s.(type) {
+		case *Assign:
+			if v, ok := x.Target.(*Var); ok && v.Name == target {
+				found = true
+			}
+		case *Let:
+			if x.Name == target && x.Value != nil {
+				found = true
+			}
+		case *ForOf:
+			if x.Decl == target {
+				found = true
+			}
+		case *Try:
+			for _, c := range x.Catches {
+				if c.Param == target {
+					found = true
+				}
+			}
+		}
+	})
+	return found
+}
+
+// resolveMutableCaptureCells resolves two compiler-cell shapes that the
+// read-only/single-write alias pass must leave untouched:
+//
+//   - receiver cells whose only stores are a2/this, rendered as `this`;
+//   - defaulted parameter cells initialized from a visible user argument and
+//     then conditionally defaulted in `if (cell === undefined)`, rendered by
+//     rewriting reads/writes to that argument and preserving the default.
+//
+// Both require the cell not to be mentioned by raw text and fail closed on any
+// unexpected write, nested declaration or shadowing that leaves the old name
+// behind after rewriting.
+func resolveMutableCaptureCells(m *abc.Method, e *methodEntry, instance bool) {
+	if m == nil || e == nil || e.res == nil || len(e.res.Stmts) == 0 {
+		return
+	}
+	stmts := e.res.Stmts
+	names := map[string]bool{}
+	for _, d := range e.res.Decls {
+		if strings.HasPrefix(d, "$capture_") {
+			names[d] = true
+		}
+	}
+	for _, s := range stmts {
+		if l, ok := s.(*Let); ok && strings.HasPrefix(l.Name, "$capture_") {
+			names[l.Name] = true
+		}
+	}
+	if len(names) == 0 {
+		return
+	}
+	list := make([]string, 0, len(names))
+	for name := range names {
+		list = append(list, name)
+	}
+	sort.Strings(list)
+	rawRefs := rawIdentRefs(stmts)
+	bound := methodBoundNames(nil, m, e, stmts)
+	changed := false
+	dropped := map[string]bool{}
+	for _, name := range list {
+		if rawRefs[name] {
+			continue
+		}
+		scan := scanCaptureCellStores(stmts, name)
+		if scan.bad || scan.nestedDecl || len(scan.decls) > 1 || len(scan.stores) == 0 {
+			continue
+		}
+		// Receiver cell: every store is a2 or this and the method has an
+		// instance receiver.
+		if instance && captureCellStoresReceiver(scan.stores) {
+			next := dropCaptureDecls(stmts, map[string]bool{name: true})
+			next = renameStmts(next, map[string]string{name: "this"})
+			if referencedNames(next)[name] || rawIdentRefs(next)[name] {
+				continue
+			}
+			stmts = next
+			dropped[name] = true
+			changed = true
+			continue
+		}
+		target, initIdx, ok := resolveDefaultedCaptureCell(scan, m, instance, bound, stmts)
+		if !ok {
+			target, initIdx, ok = resolveInitializedCaptureCell(scan, m, instance, bound, stmts)
+		}
+		if !ok {
+			continue
+		}
+		next := rewriteDefaultedCaptureCell(stmts, name, target, initIdx)
+		if referencedNames(next)[name] || rawIdentRefs(next)[name] {
+			continue
+		}
+		stmts = next
+		dropped[name] = true
+		changed = true
+	}
+	if !changed {
+		return
+	}
+	e.res.Stmts = stmts
+	e.res.Decls = filterDroppedDecls(e.res.Decls, dropped)
+	if e.res.DeclTypes != nil {
+		for name := range dropped {
+			delete(e.res.DeclTypes, name)
+		}
+	}
+	e.rewrite = nil
+	e.types = nil
+	e.invalidateNormalized()
+}
+
+func captureCellStoresReceiver(stores []captureCellStore) bool {
+	for _, w := range stores {
+		if !w.directTop {
+			return false
+		}
+		v, ok := w.value.(*Var)
+		if !ok || (v.Name != "this" && v.Name != "a2") {
+			return false
+		}
+	}
+	return len(stores) > 0
+}
+
+// resolveDefaultedCaptureCell recognizes a parameter-defaulting cell:
+// one top-level initialization from a visible user argument followed only by
+// writes guarded by `if (cell === undefined)`, all before any other store.
+func resolveDefaultedCaptureCell(scan captureCellScan, m *abc.Method, instance bool, bound map[string]bool, stmts []Stmt) (string, int, bool) {
+	initIndex := -1
+	initCount := 0
+	for i := range scan.stores {
+		w := &scan.stores[i]
+		if !w.defaultIf {
+			if !w.directTop || w.topIndex < 0 {
+				return "", 0, false
+			}
+			initIndex = i
+			initCount++
+		}
+	}
+	if initCount != 1 || initIndex < 0 {
+		return "", 0, false
+	}
+	init := &scan.stores[initIndex]
+	src, ok := init.value.(*Var)
+	if !ok || src.Name == "" {
+		return "", 0, false
+	}
+	for i := range scan.stores {
+		if i == initIndex {
+			continue
+		}
+		w := &scan.stores[i]
+		if !w.defaultIf || w.topIndex <= init.topIndex || w.value == nil {
+			return "", 0, false
+		}
+	}
+	target := resolveCaptureInitTarget(src.Name, m, instance, bound)
+	if target == "" || target == "this" || !isArgVarName(target) {
+		return "", 0, false
+	}
+	if captureCellAssignedElsewhere(stmts, target) {
+		return "", 0, false
+	}
+	return target, init.topIndex, true
+}
+
+// resolveInitializedCaptureCell recognizes a mutable compiler cell whose first
+// store is `cell = <user arg>` and which is not otherwise represented by a
+// visible binding. Later writes/reads may normalize or mutate the captured
+// parameter; unifying the cell with the argument is safe only when the argument
+// register has no other occurrence in the method body (so the cell is the sole
+// lexical binding for that value).
+func resolveInitializedCaptureCell(scan captureCellScan, m *abc.Method, instance bool, bound map[string]bool, stmts []Stmt) (string, int, bool) {
+	initIndex := -1
+	for i := range scan.stores {
+		w := &scan.stores[i]
+		if w.defaultIf || !w.directTop || w.topIndex < 0 {
+			continue
+		}
+		if initIndex < 0 || w.topIndex < scan.stores[initIndex].topIndex {
+			initIndex = i
+		}
+	}
+	if initIndex < 0 {
+		return "", 0, false
+	}
+	init := &scan.stores[initIndex]
+	// The initializing store must precede every other store; mutating before
+	// the cell is seeded has no single visible source binding.
+	for i := range scan.stores {
+		if i == initIndex {
+			continue
+		}
+		if scan.stores[i].topIndex <= init.topIndex {
+			return "", 0, false
+		}
+	}
+	src, ok := init.value.(*Var)
+	if !ok || src.Name == "" {
+		return "", 0, false
+	}
+	target := resolveCaptureInitTarget(src.Name, m, instance, bound)
+	if target == "" || target == "this" || !isArgVarName(target) {
+		return "", 0, false
+	}
+	if countNamedVarRefs(stmts, target) != 1 {
+		return "", 0, false
+	}
+	if captureCellAssignedElsewhere(stmts, target) {
+		return "", 0, false
+	}
+	return target, init.topIndex, true
+}
+
+// rewriteDefaultedCaptureCell drops the cell declaration and its redundant
+// initialization, then renames remaining reads, writes and the defaulting
+// condition to the parameter binding. The defaulting assignment stays in place
+// so the rendered parameter still receives its default value.
+func rewriteDefaultedCaptureCell(stmts []Stmt, name, target string, initIdx int) []Stmt {
+	out := make([]Stmt, 0, len(stmts))
+	for i, s := range stmts {
+		if i == initIdx {
+			continue
+		}
+		if l, ok := s.(*Let); ok && l.Name == name && l.Value == nil && l.Decl {
+			continue
+		}
+		out = append(out, s)
+	}
+	return renameStmts(out, map[string]string{name: target})
 }
 
 func methodBoundNames(f *abc.File, m *abc.Method, e *methodEntry, stmts []Stmt) map[string]bool {

@@ -839,10 +839,19 @@ func shadowedAncestorCapture(f *abc.File, parent, lm *abc.Method, name string,
 		return "", false, false
 	}
 	for level := range chain.levels {
+		// Map iteration order must never decide which slot or alias binds a
+		// shadowed ancestor capture: the selected cell is rendered verbatim,
+		// so nondeterministic order makes identical inputs produce different
+		// child-arrow bodies. Sort matching slots ascending and candidate
+		// aliases lexically before choosing.
+		var levelSlots []int
 		for slot, n := range chain.levels[level] {
-			if n != name {
-				continue
+			if n == name {
+				levelSlots = append(levelSlots, slot)
 			}
+		}
+		sort.Ints(levelSlots)
+		for _, slot := range levelSlots {
 			var origin lexFrameOrigin
 			if level < len(chain.origins) {
 				origin = chain.origins[level]
@@ -879,6 +888,7 @@ func shadowedAncestorCapture(f *abc.File, parent, lm *abc.Method, name string,
 			for _, b := range pe.res.Decls {
 				addCandidate(b)
 			}
+			sort.Strings(candidates)
 			for _, b := range candidates {
 				if _, _, cs, ok := parseCaptureAliasKey(b); ok && cs == slot {
 					return b, true, true
@@ -1247,6 +1257,18 @@ func buildLocalArrowPlan(f *abc.File, parent *abc.Method, pe *methodEntry, pw bo
 			}
 			if raw == "" {
 				return nil, false
+			}
+			if globals[raw] || knownGlobalNames[raw] {
+				// A cell that only aliases a module/global binding does not
+				// need a parent-scope declaration; rewrite the child to the
+				// global name directly.
+				if raw != fname {
+					if boundFlat[fname] || boundFlat[raw] {
+						return nil, false
+					}
+					sub[fname] = raw
+				}
+				continue
 			}
 			if strings.HasPrefix(raw, "$capture_") {
 				if boundFlat[fname] || boundFlat[raw] || containsString(params, raw) {
