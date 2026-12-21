@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -132,10 +133,10 @@ func arkuiAugmentClassInfo(f *abc.File, c *abc.Class, info arkuiClassInfo, cache
 		if m == nil {
 			continue
 		}
-		switch n {
-		case "initialRender":
+		switch {
+		case arkuiMethodIsInitialRender(n):
 			hasInitial = true
-		case arkuiEntryMarkerMethod:
+		case n == arkuiEntryMarkerMethod:
 			hasEntry = true
 		}
 	}
@@ -424,10 +425,128 @@ func (ctx *arkuiBuildCtx) itemCaptureRenames(lm *abc.Method) map[string]string {
 	return out
 }
 
-func methodNameIndex(names methodNames) map[string]*abc.Method {
+// arkuiGeneratedMethodSuffix parses a compiler duplicate-numbered method name
+// such as initialRender_2 for base "initialRender".
+func arkuiGeneratedMethodSuffix(base, name string) (int, bool) {
+	rest, ok := strings.CutPrefix(name, base+"_")
+	if !ok || rest == "" {
+		return 0, false
+	}
+	for i := range len(rest) {
+		if rest[i] < '0' || rest[i] > '9' {
+			return 0, false
+		}
+	}
+	n, err := strconv.Atoi(rest)
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
+}
+
+func arkuiMethodIsInitialRender(name string) bool {
+	if name == "initialRender" {
+		return true
+	}
+	_, ok := arkuiGeneratedMethodSuffix("initialRender", name)
+	return ok
+}
+
+func arkuiProtoWiringValueNameMatch(target, value string) bool {
+	if target == "" || value == "" {
+		return false
+	}
+	if value == target {
+		return true
+	}
+	_, ok := arkuiGeneratedMethodSuffix(target, value)
+	return ok
+}
+
+// arkuiFindInitialRenderMethod picks the initialRender builder method for a
+// rendered class view, accepting a compiler duplicate-numbered name when the
+// base-name method was not emitted into this view.
+func arkuiFindInitialRenderMethod(byName map[string]*abc.Method) *abc.Method {
+	if m := byName["initialRender"]; m != nil {
+		return m
+	}
+	var best *abc.Method
+	bestSuffix := 0
+	for name, m := range byName {
+		if m == nil {
+			continue
+		}
+		n, ok := arkuiGeneratedMethodSuffix("initialRender", name)
+		if !ok {
+			continue
+		}
+		if best == nil || n < bestSuffix || (n == bestSuffix && methodNameIndexOrder(m, best)) {
+			best = m
+			bestSuffix = n
+		}
+	}
+	return best
+}
+
+func methodNameIndexOrder(m, old *abc.Method) bool {
+	if m.ID != old.ID {
+		if m.ID == 0 {
+			return false
+		}
+		if old.ID == 0 {
+			return true
+		}
+		return m.ID < old.ID
+	}
+	return m.Name < old.Name
+}
+
+// methodNameIndex maps rendered method names to their defining method for one
+// rendered class view. Module record layouts use separate top-level and
+// per-group duplicate-name namespaces, so a top-level lambda and a group method
+// can render under the same name. Resolving through c.Methods keeps the lookup
+// scoped to the class view being rendered and removes map-iteration
+// nondeterminism; record order is the tie-breaker when a view still contains
+// duplicate rendered names. Without a view, methods are ordered by method ID.
+func methodNameIndex(c *abc.Class, names methodNames) map[string]*abc.Method {
 	idx := make(map[string]*abc.Method, len(names.byPtr))
-	for m, n := range names.byPtr {
-		idx[n] = m
+	add := func(m *abc.Method, name string) {
+		if m == nil || name == "" {
+			return
+		}
+		if _, exists := idx[name]; !exists {
+			idx[name] = m
+		}
+	}
+	if c != nil && len(c.Methods) > 0 {
+		for _, m := range c.Methods {
+			if m == nil {
+				continue
+			}
+			if name, ok := names.byPtr[m]; ok {
+				add(m, name)
+				continue
+			}
+			if name, ok := names.lookup(m); ok {
+				add(m, name)
+			}
+		}
+		return idx
+	}
+	methods := make([]*abc.Method, 0, len(names.byPtr))
+	for m := range names.byPtr {
+		if m != nil {
+			methods = append(methods, m)
+		}
+	}
+	sort.SliceStable(methods, func(i, j int) bool {
+		if methods[i].ID != methods[j].ID {
+			return methods[i].ID < methods[j].ID
+		}
+		return methods[i].Name < methods[j].Name
+	})
+	for _, m := range methods {
+		add(m, names.byPtr[m])
 	}
 	return idx
 }
@@ -577,8 +696,8 @@ func reconstructArkUIBuild(f *abc.File, c *abc.Class, names methodNames, cache *
 	if f == nil || c == nil || cache == nil {
 		return nil
 	}
-	byName := methodNameIndex(names)
-	initial := byName["initialRender"]
+	byName := methodNameIndex(c, names)
+	initial := arkuiFindInitialRenderMethod(byName)
 	if initial == nil {
 		return nil
 	}
@@ -609,6 +728,91 @@ func reconstructArkUIBuild(f *abc.File, c *abc.Class, names methodNames, cache *
 	roots, _ := parseArkUISequence(ctx, stmts, "", nil)
 	res.Roots = roots
 	return res
+}
+
+// arkuiIsCanRetakeCall reports whether e is a call to If.canRetake(...).
+func arkuiIsCanRetakeCall(e Expr) bool {
+	call, ok := e.(*Call)
+	if !ok {
+		return false
+	}
+	prop, ok := call.Callee.(*Prop)
+	if !ok || prop.Name != "canRetake" {
+		return false
+	}
+	recv, ok := prop.Obj.(*Var)
+	return ok && recv.Name == "If"
+}
+
+// arkuiIfIsCanRetakeGuard recognizes the compiler's conditional-retake guard
+// `if (!If.canRetake(id)) { ... }` around a conditional component subtree.
+func arkuiIfIsCanRetakeGuard(s *If) bool {
+	if s == nil || s.Cond == nil || len(substantiveStmts(s.Else)) != 0 {
+		return false
+	}
+	un, ok := s.Cond.(*Un)
+	if !ok || strings.TrimSpace(un.Op) != "!" {
+		return false
+	}
+	return arkuiIsCanRetakeCall(un.X)
+}
+
+// arkuiNodesRecovered reports whether a parsed sequence contains at least one
+// recovered component node and no top-level unknown raw statement. Unknown
+// statements nested inside recovered component children stay in place.
+func arkuiNodesRecovered(nodes []*arkuiBuildNode) bool {
+	found := false
+	for _, n := range nodes {
+		if n == nil || n.skip {
+			continue
+		}
+		if len(n.Raw) > 0 || n.Name == "" {
+			return false
+		}
+		found = true
+	}
+	return found
+}
+
+// parseArkUIPlainIf handles source-level if statements that survive in a
+// builder sequence. `if (!If.canRetake(id))` guards are unwrapped when the
+// guarded body is entirely recovered component nodes; ordinary conditions are
+// preserved as ArkUI If nodes with recursively parsed branches.
+func (ctx *arkuiBuildCtx) parseArkUIPlainIf(s *If, locals map[string]*arkuiLocalBinding) ([]*arkuiBuildNode, bool) {
+	if s == nil || s.Cond == nil {
+		return nil, false
+	}
+	var saved map[*abc.Method]bool
+	if ctx.result != nil {
+		saved = maps.Clone(ctx.result.BuilderLambdas)
+	}
+	restore := func() {
+		if ctx.result != nil && saved != nil {
+			ctx.result.BuilderLambdas = saved
+		}
+	}
+	thenNodes, _ := parseArkUISequence(ctx, s.Then, "", locals)
+	if arkuiIfIsCanRetakeGuard(s) {
+		if !arkuiNodesRecovered(thenNodes) {
+			restore()
+			return nil, false
+		}
+		return thenNodes, true
+	}
+	var elseNodes []*arkuiBuildNode
+	if len(s.Else) > 0 {
+		elseNodes, _ = parseArkUISequence(ctx, s.Else, "", locals)
+	}
+	if !arkuiNodesRecovered(thenNodes) && !arkuiNodesRecovered(elseNodes) {
+		restore()
+		return nil, false
+	}
+	return []*arkuiBuildNode{{
+		Name:   "If",
+		IfCond: s.Cond,
+		IfThen: thenNodes,
+		IfElse: elseNodes,
+	}}, true
 }
 
 // parseArkUISequence parses the observeComponentCreation2/pop statement
@@ -659,6 +863,15 @@ func parseArkUISequence(ctx *arkuiBuildCtx, stmts []Stmt, allowEmptyPopComp stri
 				n := addArkUIRawStmt(&roots, stack, s)
 				b := &arkuiLocalBinding{ref: ref, declNodes: []*arkuiBuildNode{n}}
 				scope[aliasName] = b
+				continue
+			}
+			addArkUIRawStmt(&roots, stack, s)
+			continue
+		case *If:
+			if nodes, ok := ctx.parseArkUIPlainIf(s, scope); ok {
+				for _, n := range nodes {
+					addArkUIBuildNode(&roots, stack, n)
+				}
 				continue
 			}
 			addArkUIRawStmt(&roots, stack, s)
@@ -891,20 +1104,30 @@ func parseArkUIBuilderLambda(ctx *arkuiBuildCtx, ref arkuiLambdaRef, comp string
 	}
 	st := newBuilderLambdaStateRef(comp, ctx, ref)
 	var rawBefore, rawAfter []Stmt
-	attrsAtRawAfter := 0
-	sawRawAfter := false
+	splitRaw := false
 	addUnknown := func(raw Stmt) {
 		if st.hasCreate {
-			if !sawRawAfter {
-				sawRawAfter = true
-				attrsAtRawAfter = len(st.attrs)
-			}
+			splitRaw = true
 			rawAfter = append(rawAfter, raw)
 			return
 		}
 		rawBefore = append(rawBefore, raw)
 	}
 	for _, raw := range stmts {
+		if splitRaw {
+			switch s := raw.(type) {
+			case *Comment:
+				continue
+			case *Return:
+				if s.Value != nil {
+					rawAfter = append(rawAfter, raw)
+				}
+				continue
+			default:
+				rawAfter = append(rawAfter, raw)
+				continue
+			}
+		}
 		switch s := raw.(type) {
 		case *Comment:
 			continue
@@ -935,21 +1158,17 @@ func parseArkUIBuilderLambda(ctx *arkuiBuildCtx, ref arkuiLambdaRef, comp string
 				addUnknown(raw)
 			}
 		case *ExprStmt:
-			beforeAttrs := len(st.attrs)
 			if !st.exprStmt(s.Value) {
 				addUnknown(raw)
-				continue
-			}
-			if sawRawAfter && len(st.attrs) != attrsAtRawAfter && len(st.attrs) != beforeAttrs {
-				// An attribute after a preserved side-effect statement would
-				// reorder the builder chain; leave the whole lambda raw.
-				return nil, false
 			}
 		default:
 			addUnknown(raw)
 		}
 	}
 	if st.bad || !st.hasCreate || st.animParams != nil {
+		return nil, false
+	}
+	if len(rawAfter) > 0 && arkuiRawUsesConsumedTemp(rawAfter, st) {
 		return nil, false
 	}
 	for name := range st.declaredNil {
@@ -974,6 +1193,23 @@ func parseArkUIBuilderLambda(ctx *arkuiBuildCtx, ref arkuiLambdaRef, comp string
 		return nil, false
 	}
 	return node, true
+}
+
+// arkuiRawUsesConsumedTemp reports whether preserved raw statements reference
+// a local temporary whose initializer was folded into the emitted component
+// chain. Emitting such a reference would leave it undeclared, so the builder
+// falls back to raw output instead.
+func arkuiRawUsesConsumedTemp(stmts []Stmt, st *builderLambdaState) bool {
+	refs := referencedNames(stmts)
+	for name := range refs {
+		if _, ok := st.temps[name]; ok {
+			return true
+		}
+		if _, ok := st.createTemps[name]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // arkuiTempSideEffectRepeated reports whether an expression with side effects
@@ -3552,7 +3788,7 @@ func arkuiSuppressModuleMain(f *abc.File, c *abc.Class, cache *methodCache) bool
 	if f == nil || c == nil || cache == nil {
 		return false
 	}
-	info := arkuiClassInfoFor(f, c)
+	info := arkuiAugmentClassInfo(f, c, arkuiClassInfoFor(f, c), cache)
 	if !info.Struct {
 		return false
 	}
@@ -3583,7 +3819,7 @@ func arkuiBoilerplateModuleMain(className string, stmts []Stmt) bool {
 
 func arkuiProtoMethodAssign(t *Prop, value Expr, className string) bool {
 	val, ok := value.(*Var)
-	if !ok || val.Name != t.Name {
+	if !ok || !arkuiProtoWiringValueNameMatch(t.Name, val.Name) {
 		return false
 	}
 	if root, ok := t.Obj.(*Var); ok {

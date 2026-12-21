@@ -1287,3 +1287,285 @@ func TestArkUILegacyModuleMainWiringSuppressed(t *testing.T) {
 		t.Fatal("guarded $acc0 branch moduleMain was suppressed")
 	}
 }
+
+func arkuiCanRetakeGuard(cond Expr, body []Stmt) *If {
+	return &If{
+		Cond: &Un{Op: "!", X: &Call{
+			Callee: &Prop{Obj: varExpr("If"), Name: "canRetake"},
+			Args:   []Expr{cond},
+		}},
+		Then: body,
+	}
+}
+
+func TestArkUIBuildUnwrapsCanRetakeGuardPreservingCondition(t *testing.T) {
+	initial := &abc.Method{ID: 0x51, Name: "initialRender"}
+	stack := &abc.Method{ID: 0x52, Name: "$lambda_3"}
+	text := &abc.Method{ID: 0x53, Name: "$lambda_4"}
+	out := arkuiRenderFixture(t, []*abc.Method{initial, stack, text}, map[string][]Stmt{
+		initial.Name: {
+			&If{
+				Cond: &Bin{Op: ">", L: propExpr("this", "count"), R: intExpr(0)},
+				Then: []Stmt{
+					arkuiCanRetakeGuard(stringExpr("layer"), []Stmt{
+						arkuiCmpObserve("$lambda_3", "Stack"),
+						arkuiCmpObserve("$lambda_4", "Text"),
+						arkuiCmpPop("Text"),
+						arkuiCmpPop("Stack"),
+					}),
+				},
+			},
+			&Return{},
+		},
+		stack.Name: {
+			arkUIStep("Stack", "create"),
+			&Return{},
+		},
+		text.Name: {
+			arkUIStep("Text", "create", stringExpr("x")),
+			&Return{},
+		},
+	})
+	want := "  build() {\n" +
+		"    if (this.count > 0) {\n" +
+		"      Stack() {\n" +
+		"        Text(\"x\")\n" +
+		"      }\n" +
+		"    }\n" +
+		"  }\n"
+	if !strings.Contains(out, want) {
+		t.Fatalf("missing unwrapped canRetake build:\n%s", out)
+	}
+	for _, bad := range []string{"canRetake", "If.create", "observeComponentCreation2"} {
+		if strings.Contains(out, bad) {
+			t.Fatalf("compiler guard %q leaked:\n%s", bad, out)
+		}
+	}
+}
+
+func TestArkUIBuildUnwrapsCanRetakeInsideIfBranchLambda(t *testing.T) {
+	initial := &abc.Method{ID: 0x61, Name: "initialRender"}
+	ifLambda := &abc.Method{ID: 0x62, Name: "$lambda_3"}
+	thenBranch := &abc.Method{ID: 0x63, Name: "$lambda_4"}
+	yesText := &abc.Method{ID: 0x64, Name: "$lambda_5"}
+	out := arkuiRenderFixture(t, []*abc.Method{initial, ifLambda, thenBranch, yesText}, map[string][]Stmt{
+		initial.Name: {
+			arkuiCmpObserve("$lambda_3", "If"),
+			arkuiCmpPop("If"),
+			&Return{},
+		},
+		ifLambda.Name: {
+			arkUIStep("If", "create"),
+			&If{
+				Cond: propExpr("this", "show"),
+				Then: []Stmt{arkuiCallStmt("this", "ifElseBranchUpdateFunction", intExpr(0), varExpr("$lambda_4"))},
+			},
+			&Return{},
+		},
+		thenBranch.Name: {
+			arkuiCanRetakeGuard(stringExpr("title"), []Stmt{
+				arkuiCmpObserve("$lambda_5", "Text"),
+				arkuiCmpPop("Text"),
+			}),
+			&Return{},
+		},
+		yesText.Name: {
+			arkUIStep("Text", "create", stringExpr("yes")),
+			&Return{},
+		},
+	})
+	want := "  build() {\n" +
+		"    if (this.show) {\n" +
+		"      Text(\"yes\")\n" +
+		"    }\n" +
+		"  }\n"
+	if !strings.Contains(out, want) {
+		t.Fatalf("missing branch canRetake unwrap:\n%s", out)
+	}
+	if strings.Contains(out, "canRetake") {
+		t.Fatalf("canRetake guard leaked in branch:\n%s", out)
+	}
+}
+
+func TestArkUIBuildInterleavedRawStatementKeepsOrder(t *testing.T) {
+	initial := &abc.Method{ID: 0x71, Name: "initialRender"}
+	col := &abc.Method{ID: 0x72, Name: "$lambda_3"}
+	create := arkUIStep("Column", "create")
+	width := arkUIStep("Column", "width", intExpr(10))
+	gesture := arkUIStep("globalThis.Gesture", "create")
+	gesturePop := arkUIStep("globalThis.Gesture", "pop")
+	height := arkUIStep("Column", "height", intExpr(20))
+	out := arkuiRenderFixture(t, []*abc.Method{initial, col}, map[string][]Stmt{
+		initial.Name: {
+			arkuiCmpObserve("$lambda_3", "Column"),
+			arkuiCmpPop("Column"),
+			&Return{},
+		},
+		col.Name: {create, width, gesture, gesturePop, height, &Return{}},
+	})
+	want := "  build() {\n" +
+		"    Column().width(10)\n" +
+		"    globalThis.Gesture.create();\n" +
+		"    globalThis.Gesture.pop();\n" +
+		"    Column.height(20);\n" +
+		"  }\n"
+	if !strings.Contains(out, want) {
+		t.Fatalf("missing ordered interleaved raw build:\n%s", out)
+	}
+	if strings.Contains(out, "observeComponentCreation2") {
+		t.Fatalf("component subtree was rejected instead of preserving raw statements:\n%s", out)
+	}
+}
+
+func TestArkUIBuildForEachNamedGeneratorsAndCreatePop(t *testing.T) {
+	initial := &abc.Method{ID: 0x81, Name: "initialRender"}
+	foreach := &abc.Method{ID: 0x82, Name: "$lambda_3"}
+	itemGen := &abc.Method{ID: 0x83, Name: "forEachItemGenFunction_2"}
+	text := &abc.Method{ID: 0x84, Name: "$lambda_4"}
+	keyGen := &abc.Method{ID: 0x85, Name: "forEachKeyGenFunction"}
+	keyGen.Code = &abc.Code{NumArgs: 5}
+	keyGen.DebugInfo = &abc.DebugInfo{Locals: []abc.LocalVariable{
+		{Name: "sticker", Register: 3},
+		{Name: "index", Register: 4},
+	}}
+	out := arkuiRenderFixture(t, []*abc.Method{initial, foreach, itemGen, text, keyGen}, map[string][]Stmt{
+		initial.Name: {
+			arkuiCmpObserve("$lambda_3", "ForEach"),
+			arkuiCmpPop("ForEach"),
+			&Return{},
+		},
+		foreach.Name: {
+			arkUIStep("ForEach", "create"),
+			arkuiCallStmt("this", "forEachUpdateFunction",
+				varExpr("arg0"), propExpr("this", "stickers"), varExpr("forEachItemGenFunction_2"),
+				varExpr("forEachKeyGenFunction"), boolExpr(false), boolExpr(false)),
+			&Return{},
+		},
+		itemGen.Name: {
+			arkuiCmpObserve("$lambda_4", "Text"),
+			arkuiCmpPop("Text"),
+			&Return{},
+		},
+		text.Name: {
+			arkUIStep("Text", "create", varExpr("sticker")),
+			&Return{},
+		},
+		keyGen.Name: {
+			&Return{Value: propExpr("sticker", "id")},
+		},
+	})
+	want := "  build() {\n" +
+		"    ForEach(this.stickers, (sticker: any) => {\n" +
+		"      Text(sticker)\n" +
+		"    }, (sticker: any, index: any) => sticker.id)\n" +
+		"  }\n"
+	if !strings.Contains(out, want) {
+		t.Fatalf("missing ForEach named generators build:\n%s", out)
+	}
+	for _, dropped := range []string{"initialRender(", "forEachUpdateFunction", "ForEach.create", "forEachItemGenFunction_2("} {
+		if strings.Contains(out, dropped) {
+			t.Fatalf("ForEach scaffold %q leaked:\n%s", dropped, out)
+		}
+	}
+}
+
+func TestArkUIMethodNameIndexScopesViewAndPreservesOrder(t *testing.T) {
+	top := &abc.Method{ID: 0x102, Name: "#*#topLambda"}
+	group := &abc.Method{ID: 0x101, Name: "#~@0>@1*#itemCreation"}
+	names := methodNames{byPtr: map[*abc.Method]string{
+		top:   "itemCreation_2",
+		group: "itemCreation_2",
+	}}
+	view := &abc.Class{ID: 0x200, Methods: []*abc.Method{group}}
+	idx := methodNameIndex(view, names)
+	if idx["itemCreation_2"] != group {
+		t.Fatalf("name index picked %v instead of the view's group method", idx["itemCreation_2"])
+	}
+	first := &abc.Method{ID: 0x101, Name: "#~@0>@1*#first"}
+	second := &abc.Method{ID: 0x100, Name: "#~@0>@1*#second"}
+	names2 := methodNames{byPtr: map[*abc.Method]string{
+		second: "dupe",
+		first:  "dupe",
+	}}
+	view2 := &abc.Class{ID: 0x201, Methods: []*abc.Method{first, second}}
+	idx2 := methodNameIndex(view2, names2)
+	if idx2["dupe"] != first {
+		t.Fatalf("duplicate rendered name did not keep first view method: got %v", idx2["dupe"])
+	}
+	idxFallback := methodNameIndex(nil, names2)
+	if idxFallback["dupe"] != second {
+		t.Fatalf("unscoped duplicate did not order by method ID: got %v", idxFallback["dupe"])
+	}
+}
+
+func TestArkUIBuildRecoversSuffixedInitialRender(t *testing.T) {
+	initial := &abc.Method{ID: 0x91, Name: "initialRender_2"}
+	col := &abc.Method{ID: 0x92, Name: "$lambda_3"}
+	out := arkuiRenderFixture(t, []*abc.Method{initial, col}, map[string][]Stmt{
+		initial.Name: {
+			arkuiCmpObserve("$lambda_3", "Column"),
+			arkuiCmpPop("Column"),
+			&Return{},
+		},
+		col.Name: {
+			arkUIStep("Column", "create"),
+			&Return{},
+		},
+	})
+	want := "  build() {\n    Column()\n  }\n"
+	if !strings.Contains(out, want) {
+		t.Fatalf("missing build from suffixed initialRender:\n%s", out)
+	}
+	if strings.Contains(out, "initialRender_2") {
+		t.Fatalf("suffixed initialRender scaffold leaked:\n%s", out)
+	}
+}
+
+func TestArkUIInitialRenderPrototypeWiringNoiseSuppressed(t *testing.T) {
+	c := &abc.Class{ID: 0x300, Name: "Index"}
+	initial := &abc.Method{ID: 0x301, ClassID: c.ID, Name: "initialRender_2", Code: &abc.Code{NumArgs: 3}}
+	main := &abc.Method{ID: 0x302, ClassID: c.ID, Name: "func_main_0", Code: &abc.Code{NumArgs: 3}}
+	c.Methods = []*abc.Method{initial, main}
+	wiring := &Assign{
+		Target: &Prop{
+			Obj:  &Prop{Obj: varExpr("Index"), Name: "prototype"},
+			Name: "initialRender",
+		},
+		Value: varExpr("initialRender_2"),
+	}
+	f, cache := scaffoldFixture(c, map[*abc.Method][]Stmt{
+		initial: {&Return{}},
+		main:    {wiring, &Return{}},
+	})
+	if !suppressModuleMainExtra(f, c, cache) {
+		t.Fatalf("initialRender prototype wiring moduleMain was not suppressed:\n%s", StmtsToString(cache.m[main].res.Stmts))
+	}
+
+	c2 := &abc.Class{ID: 0x310, Name: "Index"}
+	initial2 := &abc.Method{ID: 0x311, ClassID: c2.ID, Name: "initialRender_2", Code: &abc.Code{NumArgs: 3}}
+	main2 := &abc.Method{ID: 0x312, ClassID: c2.ID, Name: "func_main_0", Code: &abc.Code{NumArgs: 3}}
+	c2.Methods = []*abc.Method{initial2, main2}
+	wiring2 := &Assign{
+		Target: &Prop{
+			Obj:  &Prop{Obj: varExpr("Index"), Name: "prototype"},
+			Name: "initialRender",
+		},
+		Value: varExpr("initialRender_2"),
+	}
+	f2, cache2 := scaffoldFixture(c2, map[*abc.Method][]Stmt{
+		initial2: {&Return{}},
+		main2: {wiring2,
+			&ExprStmt{Value: &Call{Callee: varExpr("userWork")}},
+			&Return{}},
+	})
+	if suppressModuleMainExtra(f2, c2, cache2) {
+		t.Fatal("moduleMain with user work was suppressed")
+	}
+	text := StmtsToString(cache2.m[main2].res.Stmts)
+	if strings.Contains(text, "prototype.initialRender") {
+		t.Fatalf("compiler prototype wiring remained in moduleMain:\n%s", text)
+	}
+	if !strings.Contains(text, "userWork();") {
+		t.Fatalf("user work was lost:\n%s", text)
+	}
+}

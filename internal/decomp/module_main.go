@@ -629,6 +629,11 @@ func (ctx *moduleMainContext) stripModuleMainStatements(f *abc.File, c *abc.Clas
 					i++
 					continue
 				}
+				if ctx.prototypeMethodAssign(x) {
+					drop[i] = true
+					i++
+					continue
+				}
 				if ctx.moduleMainAssignRemovable(f, c, x) {
 					drop[i] = true
 					i++
@@ -1208,10 +1213,16 @@ func (ctx *moduleMainContext) prototypeMethodAssign(x *Assign) bool {
 		return false
 	}
 	val, ok := x.Value.(*Var)
-	if !ok || (val.Name != target.Name && val.Name != clsName) {
+	if !ok {
 		return false
 	}
-	return ctx.classMethodDeclared(clsName, target.Name)
+	if val.Name == target.Name || val.Name == clsName {
+		return ctx.classMethodDeclared(clsName, target.Name)
+	}
+	if !arkuiProtoWiringValueNameMatch(target.Name, val.Name) {
+		return false
+	}
+	return ctx.classMethodDeclared(clsName, val.Name)
 }
 
 // classMethodDeclared reports whether className is a rendered class group and
