@@ -90,7 +90,7 @@ func (c *typeInfer) indexReadType(x *Index, depth int) string {
 						return typ
 					}
 				}
-				return seedType(field.TypeText)
+				return fieldDeclType(field)
 			}
 		}
 	}
@@ -245,13 +245,24 @@ func (c *typeInfer) staticMethodCallType(obj *Var, name string) string {
 	return declUnknown
 }
 
-// methodCallType resolves methods on a receiver whose type is proven. Only
-// methods with a fixed standard-library result are listed; user-defined
-// methods stay unknown because the ABC does not carry their result type.
+// methodCallType resolves methods on a receiver whose type is proven. Fixed
+// standard-library results come first; calls on a class receiver known in the
+// file use that method's prototype return through the class hierarchy and
+// implemented interfaces. Anything else stays unknown.
 func (c *typeInfer) methodCallType(p *Prop, depth int) string {
 	if obj, ok := p.Obj.(*Var); ok {
 		if typ := c.staticMethodCallType(obj, p.Name); typ != declUnknown {
 			return typ
+		}
+	}
+	if cls := c.classOf(p.Obj, depth+1); cls != nil {
+		if m, _ := c.findMethod(cls, p.Name); m != nil {
+			if typ := methodReturnEvidence(m); typ != declUnknown {
+				return typ
+			}
+			// A declared method with no usable result type is not the
+			// builtin contract; leave its result unknown.
+			return declUnknown
 		}
 	}
 	recv := c.exprType(p.Obj, depth+1)
@@ -301,6 +312,142 @@ func (c *typeInfer) methodCallType(p *Prop, depth int) string {
 		return declString
 	}
 	return declUnknown
+}
+
+// fieldDeclType resolves a class field declaration type. TypeText is primary;
+// a static constant field with an encoded literal value supplies a type when
+// the metadata carries only any/empty.
+func fieldDeclType(field *abc.Field) string {
+	if field == nil {
+		return declUnknown
+	}
+	if typ := seedType(field.TypeText); typ != declUnknown {
+		return typ
+	}
+	if field.Value == nil {
+		return declUnknown
+	}
+	switch field.Value.Kind {
+	case "string":
+		return declString
+	case "bool":
+		return declBoolean
+	case "int", "i64", "u32", "u64", "f32", "f64":
+		return declNumber
+	}
+	return declUnknown
+}
+
+// methodReturnEvidence returns the sanitized prototype return type of a
+// method when that metadata is present and printable. Prototypes are absent
+// in modern records, so callers must treat an empty result as unknown.
+func methodReturnEvidence(m *abc.Method) string {
+	if m == nil || m.Proto == nil {
+		return declUnknown
+	}
+	return seedType(m.Proto.Return)
+}
+
+// methodArgType returns the prototype type of source argument i. Prototypes
+// may describe only source parameters (with hidden receiver arguments in the
+// register layout) or a synthetic table that matches NumArgs directly; both
+// shapes are accepted, while any other layout fails closed.
+func methodArgType(m *abc.Method, i int) string {
+	if m == nil || m.Proto == nil || i < 0 {
+		return declUnknown
+	}
+	params := m.Proto.Params
+	if i >= len(params) {
+		return declUnknown
+	}
+	n := 0
+	if m.Code != nil {
+		n = int(m.Code.NumArgs)
+	}
+	hidden := hiddenArgCount(m, n)
+	if hidden == 0 {
+		return seedType(params[i])
+	}
+	if len(params) == n-hidden {
+		return seedType(params[i])
+	}
+	return declUnknown
+}
+
+// classAt resolves a class by id without triggering lazy parsing.
+func (c *typeInfer) classAt(id uint32) *abc.Class {
+	if c.f == nil || id == 0 {
+		return nil
+	}
+	if c.f.ClassByID != nil {
+		if cls := c.f.ClassByID[id]; cls != nil {
+			return cls
+		}
+	}
+	for _, cls := range c.f.Classes {
+		if cls != nil && cls.ID == id {
+			return cls
+		}
+	}
+	return nil
+}
+
+// methodNameMatches reports whether m renders under source method name name.
+func methodNameMatches(m *abc.Method, name string) bool {
+	if m == nil || name == "" {
+		return false
+	}
+	if m.Name == name {
+		return true
+	}
+	return methodDisplayName(m, map[string]int{}) == name
+}
+
+// findMethod locates a method by rendered name on cls, its superclass chain
+// and implemented interfaces. The search is breadth-first, so a derived
+// method shadows a base or interface declaration with the same name.
+func (c *typeInfer) findMethod(cls *abc.Class, name string) (*abc.Method, *abc.Class) {
+	if cls == nil || name == "" {
+		return nil, nil
+	}
+	seen := map[*abc.Class]bool{cls: true}
+	queue := []*abc.Class{cls}
+	for len(queue) > 0 && len(seen) <= maxTypeInferDepth*4 {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, m := range cur.Methods {
+			if methodNameMatches(m, name) {
+				return m, cur
+			}
+		}
+		push := func(next *abc.Class) {
+			if next != nil && !seen[next] && len(seen) < maxTypeInferDepth*4 {
+				seen[next] = true
+				queue = append(queue, next)
+			}
+		}
+		push(c.superClass(cur))
+		for _, id := range cur.Interfaces {
+			push(c.classAt(id))
+		}
+	}
+	return nil, nil
+}
+
+// findConstructor locates cls's constructor definition, walking the superclass
+// chain but not interfaces.
+func (c *typeInfer) findConstructor(cls *abc.Class) *abc.Method {
+	seen := map[*abc.Class]bool{}
+	for cls != nil && !seen[cls] && len(seen) <= maxTypeInferDepth*4 {
+		seen[cls] = true
+		for _, m := range cls.Methods {
+			if m != nil && m.IsConstructor() {
+				return m
+			}
+		}
+		cls = c.superClass(cls)
+	}
+	return nil
 }
 
 func stringMethodType(name string) string {
@@ -769,12 +916,138 @@ func (c *typeInfer) collectUses(stmts []Stmt) {
 	c.uses = make(map[string][]string)
 	forEachStmt(stmts, func(s Stmt) {
 		switch x := s.(type) {
+		case *Let:
+			c.addExprUses(x.Value)
 		case *Assign:
 			c.addUse(x.Value, c.storeTargetType(x.Target))
+			c.addExprUses(x.Value)
 		case *Return:
 			c.addUse(x.Value, c.returnType())
+			c.addExprUses(x.Value)
+		case *ExprStmt:
+			c.addExprUses(x.Value)
+		case *Throw:
+			c.addExprUses(x.Value)
+		case *If:
+			c.addExprUses(x.Cond)
+		case *While:
+			c.addExprUses(x.Cond)
+		case *DoWhile:
+			c.addExprUses(x.Cond)
+		case *For:
+			c.addExprUses(x.Cond)
+			for _, init := range x.Init {
+				if a, ok := init.(*Assign); ok {
+					c.addExprUses(a.Value)
+				}
+			}
+			for _, post := range x.Post {
+				if a, ok := post.(*Assign); ok {
+					c.addExprUses(a.Value)
+				}
+			}
+		case *ForOf:
+			c.addExprUses(x.Iterable)
+		case *Switch:
+			c.addExprUses(x.Discriminant)
+			for _, cs := range x.Cases {
+				c.addExprUses(cs.Value)
+			}
 		}
 	})
+}
+
+// addExprUses records call-site argument constraints for calls nested in e.
+// Nested arrow bodies are skipped: their parameters and locals are a separate
+// binding scope from the method declarations being inferred.
+func (c *typeInfer) addExprUses(e Expr) {
+	walkExprSites(e, func(call *Call) {
+		callee, ok := call.Callee.(*Prop)
+		if !ok {
+			return
+		}
+		cls := c.classOf(callee.Obj, 0)
+		if cls == nil {
+			return
+		}
+		m, _ := c.findMethod(cls, callee.Name)
+		if m == nil {
+			return
+		}
+		for i, arg := range call.Args {
+			if expected := methodArgType(m, i); expected != declUnknown {
+				c.addUse(arg, expected)
+			}
+		}
+	}, func(nw *New) {
+		cls := c.classOf(nw.Callee, 0)
+		if cls == nil {
+			return
+		}
+		m := c.findConstructor(cls)
+		if m == nil {
+			return
+		}
+		for i, arg := range nw.Args {
+			if expected := methodArgType(m, i); expected != declUnknown {
+				c.addUse(arg, expected)
+			}
+		}
+	})
+}
+
+// walkExprSites visits Call and New expressions in e without entering arrow
+// bodies.
+func walkExprSites(e Expr, onCall func(*Call), onNew func(*New)) {
+	if e == nil {
+		return
+	}
+	switch x := e.(type) {
+	case *Call:
+		if onCall != nil {
+			onCall(x)
+		}
+		walkExprSites(x.Callee, onCall, onNew)
+		for _, a := range x.Args {
+			walkExprSites(a, onCall, onNew)
+		}
+	case *New:
+		if onNew != nil {
+			onNew(x)
+		}
+		walkExprSites(x.Callee, onCall, onNew)
+		for _, a := range x.Args {
+			walkExprSites(a, onCall, onNew)
+		}
+	case *Prop:
+		walkExprSites(x.Obj, onCall, onNew)
+	case *Index:
+		walkExprSites(x.Obj, onCall, onNew)
+		walkExprSites(x.Idx, onCall, onNew)
+	case *Bin:
+		walkExprSites(x.L, onCall, onNew)
+		walkExprSites(x.R, onCall, onNew)
+	case *Un:
+		walkExprSites(x.X, onCall, onNew)
+	case *Ternary:
+		walkExprSites(x.Cond, onCall, onNew)
+		walkExprSites(x.Then, onCall, onNew)
+		walkExprSites(x.Else, onCall, onNew)
+	case *ObjectLit:
+		for _, f := range x.Fields {
+			walkExprSites(f.Value, onCall, onNew)
+		}
+	case *ArrayLit:
+		for _, el := range x.Elems {
+			walkExprSites(el, onCall, onNew)
+		}
+	case *Await:
+		walkExprSites(x.X, onCall, onNew)
+	case *Cast:
+		walkExprSites(x.X, onCall, onNew)
+	case *ProtocolExpr:
+		walkExprSites(x.Target, onCall, onNew)
+	}
 }
 
 func (c *typeInfer) addUse(value Expr, expected string) {
@@ -857,17 +1130,31 @@ func (c *typeInfer) typeAssignable(src, dst string) bool {
 	return c.classAssignable(srcCls, dstCls)
 }
 
-// classAssignable reports whether src is dst or a subclass of dst.
+// classAssignable reports whether src is dst, a subclass of dst, or a class
+// implementing dst directly or through a superclass/interface chain.
 func (c *typeInfer) classAssignable(src, dst *abc.Class) bool {
+	if src == nil || dst == nil {
+		return false
+	}
 	seen := make(map[*abc.Class]bool, 4)
-	for cls := src; cls != nil && !seen[cls]; cls = c.superClass(cls) {
+	var visit func(*abc.Class) bool
+	visit = func(cls *abc.Class) bool {
+		if cls == nil || seen[cls] || len(seen) > maxTypeInferDepth*4 {
+			return false
+		}
 		if cls == dst {
 			return true
 		}
 		seen[cls] = true
-		if len(seen) > maxTypeInferDepth*4 {
-			break
+		if visit(c.superClass(cls)) {
+			return true
 		}
+		for _, id := range cls.Interfaces {
+			if visit(c.classAt(id)) {
+				return true
+			}
+		}
+		return false
 	}
-	return false
+	return visit(src)
 }

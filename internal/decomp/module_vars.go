@@ -20,8 +20,38 @@ func renderModuleVars(f *abc.File, classes []*abc.Class, cache *methodCache) str
 	if len(decls) == 0 {
 		return ""
 	}
+	return renderModuleVarDecls(decls)
+}
+
+func renderModuleVarDecls(decls []*modVarDecl) string {
 	var b strings.Builder
-	for _, d := range decls {
+	for i := 0; i < len(decls); {
+		if group, ok := moduleDestructRun(decls, i); ok {
+			kw := "const"
+			if decls[i].mutable {
+				kw = "let"
+			}
+			b.WriteString(kw)
+			b.WriteString(" { ")
+			for j, member := range group.members {
+				if j > 0 {
+					b.WriteString(", ")
+				}
+				b.WriteString(member.key)
+				if member.key != member.name {
+					b.WriteString(": ")
+					b.WriteString(member.name)
+				}
+			}
+			fmt.Fprintf(&b, " } = %s;\n", exprString(group.obj))
+			i = group.end
+			continue
+		}
+		d := decls[i]
+		i++
+		if d == nil {
+			continue
+		}
 		kw := "const"
 		if d.mutable {
 			kw = "let"
@@ -42,6 +72,121 @@ func renderModuleVars(f *abc.File, classes []*abc.Class, cache *methodCache) str
 	}
 	b.WriteByte('\n')
 	return b.String()
+}
+
+// moduleDestructMember is one binding in a reconstructed object destructuring
+// declaration: object property key bound to the module variable name.
+type moduleDestructMember struct {
+	key  string
+	name string
+}
+
+type moduleDestructGroup struct {
+	end     int
+	obj     *ObjectLit
+	members []moduleDestructMember
+}
+
+// moduleDestructRun groups consecutive module bindings initialized as
+// property reads from the same pure object literal
+// (`const a = {...}.a; const b = {...}.b;`). The original bytecode evaluates
+// the literal once and extracts each property; emitting one destructuring
+// declaration preserves that order and avoids repeating the literal. Groups
+// fail closed on side-effecting literals, differing mutability/types, invalid
+// or duplicate keys, and any non-contiguous declaration.
+func moduleDestructRun(decls []*modVarDecl, start int) (moduleDestructGroup, bool) {
+	var group moduleDestructGroup
+	if start < 0 || start >= len(decls) {
+		return group, false
+	}
+	first := decls[start]
+	if first == nil || first.declOnly || !moduleDestructAnyType(first.typ) {
+		return group, false
+	}
+	prop, ok := first.value.(*Prop)
+	if !ok || prop == nil {
+		return group, false
+	}
+	obj, ok := prop.Obj.(*ObjectLit)
+	if !ok || !moduleLiteralSideEffectFree(obj) {
+		return group, false
+	}
+	key := prop.Name
+	if !moduleDestructKeySafe(key) || !validIdent(first.name) || isReservedWord(first.name) {
+		return group, false
+	}
+	objText := exprString(obj)
+	members := []moduleDestructMember{{key: key, name: first.name}}
+	keys := map[string]bool{key: true}
+	names := map[string]bool{first.name: true}
+	end := start + 1
+	for end < len(decls) {
+		d := decls[end]
+		if d == nil || d.declOnly || d.mutable != first.mutable || !moduleDestructAnyType(d.typ) {
+			break
+		}
+		p, ok := d.value.(*Prop)
+		if !ok || p == nil {
+			break
+		}
+		o, ok := p.Obj.(*ObjectLit)
+		if !ok || exprString(o) != objText {
+			break
+		}
+		if !moduleDestructKeySafe(p.Name) || keys[p.Name] {
+			break
+		}
+		if !validIdent(d.name) || isReservedWord(d.name) || names[d.name] {
+			break
+		}
+		keys[p.Name] = true
+		names[d.name] = true
+		members = append(members, moduleDestructMember{key: p.Name, name: d.name})
+		end++
+	}
+	if len(members) < 2 {
+		return group, false
+	}
+	return moduleDestructGroup{end: end, obj: obj, members: members}, true
+}
+
+func moduleDestructAnyType(typ string) bool {
+	return typ == "" || typ == declAny
+}
+
+func moduleDestructKeySafe(key string) bool {
+	return validIdent(key) && !isReservedWord(key)
+}
+
+// moduleLiteralSideEffectFree accepts only literals whose evaluation performs
+// no calls, allocations with observable behavior, property coercions or
+// iterator protocols, so evaluating the shared literal once at the group start
+// cannot change timing relative to the per-property declarations it replaces.
+func moduleLiteralSideEffectFree(e Expr) bool {
+	switch x := e.(type) {
+	case nil, *Const:
+		return true
+	case *Var:
+		return x.Name != ""
+	case *ObjectLit:
+		for _, f := range x.Fields {
+			if !moduleLiteralSideEffectFree(f.Value) {
+				return false
+			}
+		}
+		return true
+	case *ArrayLit:
+		for i, el := range x.Elems {
+			if i < len(x.Spread) && x.Spread[i] {
+				return false
+			}
+			if !moduleLiteralSideEffectFree(el) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 // modVarDecl is one recovered top-level module binding.

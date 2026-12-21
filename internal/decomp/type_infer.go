@@ -65,6 +65,10 @@ func inferDeclTypes(f *abc.File, m *abc.Method, stmts []Stmt, decls []string) ma
 		ti.types = cur
 		ti.acc = nil
 		ti.accBase = nil
+		// Receivers resolved by earlier fixpoint passes can expose typed
+		// call sites or field stores; re-collect static use constraints with
+		// the converged-so-far receiver types.
+		ti.collectUses(stmts)
 		ti.collect(stmts)
 		changed := false
 		next := make(map[string]string, len(order))
@@ -716,7 +720,7 @@ func (c *typeInfer) propType(p *Prop, depth int) string {
 	if field == nil {
 		return ""
 	}
-	return seedType(field.TypeText)
+	return fieldDeclType(field)
 }
 
 func (c *typeInfer) classOf(e Expr, depth int) *abc.Class {

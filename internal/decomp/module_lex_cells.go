@@ -3,9 +3,11 @@ package decomp
 import (
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/elnx/abdec/internal/abc"
+	"github.com/elnx/abdec/internal/isa"
 )
 
 // Module-level lexical environments. Top-level let/const/var bindings live in
@@ -17,7 +19,20 @@ import (
 // from hole guards); unnamed slots get a deterministic file-scope cell name.
 
 func moduleLexCellBase(mainID uint32, slot int) string {
-	return fmt.Sprintf("$moduleLex_%d_%d", mainID, slot)
+	return "$moduleLex_" + strconv.FormatUint(uint64(mainID), 36) + "_" + strconv.FormatInt(int64(slot), 36)
+}
+
+// moduleLexCellName allocates the deterministic short cell name for one
+// module slot, appending a numeric suffix only when a propagated source name
+// already claims the base spelling. The base encodes the defining method id in
+// base 36, so two module records in the same output cannot collide.
+func moduleLexCellName(mainID uint32, slot int, used map[string]bool) string {
+	base := moduleLexCellBase(mainID, slot)
+	name := base
+	for n := 2; used[name]; n++ {
+		name = fmt.Sprintf("%s_%d", base, n)
+	}
+	return name
 }
 
 func isModuleLexCellName(name string) bool {
@@ -72,14 +87,21 @@ func moduleLexCellDecls(f *abc.File, c *abc.Class, m *abc.Method) []*modVarDecl 
 		return nil
 	}
 	graph := moduleClosureGraph(f, c)
-	if graph == nil || len(graph.moduleCells) == 0 {
+	if graph == nil {
 		return nil
 	}
 	var keys []lexOwnSlotKey
-	for key := range graph.moduleCells {
-		if key.method == m.ID && key.off == off {
-			keys = append(keys, key)
+	for key, info := range graph.ownSlots {
+		if key.method != m.ID || key.off != off {
+			continue
 		}
+		if info.bad || info.name == "" || info.flags&lexNameGeneric != 0 {
+			continue
+		}
+		if !graph.moduleCells[key] && !graph.isCapturedSlot(m.ID, off, key.slot) {
+			continue
+		}
+		keys = append(keys, key)
 	}
 	if len(keys) == 0 {
 		return nil
@@ -139,6 +161,8 @@ func (g *closureGraph) resolveModuleLexCells(f *abc.File, c *abc.Class) {
 		ordered = append(ordered, slot)
 	}
 	sort.Ints(ordered)
+	used := moduleLexUsedNames(g, c)
+	debugNames := moduleLexDebugSlotNames(main, off, slots)
 	strongName := func(name string, flags lexNameFlag) bool {
 		if name == "" || flags&(lexNameGeneric|lexNameWeak) != 0 || !lexSourceName(name) ||
 			name == "this" || name == "args" || name == "arguments" {
@@ -173,11 +197,19 @@ func (g *closureGraph) resolveModuleLexCells(f *abc.File, c *abc.Class) {
 				}
 			}
 		}
+		if !strong {
+			if name := debugNames[slot]; strongName(name, 0) {
+				info = lexSlotNameInfo{name: name, seen: true}
+				strong = true
+			}
+		}
 		if strong {
 			if !info.seen {
 				info.seen = true
 			}
 			g.ownSlots[key] = info
+			moduleLexPropagateName(g, main.ID, off, slot, info.name, info.flags)
+			used[info.name] = true
 			continue
 		}
 		if !info.seen {
@@ -185,7 +217,8 @@ func (g *closureGraph) resolveModuleLexCells(f *abc.File, c *abc.Class) {
 			// proven module cell.
 			continue
 		}
-		name := moduleLexCellBase(main.ID, slot)
+		name := moduleLexCellName(main.ID, slot, used)
+		used[name] = true
 		info = lexSlotNameInfo{name: name, seen: true}
 		g.ownSlots[key] = info
 		g.moduleCells[key] = true
@@ -217,6 +250,268 @@ func (g *closureGraph) resolveModuleLexCells(f *abc.File, c *abc.Class) {
 			}
 		}
 	}
+}
+
+// moduleLexUsedNames collects every identifier already claimed by the closure
+// graph, method signatures or debug tables so generated module cell names
+// cannot shadow an existing binding.
+func moduleLexUsedNames(g *closureGraph, c *abc.Class) map[string]bool {
+	used := map[string]bool{}
+	if g != nil {
+		for _, info := range g.ownSlots {
+			if info.name != "" {
+				used[info.name] = true
+			}
+		}
+		for _, chain := range g.captures {
+			if chain == nil {
+				continue
+			}
+			for _, level := range chain.levels {
+				for _, name := range level {
+					if name != "" {
+						used[name] = true
+					}
+				}
+			}
+		}
+	}
+	if c != nil {
+		for _, m := range c.Methods {
+			if m == nil {
+				continue
+			}
+			for _, name := range m.ParamNames() {
+				if name = sanitizeMember(name); name != "" {
+					used[name] = true
+				}
+			}
+			if m.DebugInfo == nil {
+				continue
+			}
+			for _, lv := range m.DebugInfo.Locals {
+				if name := sanitizeMember(lv.Name); name != "" {
+					used[name] = true
+				}
+			}
+		}
+	}
+	return used
+}
+
+// moduleLexPropagateName copies a resolved module slot name into every capture
+// chain level whose origin is the defining frame and slot. Strong existing
+// spellings are preserved; fallback/placeholder names are replaced.
+func moduleLexPropagateName(g *closureGraph, methodID uint32, off, slot int, name string, flags lexNameFlag) {
+	if g == nil || name == "" {
+		return
+	}
+	for _, chain := range g.captures {
+		if chain == nil {
+			continue
+		}
+		for level, origin := range chain.origins {
+			if !origin.valid || origin.method != methodID || origin.off != off || level >= len(chain.levels) {
+				continue
+			}
+			cur := chain.levels[level][slot]
+			curFlags := chain.flagsAt(level, slot)
+			switch {
+			case cur == "" || cur == name:
+				if chain.levels[level] == nil {
+					chain.levels[level] = map[int]string{}
+				}
+				chain.levels[level][slot] = name
+				if flags != 0 {
+					if chain.flags[level] == nil {
+						chain.flags[level] = map[int]lexNameFlag{}
+					}
+					chain.flags[level][slot] = flags
+				} else if level < len(chain.flags) && chain.flags[level] != nil {
+					delete(chain.flags[level], slot)
+				}
+			case curFlags&(lexNameGeneric|lexNameWeak) != 0:
+				chain.levels[level][slot] = name
+				if flags != 0 {
+					if chain.flags[level] == nil {
+						chain.flags[level] = map[int]lexNameFlag{}
+					}
+					chain.flags[level][slot] = flags
+				} else if level < len(chain.flags) && chain.flags[level] != nil {
+					delete(chain.flags[level], slot)
+				}
+			default:
+				// A different strong source name already won for this chain;
+				// leave it untouched rather than overriding proven evidence.
+				continue
+			}
+			if level < len(chain.seen) {
+				if chain.seen[level] == nil {
+					chain.seen[level] = map[int]bool{}
+				}
+				chain.seen[level][slot] = true
+			}
+		}
+	}
+}
+
+// moduleLexDebugSlotNames associates captured module slots with source names
+// from func_main_0's debug local table. A value stored into a lexical slot from
+// the accumulator is named through the still-aliasing register ranges active
+// at the stlexvar PC. Only single-lexical-environment module mains are
+// analyzed and ambiguous values fail closed.
+func moduleLexDebugSlotNames(main *abc.Method, off int, slots map[int]bool) map[int]string {
+	if main == nil || main.Code == nil || main.DebugInfo == nil || len(slots) == 0 {
+		return nil
+	}
+	insts := decodedInsts(main)
+	pushes := 0
+	for i := range insts {
+		if insts[i].Insn == nil {
+			continue
+		}
+		switch baseMnemonic(insts[i].Insn.Mnemonic) {
+		case "newlexenv", "newlexenvwithname":
+			pushes++
+		}
+	}
+	if pushes != 1 {
+		return nil
+	}
+	dl := buildDebugLocals(main, nil)
+	if dl == nil {
+		return nil
+	}
+	start := -1
+	for i := range insts {
+		if insts[i].Offset == off {
+			start = i
+			break
+		}
+	}
+	if start < 0 {
+		return nil
+	}
+	accRegs := map[uint32]bool{}
+	regAliases := map[uint32]map[uint32]bool{}
+	out := map[int]string{}
+	ambiguous := map[int]bool{}
+	copySet := func(src map[uint32]bool) map[uint32]bool {
+		dst := make(map[uint32]bool, len(src)+1)
+		for r := range src {
+			dst[r] = true
+		}
+		return dst
+	}
+	dropReg := func(r uint32) {
+		delete(accRegs, r)
+		delete(regAliases, r)
+		for _, set := range regAliases {
+			delete(set, r)
+		}
+	}
+	depth := 0
+	for i := start; i < len(insts); i++ {
+		in := &insts[i]
+		if in.Insn == nil || in.Unknown {
+			accRegs = map[uint32]bool{}
+			continue
+		}
+		mn := baseMnemonic(in.Insn.Mnemonic)
+		if mn == "newlexenv" || mn == "newlexenvwithname" {
+			depth++
+			accRegs = map[uint32]bool{}
+			regAliases = map[uint32]map[uint32]bool{}
+			continue
+		}
+		if mn == "poplexenv" {
+			if depth > 0 {
+				depth--
+			}
+			accRegs = map[uint32]bool{}
+			continue
+		}
+		if mn == "stlexvar" && depth == 1 {
+			imm := immsOf(in)
+			if len(imm) >= 2 && imm[0].U == 0 {
+				slot := int(imm[1].U)
+				if slots[slot] && !ambiguous[slot] {
+					var candidates map[uint32]bool
+					if regs := regsOf(in); len(regs) > 0 {
+						r := regs[0]
+						candidates = map[uint32]bool{r: true}
+						for alias := range regAliases[r] {
+							candidates[alias] = true
+						}
+					} else {
+						candidates = accRegs
+					}
+					names := map[string]bool{}
+					for r := range candidates {
+						name := dl.nameAt(r, uint32(in.Offset))
+						if name != "" && lexUsableName(name) && name != "this" &&
+							name != "args" && name != "arguments" && !isDebugHiddenArgName(name) {
+							names[name] = true
+						}
+					}
+					if len(names) == 1 {
+						for name := range names {
+							if prev, ok := out[slot]; ok && prev != name {
+								ambiguous[slot] = true
+								delete(out, slot)
+							} else {
+								out[slot] = name
+							}
+						}
+					} else if len(names) > 1 {
+						ambiguous[slot] = true
+						delete(out, slot)
+					}
+				}
+			}
+		}
+		switch mn {
+		case "sta":
+			for _, r := range regsOf(in) {
+				dropReg(r)
+				accRegs[r] = true
+				regAliases[r] = copySet(accRegs)
+			}
+		case "mov":
+			if regs := regsOf(in); len(regs) >= 2 {
+				dst, src := regs[0], regs[1]
+				dropReg(dst)
+				set := map[uint32]bool{dst: true, src: true}
+				for alias := range regAliases[src] {
+					set[alias] = true
+				}
+				regAliases[dst] = set
+			}
+		case "lda":
+			if regs := regsOf(in); len(regs) > 0 {
+				r := regs[0]
+				accRegs = map[uint32]bool{r: true}
+				for alias := range regAliases[r] {
+					accRegs[alias] = true
+				}
+			} else {
+				accRegs = map[uint32]bool{}
+			}
+		default:
+			if in.Insn.Acc == isa.AccOut || in.Insn.Acc == isa.AccInOut {
+				accRegs = map[uint32]bool{}
+			}
+			for idx, op := range in.Insn.Operands {
+				if idx >= len(in.Values) {
+					break
+				}
+				if op.Kind == isa.Reg && (op.Dir == isa.DirOut || op.Dir == isa.DirInOut) {
+					dropReg(in.Values[idx].Reg)
+				}
+			}
+		}
+	}
+	return out
 }
 
 func (g *closureGraph) isModuleLexCell(methodID uint32, off, slot int) bool {
