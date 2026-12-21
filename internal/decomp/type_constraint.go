@@ -4,6 +4,7 @@ import (
 	"maps"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/elnx/abdec/internal/abc"
 )
@@ -255,14 +256,16 @@ func (c *typeInfer) methodCallType(p *Prop, depth int) string {
 			return typ
 		}
 	}
-	if cls := c.classOf(p.Obj, depth+1); cls != nil {
-		if m, _ := c.findMethod(cls, p.Name); m != nil {
-			if typ := methodReturnEvidence(m); typ != declUnknown {
-				return typ
+	if fileHasMethodProtos(c.f) {
+		if cls := c.classOf(p.Obj, depth+1); cls != nil {
+			if m, _ := c.findMethod(cls, p.Name); m != nil {
+				if typ := methodReturnEvidence(m); typ != declUnknown {
+					return typ
+				}
+				// A declared method with no usable result type is not the
+				// builtin contract; leave its result unknown.
+				return declUnknown
 			}
-			// A declared method with no usable result type is not the
-			// builtin contract; leave its result unknown.
-			return declUnknown
 		}
 	}
 	recv := c.exprType(p.Obj, depth+1)
@@ -403,6 +406,43 @@ func methodNameMatches(m *abc.Method, name string) bool {
 	return methodDisplayName(m, map[string]int{}) == name
 }
 
+// typeClassMethodIndexCache holds rendered-name method indexes per class.
+// findMethod used to scan every method of a class for every call site; on
+// large module classes with thousands of methods that dominated type
+// inference. The index is built once per class and released with the ABC.
+var typeClassMethodIndexCache sync.Map // map[*abc.Class]map[string]*abc.Method
+
+// typeClassMethodIndex maps both raw and rendered method names to the first
+// matching method in record order, matching methodNameMatches semantics.
+func typeClassMethodIndex(c *abc.Class) map[string]*abc.Method {
+	if c == nil {
+		return nil
+	}
+	if v, ok := typeClassMethodIndexCache.Load(c); ok {
+		return v.(map[string]*abc.Method)
+	}
+	idx := make(map[string]*abc.Method, len(c.Methods)*2)
+	used := make(map[string]int, len(c.Methods))
+	for _, m := range c.Methods {
+		if m == nil {
+			continue
+		}
+		display := methodDisplayName(m, used)
+		if display != "" {
+			if _, ok := idx[display]; !ok {
+				idx[display] = m
+			}
+		}
+		if m.Name != "" {
+			if _, ok := idx[m.Name]; !ok {
+				idx[m.Name] = m
+			}
+		}
+	}
+	actual, _ := typeClassMethodIndexCache.LoadOrStore(c, idx)
+	return actual.(map[string]*abc.Method)
+}
+
 // findMethod locates a method by rendered name on cls, its superclass chain
 // and implemented interfaces. The search is breadth-first, so a derived
 // method shadows a base or interface declaration with the same name.
@@ -415,10 +455,8 @@ func (c *typeInfer) findMethod(cls *abc.Class, name string) (*abc.Method, *abc.C
 	for len(queue) > 0 && len(seen) <= maxTypeInferDepth*4 {
 		cur := queue[0]
 		queue = queue[1:]
-		for _, m := range cur.Methods {
-			if methodNameMatches(m, name) {
-				return m, cur
-			}
+		if m := typeClassMethodIndex(cur)[name]; m != nil {
+			return m, cur
 		}
 		push := func(next *abc.Class) {
 			if next != nil && !seen[next] && len(seen) < maxTypeInferDepth*4 {
@@ -432,6 +470,38 @@ func (c *typeInfer) findMethod(cls *abc.Class, name string) (*abc.Method, *abc.C
 		}
 	}
 	return nil, nil
+}
+
+// fileHasMethodProtos reports whether any method in f carries a prototype with
+// return or parameter type metadata. Modern release records reserve but do not
+// store prototypes; when none exist, call-site method resolution cannot add
+// type evidence and the expensive expression walk is skipped.
+var typeFileProtoCache sync.Map // map[*abc.File]bool
+
+func fileHasMethodProtos(f *abc.File) bool {
+	if f == nil {
+		return false
+	}
+	if v, ok := typeFileProtoCache.Load(f); ok {
+		return v.(bool)
+	}
+	has := false
+	for _, cls := range f.Classes {
+		if cls == nil {
+			continue
+		}
+		for _, m := range cls.Methods {
+			if m != nil && m.Proto != nil && (m.Proto.Return != "" || len(m.Proto.Params) > 0) {
+				has = true
+				break
+			}
+		}
+		if has {
+			break
+		}
+	}
+	actual, _ := typeFileProtoCache.LoadOrStore(f, has)
+	return actual.(bool)
 }
 
 // findConstructor locates cls's constructor definition, walking the superclass
@@ -961,6 +1031,9 @@ func (c *typeInfer) collectUses(stmts []Stmt) {
 // Nested arrow bodies are skipped: their parameters and locals are a separate
 // binding scope from the method declarations being inferred.
 func (c *typeInfer) addExprUses(e Expr) {
+	if !fileHasMethodProtos(c.f) {
+		return
+	}
 	walkExprSites(e, func(call *Call) {
 		callee, ok := call.Callee.(*Prop)
 		if !ok {

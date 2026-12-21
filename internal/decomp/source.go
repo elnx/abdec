@@ -1631,6 +1631,8 @@ func cleanupDecompCaches(f *abc.File) {
 		classLayoutCache.Delete(c)
 		classGraphCache.Delete(c)
 		sendableClassNames.Delete(c)
+		typeClassMethodIndexCache.Delete(c)
+		typeClassFieldIndexCache.Delete(c)
 		for _, m := range c.Methods {
 			if m == nil {
 				continue
@@ -1642,6 +1644,7 @@ func cleanupDecompCaches(f *abc.File) {
 		}
 	}
 	declClassIndex.Delete(f)
+	typeFileProtoCache.Delete(f)
 }
 
 // cleanupGroupCaches drops the per-method and per-class derived caches owned

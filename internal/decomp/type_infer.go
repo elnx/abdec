@@ -60,15 +60,18 @@ func inferDeclTypes(f *abc.File, m *abc.Method, stmts []Stmt, decls []string) ma
 	cur := make(map[string]string, len(base))
 	maps.Copy(cur, base)
 	passes := min(len(order)+2, maxTypeInferPasses)
+	dynamicUses := fileHasMethodProtos(f)
 	converged := false
 	for range passes {
 		ti.types = cur
 		ti.acc = nil
 		ti.accBase = nil
 		// Receivers resolved by earlier fixpoint passes can expose typed
-		// call sites or field stores; re-collect static use constraints with
-		// the converged-so-far receiver types.
-		ti.collectUses(stmts)
+		// call sites; re-collect static use constraints only when the file
+		// actually carries prototype metadata that can produce them.
+		if dynamicUses {
+			ti.collectUses(stmts)
+		}
 		ti.collect(stmts)
 		changed := false
 		next := make(map[string]string, len(order))
@@ -787,14 +790,42 @@ func (c *typeInfer) thisClass() *abc.Class {
 	return nil
 }
 
+type classFieldIndex struct {
+	field *abc.Field
+	owner *abc.Class
+}
+
+var typeClassFieldIndexCache sync.Map // map[*abc.Class]map[string]classFieldIndex
+
+func typeClassFieldIndex(c *abc.Class) map[string]classFieldIndex {
+	if c == nil {
+		return nil
+	}
+	if v, ok := typeClassFieldIndexCache.Load(c); ok {
+		return v.(map[string]classFieldIndex)
+	}
+	idx := make(map[string]classFieldIndex, len(c.Fields))
+	for _, f := range c.Fields {
+		if f == nil || f.Name == "" {
+			continue
+		}
+		if _, ok := idx[f.Name]; !ok {
+			idx[f.Name] = classFieldIndex{field: f, owner: c}
+		}
+	}
+	actual, _ := typeClassFieldIndexCache.LoadOrStore(c, idx)
+	return actual.(map[string]classFieldIndex)
+}
+
 func (c *typeInfer) findField(cls *abc.Class, name string) (*abc.Field, *abc.Class) {
-	seen := make(map[*abc.Class]bool, 2)
-	for cls != nil && !seen[cls] {
-		seen[cls] = true
-		for _, f := range cls.Fields {
-			if f != nil && f.Name == name {
-				return f, cls
-			}
+	seen := make([]*abc.Class, 0, 4)
+	for cls != nil {
+		if slices.Contains(seen, cls) {
+			return nil, nil
+		}
+		seen = append(seen, cls)
+		if hit, ok := typeClassFieldIndex(cls)[name]; ok {
+			return hit.field, hit.owner
 		}
 		cls = c.superClass(cls)
 	}
