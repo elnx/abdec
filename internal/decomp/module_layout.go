@@ -1191,9 +1191,7 @@ func moduleTrivialDefaultReturn(e Expr) bool {
 func renderModuleFunction(b *strings.Builder, f *abc.File, m *abc.Method, name string, exported bool, cache *methodCache, stats *groupBuild) {
 	if stats != nil {
 		stats.methods++
-		if e := cache.get(f, m); e.res != nil && e.res.IR {
-			stats.irMethods++
-		}
+		stats.addMethodResult(cache.get(f, m))
 	}
 	async := ""
 	if methodHasAwait(f, m, cache) {

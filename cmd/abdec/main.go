@@ -31,6 +31,7 @@ type abcReport struct {
 	UnsupportedComments   int                        `json:"unsupported_comments"`
 	UnknownOpcodeComments int                        `json:"unknown_opcode_comments"`
 	IRMethods             int                        `json:"ir_methods,omitempty"`
+	FallbackReasons       map[string]int             `json:"fallback_reasons,omitempty"`
 	NativeImports         []decomp.NativeImport      `json:"native_imports,omitempty"`
 	Warnings              []string                   `json:"warnings,omitempty"`
 	AuditWarningCounts    *decomp.AuditWarningCounts `json:"audit_warning_counts,omitempty"`
@@ -143,6 +144,7 @@ func decompileABC(data []byte, name string, w *project.Writer, rep *report, modu
 		Methods: stats.Methods, Files: stats.Files,
 		UnsupportedComments: stats.UnsupportedComments, UnknownOpcodeComments: stats.UnknownOpcodeComments,
 		IRMethods:          stats.IRMethods,
+		FallbackReasons:    stats.FallbackReasons,
 		NativeImports:      stats.NativeImports,
 		Warnings:           warnings,
 		AuditWarningCounts: auditCounts,

@@ -40,8 +40,10 @@ type BuildStats struct {
 	UnknownOpcodeComments int
 	// IRMethods counts methods produced by the value-IR backend. It is the
 	// migration coverage signal; unsupported methods still use the legacy
-	// emitter.
-	IRMethods int
+	// emitter. FallbackReasons breaks the remaining rendered methods down by
+	// the deterministic reason their IR support check declined them.
+	IRMethods       int
+	FallbackReasons map[string]int
 	// AuditWarningCounts is the complete validation tally for the generated
 	// source. AuditWarnings holds a bounded, deterministic sample of details.
 	AuditWarningCounts AuditWarningCounts
@@ -427,6 +429,40 @@ type groupBuild struct {
 	auditWarnings         []AuditWarning
 	auditCounts           AuditWarningCounts
 	auditSummary          *auditSummaryState
+	fallbackReasons       map[string]int
+}
+
+// addMethodResult counts one rendered method as IR or records its fallback
+// reason. An empty reason on a legacy result is reported as "legacy" so the
+// breakdown always sums to methods - irMethods.
+func (st *groupBuild) addMethodResult(e *methodEntry) {
+	if e != nil && e.res != nil && e.res.IR {
+		st.irMethods++
+		return
+	}
+	reason := "legacy"
+	if e != nil {
+		switch {
+		case e.err != nil:
+			reason = "decompile error"
+		case e.res != nil && e.res.FallbackReason != "":
+			reason = e.res.FallbackReason
+		}
+	}
+	st.addFallbackReason(reason)
+}
+
+func (st *groupBuild) addFallbackReason(reason string) {
+	if st == nil {
+		return
+	}
+	if reason == "" {
+		reason = "legacy"
+	}
+	if st.fallbackReasons == nil {
+		st.fallbackReasons = map[string]int{}
+	}
+	st.fallbackReasons[reason]++
 }
 
 // BuildProject groups records by their SOURCE_FILE tag and renders one ArkTS
@@ -520,6 +556,12 @@ func BuildProjectWithWorkers(f *abc.File, abcName, defaultModule string, workers
 		stats.Classes += r.classes
 		stats.Methods += r.methods
 		stats.IRMethods += r.irMethods
+		for reason, n := range r.fallbackReasons {
+			if stats.FallbackReasons == nil {
+				stats.FallbackReasons = map[string]int{}
+			}
+			stats.FallbackReasons[reason] += n
+		}
 		stats.Files++
 		stats.UnsupportedComments += r.unsupportedComments
 		stats.UnknownOpcodeComments += r.unknownOpcodeComments
@@ -598,9 +640,7 @@ func buildGroup(f *abc.File, g *sourceGroup, abcName string, workers int) groupB
 				name = fmt.Sprintf("$moduleMain%d", mainCount)
 			}
 			st.methods++
-			if e := cache.get(f, m); e.res != nil && e.res.IR {
-				st.irMethods++
-			}
+			st.addMethodResult(cache.get(f, m))
 			async := ""
 			if methodHasAwait(f, m, cache) {
 				async = "async "
@@ -998,6 +1038,7 @@ func renderClass(b *strings.Builder, f *abc.File, c *abc.Class, seen map[string]
 		if plan != nil && plan.skip[m] {
 			if m == plan.build.InitialRender && plan.build != nil {
 				stats.methods++
+				stats.addFallbackReason("arkui build")
 				var buildBody strings.Builder
 				writeArkUIBuildMethod(&buildBody, plan.build.Roots)
 				baseLine := cache.lineNumber(b)
@@ -1013,9 +1054,7 @@ func renderClass(b *strings.Builder, f *abc.File, c *abc.Class, seen map[string]
 		}
 		stats.methods++
 		e := cache.get(f, m)
-		if e.res != nil && e.res.IR {
-			stats.irMethods++
-		}
+		stats.addMethodResult(e)
 		rewrite := cachedBodyRewrite(m, e)
 		cache.audit.setMethodName(m, mn)
 		params := rewrite.paramList()
